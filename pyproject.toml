@@ -1,6 +1,6 @@
 [project]
 name = "orch"
-version = "0.1.0"
+version = "0.1.1"
 description = "Deterministic multi-agent orchestrator: Claude plans/reviews, Codex codes, orchestrator builds/tests/audits"
 readme = "README.md"
 license = "Apache-2.0"

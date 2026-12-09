@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Per-worker environment variables in the worker config (`workers.<name>.env`, e.g. `CODEX_HOME`), merged case-insensitively under the call environment.
+- Fixed: `examples/toy/orch.yaml` was missing from 0.1.0 (a `.gitignore` pattern for the root config also matched it), so the toy quick start had no config.
+- CI on Windows with Node.js 24 actions; failing tests are reported as annotations.
+
 ## 0.1.0 — first public release
 
 **Task loop**
