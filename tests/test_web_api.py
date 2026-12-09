@@ -1,0 +1,406 @@
+"""Read-only projections over real temporary task stores."""
+
+from contextlib import contextmanager
+from collections.abc import Iterator
+from dataclasses import replace
+from datetime import datetime
+from http.client import HTTPConnection
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import psutil
+import pytest
+
+from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.plan.model import PlanError
+from orch.proc import command_digest
+from orch.states import State
+from orch.store import TaskRecord, TaskStore
+from orch.taskspec import TaskSpec
+from orch.web import api, server
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    project = Project("demo", tmp_path / "repo", "main", tmp_path / "wt", planning_dir=tmp_path)
+    return Config(tmp_path / "orch.yaml", ServerConfig(data_dir=tmp_path / "data"),
+                  {}, {}, [], Routing([], "default"), Limits(token_budget_per_task=100), {"demo": project})
+
+
+def create_task(store: TaskStore, task_id: str = "T-001") -> TaskRecord:
+    return store.create(TaskSpec(task_id, "demo", "Example", [], None, [], [], "Body", None), "default")
+
+
+def test_config_and_summaries(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import store as store_module
+
+    timestamp = "2026-11-10T15:00:00+00:00"
+    monkeypatch.setattr(store_module, "now_iso", lambda: timestamp)
+    store = TaskStore(config.server.data_dir)
+    failed = create_task(store)
+    failed.transition(State.FAILED, reason="timeout")
+    failed.events.append("audit", violations=["forbidden path"])
+    failed.update(tokens_billable=101, review_rounds=2)
+    timestamp = "2026-11-10T16:00:00+00:00"
+    stalled = create_task(store, "T-002")
+    stalled.update(state="coding")
+    waiting = create_task(store, "T-003")
+    waiting.transition(State.QUEUED)
+    human = create_task(store, "T-004")
+    human.update(state="awaiting_human")
+    live = create_task(store, "T-005")
+    live.transition(State.QUEUED)
+    review = create_task(store, "T-006")
+    review.update(state="awaiting_review")
+    merged = create_task(store, "T-007")
+    merged.update(state="merged")
+    monkeypatch.setattr(api, "driver_alive", lambda record: record.id == live.id)
+    summaries = api.list_tasks(config, store)
+    assert [s["updated"] for s in summaries] == sorted([s["updated"] for s in summaries], reverse=True)
+    by_id = {item["id"]: item for item in summaries}
+    assert by_id[failed.id]["alerts"] == ["failed:timeout", "audit", "budget"]
+    assert by_id[failed.id]["review_rounds"] == 2
+    assert [item["id"] for item in summaries if item["driver_dead"]] == [stalled.id]
+    assert by_id[stalled.id]["alerts"] == ["stalled"]
+    assert by_id[waiting.id]["waiting"] and not by_id[waiting.id]["alerts"]
+    assert by_id[human.id]["alerts"] == ["needs_human"]
+    assert by_id[live.id]["driver_alive"] and not by_id[live.id]["waiting"]
+    assert not by_id[live.id]["alerts"]
+    assert not by_id[review.id]["alerts"] and not by_id[merged.id]["alerts"]
+    result = api.get_config(config)
+    assert result["projects"] == ["demo"]
+    assert result["data_dir"] == str(config.server.data_dir)
+    assert result["limits"]["token_budget_per_task"] == 100
+    assert "workers" not in result
+
+
+def test_detail_events_and_files(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    assert api.task_detail(store, record.id)["report"] is None
+    record.round_path(1, "result.md").write_text("\ufeffhello", encoding="utf-8")
+    reviews = record.dir / "reviews"
+    reviews.mkdir()
+    (reviews / "r1.md").write_bytes(b"review\xff")
+    (record.dir / "report.md").write_text("report", encoding="utf-8")
+    record.update(worktree=str(config.server.data_dir))
+    detail = api.task_detail(store, record.id)
+    assert detail["report"] == "report" and detail["has_worktree"]
+    assert detail["rounds"] == ["r1.result.md"] and detail["reviews"] == ["r1.md"]
+    assert detail["meta"]["id"] == record.id
+    assert api.task_file(store, record.id, "rounds", "r1.result.md") == "hello"
+    assert api.task_file(store, record.id, "reviews", "r1.md") == "review\ufffd"
+    record.events.append("audit", violations=[])
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write("invalid json\n[]\n")
+    record.events.append("review", verdict="pass")
+    result = api.task_events(store, record.id, after=1, types={"review"})
+    assert result["next"] == 5
+    assert [event["type"] for event in result["events"]] == ["review"]
+    assert not api.task_events(store, record.id, after=5)["events"]
+    record.round_path(2, "log").write_bytes(b"a" * (api.FILE_LIMIT + 1))
+    truncated = api.task_file(store, record.id, "rounds", "r2.log")
+    assert truncated == "a" * api.FILE_LIMIT + api.TRUNCATED
+
+
+@pytest.mark.parametrize("name", ["..", ".", "../meta.json", "a/b", "a\\b", "C:foo", "bad name"])
+def test_file_validation(config: Config, name: str) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    with pytest.raises(api.APIError) as caught:
+        api.task_file(store, record.id, "rounds", name)
+    assert caught.value.status == 400
+
+
+def test_missing_and_invalid(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    for task_id, status in [("../secret", 400), ("missing", 404)]:
+        with pytest.raises(api.APIError) as caught:
+            api.task_detail(store, task_id)
+        assert caught.value.status == status
+    with pytest.raises(api.APIError) as caught:
+        api.project_progress(config, "unknown")
+    assert caught.value.status == 404
+    record = create_task(store)
+    with pytest.raises(api.APIError, match="after"):
+        api.task_events(store, record.id, after=-1)
+    with pytest.raises(api.APIError) as caught:
+        api.task_diff(config, store, record.id)
+    assert caught.value.status == 404
+    with pytest.raises(api.APIError) as caught:
+        api.task_file(store, record.id, "rounds", "missing.md")
+    assert caught.value.status == 404
+
+
+def test_progress_and_gantt(config: Config) -> None:
+    project = config.project("demo")
+    project.plan_path.parent.mkdir()
+    project.plan_path.write_text("project: demo\nmilestones: []\ntasks:\n"
+                                 "  - {id: T-001, start: 2026-11-01, days: 2}\n", encoding="utf-8")
+    record = create_task(TaskStore(config.server.data_dir))
+    record.transition(State.QUEUED)
+    record.transition(State.PREPARING)
+    progress = api.project_progress(config, "demo")
+    task = progress["tasks"][0]
+    assert task["planned_start"] == "2026-11-01"
+    assert "T" in task["actual_start"]
+    assert datetime.fromisoformat(task["actual_start"])
+    gantt = api.project_progress(config, "demo", as_gantt=True)
+    assert gantt["rows"][0]["planned_end"] == "2026-11-02"
+    assert json.loads(json.dumps(progress)) == progress
+    project.plan_path.write_text("project: wrong\n", encoding="utf-8")
+    with pytest.raises(PlanError):
+        api.project_progress(config, "demo")
+
+
+def test_removed_worktree_uses_capped_approved_patch(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    saved = record.dir / "approved.patch"
+    record.update(worktree=str(record.dir / "gone"), patch=str(saved))
+    with pytest.raises(api.APIError) as caught:
+        api.task_diff(config, store, record.id)
+    assert caught.value.status == 404
+    saved.write_text("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -0,0 +1 @@\n+accepted\n",
+                     encoding="utf-8-sig", newline="")
+    assert api.task_diff(config, store, record.id).endswith("+accepted\n")
+    # stat=True summarises the saved patch like `git diff --stat` (the board asks for it).
+    assert api.task_diff(config, store, record.id, stat=True).splitlines() == [
+        " x.py | 1 +", " 1 files changed, 1 insertions(+), 0 deletions(-)"]
+    monkeypatch.setattr(api, "FILE_LIMIT", 6)
+    assert api.task_diff(config, store, record.id) == "dif" + api.TRUNCATED  # cap includes the BOM
+
+
+def test_diff_uses_cli_exclusions(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import cli
+
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(worktree=str(record.dir), branch="orch/test", base_commit="base",
+                  validation_outputs=["validation.txt"], artifact_paths=["build/**"])
+    worktree = object()
+    monkeypatch.setattr(cli, "open_worktree", lambda *args: worktree)
+    calls = []
+
+    def fake_diff(wt: object, **kwargs: object) -> str:
+        calls.append((wt, kwargs))
+        return "diff contents"
+
+    monkeypatch.setattr(cli, "diff", fake_diff)
+    assert api.task_diff(config, store, record.id, stat=True) == "diff contents"
+    assert calls == [(worktree, {"stat": True, "exclude": {"validation.txt"}, "artifact_paths": ["build/**"]})]
+
+
+def test_agents_and_access_denied(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(pid=123)
+    monkeypatch.setattr(api, "driver_alive", lambda record: True)
+
+    class Process:
+        pid = 123
+
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def create_time(self) -> float:
+            return 1000.0
+
+        def cpu_percent(self, interval: float | None = None) -> float:
+            assert interval is not None and interval > 0
+            return 2.5
+
+        def memory_info(self) -> SimpleNamespace:
+            return SimpleNamespace(rss=2 * 1024 * 1024)
+
+        def children(self, *, recursive: bool) -> list["Process"]:
+            assert recursive
+            return [Process(124)]
+
+        def name(self) -> str:
+            return "worker"
+
+    monkeypatch.setattr(api.psutil, "Process", Process)
+    agent = api.list_agents(config, store)[0]
+    assert agent["rss_mb"] == 2 and agent["cpu_percent"] == 2.5
+    assert agent["children"] == [{"pid": 124, "name": "worker", "rss_mb": 2}]
+    assert agent["elapsed_s"] > 0 and datetime.fromisoformat(agent["started"])
+
+    def denied(self: Process) -> float:
+        raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(Process, "create_time", denied)
+    assert api.list_agents(config, store)[0]["started"] is None
+
+
+def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    config.profiles["default"] = Profile("default", "example-model", "high")
+    driver = psutil.Process()
+    script = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "try:\n"
+        "    print(child.pid, flush=True)\n"
+        "    sys.stdin.read()\n"
+        "finally:\n"
+        "    child.terminate()\n"
+        "    child.wait()\n"
+    )
+    record.events.append("codex_event", round=3, kind="command", cmd="outside tail")
+    with record.events.path.open("ab") as stream:
+        stream.write(b" " * (8 * 1024 * 1024) + b"\n")
+    record.events.append("codex_event", round=3, kind="command", cmd="earlier command")
+    newest = record.events.append("codex_event", round=3, kind="command", cmd="latest\ncommand")
+    record.events.append("codex_event", round=2, kind="command", cmd="different round")
+    record.events.append("review", round=3, verdict="pass")
+    path = record.events.path
+    size = path.stat().st_size
+    reads: list[tuple[int, int]] = []
+    open_path = Path.open
+
+    @contextmanager
+    def track_read(stream: io.BufferedReader) -> Iterator[Mock]:
+        with stream:
+            def read(count: int) -> bytes:
+                reads.append((stream.tell(), count))
+                return stream.read(count)
+
+            yield Mock(wraps=stream, read=Mock(side_effect=read))
+
+    def open_log(self: Path, mode: str = "r", **kwargs: object) -> object:
+        stream = open_path(self, mode, **kwargs)
+        return track_read(stream) if self == path and mode == "rb" else stream
+
+    monkeypatch.setattr(Path, "open", open_log)
+    with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        assert child.stdout is not None
+        try:
+            grandchild = int(child.stdout.readline())
+            worker = psutil.Process(child.pid)
+            tracked = {"pid": child.pid, "created": worker.create_time(), "role": "worker"}
+            record.update(pid=driver.pid, pid_created=driver.create_time(),
+                          foreground_command=command_digest(driver.cmdline()), round=3, state="coding",
+                          session="session-id", validation_mode="agent+verify", tokens_billable=90,
+                          budget_base=20, token_budget_per_task=80, children=[tracked])
+            agent, = api.list_agents(config, store)
+            assert (agent["project"], agent["title"], agent["profile"], agent["model"], agent["effort"]) == (
+                "demo", "Example", "default", "example-model", "high")
+            assert (agent["round"], agent["session"], agent["validation_mode"]) == (3, "session-id", "agent+verify")
+            assert (agent["tokens_billable"], agent["tokens_cycle"], agent["budget"]) == (90, 70, 80)
+            assert agent["last_activity"] == {"ts": newest["ts"], "type": "codex_event", "kind": "command",
+                                              "summary": "$ latest command"}  # same form as the Log page
+            assert reads == [(size - 65536, 65536)]
+            running = agent["worker"]
+            assert running["pid"] == child.pid and running["role"] == "worker"
+            assert datetime.fromisoformat(running["started"]).timestamp() == pytest.approx(tracked["created"])
+            assert running["elapsed_s"] >= 0 and running["cpu_percent"] >= 0 and running["rss_mb"] > 0
+            tree = {node["pid"]: node for node in running["tree"]}
+            node = tree[grandchild]
+            assert node["ppid"] == psutil.Process(grandchild).ppid()
+            assert node["ppid"] in tree.keys() | {child.pid} and node["name"] and node["rss_mb"] > 0
+            record.update(profile="missing", children=[dict(tracked, created=tracked["created"] - 10)])
+            record.events.append("build", round=3, ok=False, exit=1)
+            stale, = api.list_agents(config, store)
+            assert stale["worker"] is None and stale["model"] is None and stale["effort"] is None
+            assert stale["last_activity"]["summary"] == "build failed"
+        finally:
+            child.communicate(timeout=10)
+
+
+def test_slots(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    config.projects["demo"].max_parallel_tasks = 1
+    config.projects["other"] = replace(config.projects["demo"], name="other", max_parallel_tasks=None)
+    store = TaskStore(config.server.data_dir)
+    for task_id, project, state in [("live-a", "demo", "coding"), ("live-b", "other", "queued"),
+                                    ("wait-a", "demo", "queued"), ("wait-b", "other", "changes_requested"),
+                                    ("dead", "demo", "coding"), ("draft", "other", "draft")]:
+        store.create(TaskSpec(task_id, project, task_id, [], None, [], [], "Body", None), "default").update(state=state)
+    monkeypatch.setattr(api, "driver_alive", lambda record: record.id.startswith("live"))
+    assert api.slots(config, store) == {"global": {"limit": 2, "used": 2}, "projects": {
+        "demo": {"limit": 1, "used": 1, "waiting": 1}, "other": {"limit": None, "used": 1, "waiting": 1}}}
+
+
+def test_task_sessions(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    assert api.task_sessions(store, record.id) == []
+    monkeypatch.setattr("orch.events.now_iso", lambda: "2026-11-24T00:00:00+00:00")
+    first = record.events.append("codex", round=1, session="first", profile="quick")
+    record.events.append("codex", round=2, session="first", profile="quick")
+    record.events.append("state", round=2, reopened=True)
+    monkeypatch.setattr("orch.events.now_iso", lambda: "2026-11-25T00:00:00+00:00")
+    third = record.events.append("codex", round=3, session="first", profile="deep")
+    record.events.append("codex", round=3, session="first", profile="deep")
+    original = {"session": "first", "rounds": [1, 2, 3], "first_ts": first["ts"], "last_ts": third["ts"],
+                "profiles": ["quick", "deep"], "restarted": False, "running": False}
+    assert api.task_sessions(store, record.id) == [original]
+    record.events.append("state", round=3, restart=True)
+    record.events.append("codex", round=4, session=None, profile="quick")
+    restarted = record.events.append("codex", round=5, session="second", profile="quick")
+    assert api.task_sessions(store, record.id) == [original, {
+        "session": "second", "rounds": [5], "first_ts": restarted["ts"], "last_ts": restarted["ts"],
+        "profiles": ["quick"], "restarted": True, "running": False}]
+
+
+def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
+    # Real run: the first turn's `codex` event is written only when the turn ends, so the
+    # Overview said "No sessions recorded" while the worker was mid-turn.
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(state=State.CODING.value, round=1, session="live-session", profile="default")
+    assert api.task_sessions(store, record.id) == [{
+        "session": "live-session", "rounds": [1], "first_ts": None, "last_ts": None,
+        "profiles": ["default"], "restarted": False, "running": True}]
+    record.events.append("codex", round=1, session="live-session", profile="default")
+    record.update(state=State.AWAITING_REVIEW.value)
+    assert [s["running"] for s in api.task_sessions(store, record.id)] == [False]
+
+
+def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> None:
+    event = {"type": "codex_event", "kind": "command",
+             "cmd": r'"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n \"x\" src"'}
+    assert api._activity_summary(event) == '$ rg -n "x" src'
+
+
+def test_agents_slots_and_sessions_routes(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.transition(State.QUEUED)
+    record.events.append("codex", round=1, session="session-id", profile="default")
+    with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=4)
+        try:
+            for prefix in ("/api/v1", "/api"):
+                for route, expected in [("/agents", []), ("/slots", api.slots(config, store)),
+                                        (f"/tasks/{record.id}/sessions", api.task_sessions(store, record.id))]:
+                    conn.request("GET", prefix + route)
+                    response = conn.getresponse()
+                    assert response.status == 200 and json.loads(response.read()) == expected
+            conn.request("GET", "/api/v1/tasks/missing/sessions")
+            response = conn.getresponse()
+            assert response.status == 404
+            response.read()
+        finally:
+            conn.close()
+            httpd.shutdown()
+            thread.join()
+
+
+def test_patch_stat_matches_git_style_and_ignores_signature() -> None:
+    patch = ("From abc Mon Sep 17 00:00:00 2001\nSubject: [PATCH] x\n---\n"
+             "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n"
+             "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +0,0 @@\n-gone\n"
+             "-- \n2.47.0\n")
+    stat = api._patch_stat(patch)
+    assert " src/a.py | 3 ++-" in stat and " b.txt    | 1 -" in stat
+    assert stat.splitlines()[-1] == " 2 files changed, 2 insertions(+), 2 deletions(-)"

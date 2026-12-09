@@ -1,0 +1,51 @@
+[project]
+name = "orch"
+version = "0.1.0"
+description = "Deterministic multi-agent orchestrator: Claude plans/reviews, Codex codes, orchestrator builds/tests/audits"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["agents", "orchestrator", "codex", "claude-code", "llm", "git-worktree", "code-review"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Build Tools",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "psutil>=7.2.2",
+    "pyyaml>=6.0.3",
+]
+
+[project.scripts]
+orch = "orch.cli:main"
+
+[project.optional-dependencies]
+tui = [
+    "ruamel-yaml>=0.18",
+    "textual>=8",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.29,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Codex's sandbox runs as a different Windows identity; dirs it creates under %TEMP%
+# are inaccessible to the normal user. Keep pytest temp dirs in-repo, one per side.
+addopts = "--basetemp=.pytest-tmp-claude -p no:cacheprovider"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruamel-yaml>=0.18",
+    "textual>=8",
+]

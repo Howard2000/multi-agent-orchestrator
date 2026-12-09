@@ -1,0 +1,215 @@
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from orch import pipeline
+from orch.cli import main
+from orch.states import State
+from orch.taskspec import parse_task
+from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
+
+
+def invoke(env: PipelineEnv, *args: str) -> int:
+    return main(["--config", str(env.config.path), *args])
+
+
+def test_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == 0
+    output = capsys.readouterr().out
+    assert "run" in output and "abort" in output
+    assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
+
+
+def test_run_status_report_diff_abort(pipeline_env: PipelineEnv,
+                                    capsys: pytest.CaptureFixture[str],
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    monkeypatch.setenv("FAKE_CODEX_WRITE_TEMP", "1")
+    worker = pipeline.get_worker(pipeline_env.config, pipeline_env.config.profile("quick"))
+    original = worker.run_turn
+    observed: list[str] = []
+
+    def turn(*args: Any, **kwargs: Any) -> Any:
+        # Transitions must already be printed before the worker finishes.
+        observed.append(capsys.readouterr().out)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    assert invoke(env, "run", str(env.spec), "--profile", "deep") == 0
+    assert "preparing -> coding" in observed[0]
+    assert "coding -> awaiting_review" in capsys.readouterr().out
+    assert invoke(env, "status") == 0
+    output = capsys.readouterr().out
+    assert "ID\tSTATE\tPROFILE\tROUND\tUPDATED" in output
+    assert "T1\tawaiting_review\tdeep\t1" in output
+    assert invoke(env, "status", "--json") == 0
+    records = json.loads(capsys.readouterr().out)
+    assert len(records) == 1 and records[0]["id"] == "T1"
+    assert invoke(env, "status", "T1", "--json") == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["meta"]["state"] == "awaiting_review"
+    assert status["events"] == env.store.load("T1").events.tail(10)
+    assert invoke(env, "status", "T1") == 0
+    assert "Last 10 events:" in capsys.readouterr().out
+    assert invoke(env, "report", "T1") == 0
+    output = capsys.readouterr().out
+    assert "修复 answer" in output and "fake-deep" in output and "Diff --stat" in output
+    assert invoke(env, "diff", "T1") == 0
+    output = capsys.readouterr().out
+    assert "-original" in output and "+fixed" in output
+    assert ".orch-tmp" not in output
+    assert invoke(env, "diff", "T1", "--stat") == 0
+    output = capsys.readouterr().out
+    assert "answer.txt" in output and "1 file changed" in output
+    assert ".orch-tmp" not in output
+    assert invoke(env, "abort", "T1") == 0
+    assert "abandoned" in capsys.readouterr().out
+    assert env.store.load("T1").state == State.ABANDONED
+    assert "State: abandoned" in (env.store.tasks_dir / "T1/report.md").read_text(encoding="utf-8")
+
+
+def test_run_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
+    assert invoke(pipeline_env, "run", str(pipeline_env.spec)) == 1
+
+
+def test_abort_running_and_terminal(pipeline_env: PipelineEnv,
+                                   capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.transition(State.QUEUED)
+    record.update(pid=os.getpid())
+    assert invoke(env, "abort", "T1") == 0
+    assert "abort requested" in capsys.readouterr().out
+    assert (record.dir / "ABORT").exists()
+    assert env.store.load("T1").state == State.QUEUED
+    record.update(pid=None)
+    record.transition(State.FAILED)
+    events = record.events.read()
+    assert invoke(env, "abort", "T1") == 0
+    assert env.store.load("T1").state == State.FAILED and record.events.read() == events
+
+
+def test_abort_dead_pid(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(pid=123456789)
+    monkeypatch.setattr("orch.cli.psutil.pid_exists", lambda pid: False)
+    assert invoke(env, "abort", "T1") == 0
+    assert env.store.load("T1").state == State.ABANDONED
+    assert not (record.dir / "ABORT").exists()
+
+
+def test_config_precedence(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                           capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    monkeypatch.chdir(env.root)
+    monkeypatch.delenv("ORCH_CONFIG", raising=False)
+    assert main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    monkeypatch.setenv("ORCH_CONFIG", str(env.root / "missing.yaml"))
+    assert main(["status"]) == 2
+    assert "missing.yaml" in capsys.readouterr().err
+    assert invoke(env, "status", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == []
+    monkeypatch.setenv("ORCH_CONFIG", str(env.config.path))
+    monkeypatch.chdir(env.root / "repo")
+    assert main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_bad_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "bad.yaml"
+    config.write_text("version: 999\n", encoding="utf-8")
+    assert main(["--config", str(config), "status"]) == 2
+    output = capsys.readouterr()
+    assert "version" in output.err and str(config) in output.err and not output.out
+
+
+def test_known_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    assert invoke(env, "run", str(env.root / "missing.md")) == 2
+    assert "missing.md" in capsys.readouterr().err
+    assert invoke(env, "status", "missing-id") == 2
+    assert "missing-id" in capsys.readouterr().err
+    env.store.create(parse_task(env.spec), "quick")
+    assert invoke(env, "diff", "T1") == 2
+    assert "no worktree" in capsys.readouterr().err
+    assert invoke(env, "run", str(env.spec)) == 2
+    assert "already exists" in capsys.readouterr().err
+
+
+
+def test_diff_artifact_globs(pipeline_env: PipelineEnv,
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    env.config.project("demo").artifact_paths = ["**/*.obj"]
+    record = env.run()
+    (Path(record.meta["worktree"]) / "generated.obj").write_bytes(b"artifact")
+    for args in (("diff", "T1"), ("diff", "T1", "--stat"), ("report", "T1")):
+        assert invoke(env, *args) == 0
+        output = capsys.readouterr().out
+        assert "answer.txt" in output and "generated.obj" not in output
+
+
+@pytest.mark.parametrize("mode", ["unmet", "ignore", "merged"])
+def test_submit_dependencies(pipeline_env: PipelineEnv, mode: str,
+                              monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from orch import cli
+    from orch.taskspec import parse_task_text
+
+    env = pipeline_env
+    text = env.spec.read_text(encoding="utf-8")
+    env.spec.write_text(text.replace("project: demo", "project: demo\ndepends_on: [D1, D2]"), encoding="utf-8")
+    for task_id in ("D1", "D2") if mode == "merged" else ("D1",):
+        dep = env.store.create(parse_task_text(
+            f"---\nid: {task_id}\nproject: demo\ntitle: Dependency\n---"), "quick")
+        dep.update(state="merged" if mode == "merged" else "failed")
+
+    def launch(config: object, record: object) -> int:
+        pipeline.drive_task(config, record)
+        return os.getpid()
+
+    monkeypatch.setattr(cli, "_launch_driver", launch)
+    flags = ["--ignore-deps"] if mode == "ignore" else []
+    assert invoke(env, "submit", str(env.spec), *flags) == (2 if mode == "unmet" else 0)
+    if mode == "unmet":
+        assert not (env.store.tasks_dir / "T1").exists()
+        error = capsys.readouterr().err
+        assert "D1" in error and "D2" in error
+    else:  # "--ignore-deps" must also let the scheduler start the task
+        assert env.store.load("T1").state == State.AWAITING_REVIEW
+        assert env.store.load("T1").meta.get("ignore_deps") is (True if mode == "ignore" else None)
+
+
+_CONSOLE_PROBE = """
+import ctypes, json, subprocess, sys
+kernel32, user32 = ctypes.windll.kernel32, ctypes.windll.user32
+def visible():
+    window = kernel32.GetConsoleWindow()
+    return bool(window and user32.IsWindowVisible(window))
+if sys.argv[1] == "child":
+    print(json.dumps(visible()))
+else:
+    child = subprocess.run([sys.executable, "-c", sys.argv[3], "child"], capture_output=True, text=True)
+    open(sys.argv[2], "w").write(json.dumps({"driver": visible(), "child": json.loads(child.stdout)}))
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="console windows are Windows-specific")
+def test_background_driver_and_children_have_no_visible_console(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from orch.cli import background_options
+
+    result = tmp_path / "console.json"
+    subprocess.Popen([sys.executable, "-c", _CONSOLE_PROBE, "driver", str(result), _CONSOLE_PROBE],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     **background_options()).wait(timeout=60)
+    assert json.loads(result.read_text()) == {"driver": False, "child": False}

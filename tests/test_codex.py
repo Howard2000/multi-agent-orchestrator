@@ -1,0 +1,493 @@
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+import uuid
+
+import psutil
+import pytest
+
+from orch.codex import CodexTurn, EventParser, build_args, run_turn
+from orch.config import CodexConfig, Profile
+from orch.proc import ProcError, ProcResult, kill_tree, run_streaming
+from orch.workers import WorkerTurn
+from orch.workers.codex import CodexWorker
+
+
+PROFILE = Profile("test", "fake-model", "high")
+
+
+def test_compatibility_alias() -> None:
+    assert CodexTurn is WorkerTurn
+
+
+def test_worker_version(codex: CodexConfig, tmp_path: Path) -> None:
+    worker = CodexWorker(codex)
+    assert worker.name == "codex" and worker.type == "codex"
+    assert worker.version() == "codex-cli 0.167.0"
+    codex.wrapper = tmp_path / "missing-wrapper"
+    assert worker.version() is None
+
+
+def test_worker_env(codex: CodexConfig, tmp_path: Path) -> None:
+    turn = CodexWorker(codex).run_turn(
+        PROFILE, "Hello", cwd=tmp_path, sandbox="workspace-write", out_dir=tmp_path / "rounds",
+        round=1, env={"FAKE_CODEX_MODE": "fail"},
+    )
+    assert not turn.ok and turn.errors == ["Fake turn failed"] and turn.cost_usd is None
+    assert received(tmp_path)["stdin"] == "Hello"
+
+
+def test_unavailable_stops_turn(codex: CodexConfig, tmp_path: Path,
+                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "unavailable")
+    abort = threading.Event()
+    turn = invoke(codex, tmp_path, timeout_s=15, abort=abort)
+    assert turn.duration_s < 5
+    assert turn.unavailable and not turn.ok and not turn.timed_out and not turn.aborted
+    assert "Selected model is at capacity" in turn.unavailable_message
+    assert not abort.is_set()
+
+
+def test_user_abort_takes_priority(codex: CodexConfig, tmp_path: Path,
+                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "unavailable")
+    abort = threading.Event()
+    errors = []
+
+    def on_event(event: dict) -> None:
+        if event["kind"] == "error":
+            errors.append(event)
+            if len(errors) == codex.unavailable_after:
+                abort.set()
+
+    turn = invoke(codex, tmp_path, timeout_s=15, abort=abort, on_event=on_event)
+    assert turn.aborted and not turn.unavailable and not turn.timed_out
+
+
+@pytest.mark.parametrize(("mode", "message"), [
+    ("sandbox_error", "Setup helper exited with status 1"),
+    ("sandbox_stderr", "Sandbox users missing or incompatible"),
+])
+def test_sandbox_error_stops_turn(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                  mode: str, message: str) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", mode)
+    abort = threading.Event()
+    turn = invoke(codex, tmp_path, timeout_s=15, abort=abort)
+    assert turn.duration_s < 5
+    assert turn.sandbox_broken and turn.sandbox_error == message and message in turn.errors
+    assert not turn.ok and not turn.aborted and not turn.timed_out and not turn.unavailable
+    assert not abort.is_set()
+
+
+def test_user_abort_takes_priority_over_sandbox_error(codex: CodexConfig, tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "sandbox_error")
+    abort = threading.Event()
+
+    def on_event(event: dict) -> None:
+        if event["kind"] == "error":
+            abort.set()
+
+    turn = invoke(codex, tmp_path, timeout_s=15, abort=abort, on_event=on_event)
+    assert turn.aborted and not turn.sandbox_broken and not turn.unavailable
+
+
+def test_sandbox_exec(codex: CodexConfig, tmp_path: Path) -> None:
+    worker = CodexWorker(codex)
+    assert worker.supports_sandbox_exec()
+    script = tmp_path / "sandbox command.py"
+    script.write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "print('stdout: ' + str(Path.cwd()))\n"
+        "print('stderr: ' + os.environ['SANDBOX_TEST'], file=sys.stderr)\n"
+        "assert 'FAKE_CODEX_LOG' in os.environ\n"
+        "sys.exit(3)\n", encoding="utf-8",
+    )
+    log_path = tmp_path / "logs" / "sandbox.log"
+    result = worker.sandbox_exec([sys.executable, str(script)], cwd=tmp_path,
+                                 sandbox="workspace-write", env={"SANDBOX_TEST": "override"},
+                                 timeout_s=5, log_path=log_path)
+    assert result.exit_code == 3 and not result.timed_out and not result.aborted
+    log = log_path.read_text(encoding="utf-8")
+    assert "stdout: " + str(tmp_path) in log and "stderr: override" in log
+    assert result.duration_s > 0
+
+
+def test_sandbox_timeout(codex: CodexConfig, tmp_path: Path) -> None:
+    script = tmp_path / "hang.py"
+    script.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    result = CodexWorker(codex).sandbox_exec(
+        [sys.executable, str(script)], cwd=tmp_path, sandbox="read-only", env=None,
+        timeout_s=0.5, log_path=tmp_path / "sandbox.log",
+    )
+    assert result.timed_out and result.duration_s < 10
+
+
+@pytest.fixture
+def codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CodexConfig:
+    script = Path(__file__).with_name("fake_codex.py").resolve()
+    monkeypatch.setenv("FAKE_CODEX_MODE", "ok")
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(tmp_path / "received.json"))
+    if os.name == "nt":
+        wrapper = tmp_path / "fake.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+        return CodexConfig(wrapper, ["--json"])
+    # Keep the same tests usable on POSIX without requiring a shell wrapper.
+    wrapper = tmp_path / "fake-codex"
+    wrapper.write_text(f'#!{sys.executable}\n' + script.read_text(encoding="utf-8"), encoding="utf-8")
+    wrapper.chmod(0o755)
+    return CodexConfig(wrapper, ["--json"])
+
+
+def invoke(codex: CodexConfig, tmp_path: Path, **kwargs: Any) -> CodexTurn:
+    return run_turn(codex, PROFILE, str(kwargs.pop("prompt", "Hello worker")),
+                    cwd=tmp_path, sandbox="workspace-write", out_dir=tmp_path / "rounds",
+                    round=2, **kwargs)
+
+
+def received(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "received.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("session", [None, "resume-session"])
+def test_build_args_exact(tmp_path: Path, session: str | None) -> None:
+    config = CodexConfig(tmp_path / "wrapper.cmd", ["--json", "--skip-git-repo-check"])
+    final = tmp_path / "output dir" / "final.md"
+    expected = [str(config.wrapper), "exec"] + (["resume"] if session else [])
+    expected += ["--json", "--skip-git-repo-check", "-m", "fake-model", "-c",
+                 "model_reasoning_effort=high", "-c", "sandbox_mode=read-only", "-o", str(final)]
+    expected += [session, "-"] if session else ["--cd", str(tmp_path), "-"]
+    assert build_args(config, PROFILE, sandbox="read-only", final_path=final,
+                      cwd=tmp_path, resume_session=session) == expected
+
+
+def test_ok(codex: CodexConfig, tmp_path: Path) -> None:
+    prompt = '你好 & | < > "quoted"\nsecond line\n' + "long prompt " * 10
+    events: list[dict] = []
+    turn = invoke(codex, tmp_path, prompt=prompt, on_event=events.append)
+    assert turn.ok and turn.exit_code == 0
+    assert turn.session_id and str(uuid.UUID(turn.session_id)) == turn.session_id
+    assert turn.final_message == prompt[:40]
+    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (101, 11, 13, 3)
+    assert turn.errors == [] and not turn.timed_out and not turn.aborted
+    assert turn.duration_s > 0
+    log = received(tmp_path)
+    assert log["stdin"] == prompt  # Also proves no BOM and no cmd metacharacter expansion.
+    assert log["argv"][-1] == "-" and prompt not in log["argv"]
+    assert Path(log["cwd"]) == tmp_path
+    assert {event["kind"] for event in events} >= {"command", "message", "session", "usage"}
+    assert {"kind": "command", "cmd": "echo fake", "exit": 0} in events
+    raw = (tmp_path / "rounds/r2.codex.jsonl").read_text(encoding="utf-8")
+    assert "unrecognized configuration setting" in raw
+    assert len(raw.splitlines()) == 6
+    assert "fake stderr" in (tmp_path / "rounds/r2.codex.stderr.txt").read_text(encoding="utf-8")
+
+
+def test_resume(codex: CodexConfig, tmp_path: Path) -> None:
+    sid = str(uuid.uuid4())
+    turn = invoke(codex, tmp_path, resume_session=sid)
+    assert turn.ok and turn.session_id == sid
+    argv = received(tmp_path)["argv"]
+    assert argv[:2] == ["exec", "resume"] and argv[-2:] == [sid, "-"]
+    assert "--cd" not in argv and "-s" not in argv
+
+
+def test_fail_and_stale_final(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert invoke(codex, tmp_path).final_message
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
+    turn = invoke(codex, tmp_path)
+    assert not turn.ok and turn.exit_code == 1
+    assert turn.errors == ["Fake turn failed"]
+    assert turn.final_message == "" and turn.tokens_in == 0
+
+
+def assert_dead(pid: int) -> None:
+    try:
+        process = psutil.Process(pid)
+        process.wait(timeout=3)
+    except psutil.NoSuchProcess:
+        return
+    except psutil.TimeoutExpired:
+        kill_tree(pid)
+        pytest.fail(f"Child process {pid} survived cancellation")
+    assert not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+
+
+def test_timeout_kills_tree(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "hang")
+    started = time.monotonic()
+    turn = invoke(codex, tmp_path, timeout_s=2)
+    assert time.monotonic() - started < 10
+    assert turn.timed_out and not turn.aborted and not turn.ok
+    assert turn.final_message == ""
+    log = received(tmp_path)
+    assert_dead(log["child_pid"])
+    assert_dead(log["pid"])
+
+
+def test_abort_kills_tree(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "hang")
+    abort = threading.Event()
+    child_seen = threading.Event()
+
+    def cancel() -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if "child_pid" in received(tmp_path):
+                    child_seen.set()
+                    break
+            except (FileNotFoundError, ValueError):
+                pass
+            time.sleep(0.02)
+        abort.set()
+
+    thread = threading.Thread(target=cancel)
+    thread.start()
+    try:
+        turn = invoke(codex, tmp_path, abort=abort, timeout_s=8)
+    finally:
+        thread.join()
+    assert child_seen.is_set()
+    assert turn.aborted and not turn.timed_out and not turn.ok
+    assert_dead(received(tmp_path)["child_pid"])
+
+
+def test_garbage(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "garbage")
+    turn = invoke(codex, tmp_path)
+    assert turn.ok and turn.errors == [] and turn.final_message == "Hello worker"
+    assert "not JSON" in (tmp_path / "rounds/r2.codex.jsonl").read_text(encoding="utf-8")
+
+
+def test_prompt_stdin_required(codex: CodexConfig, tmp_path: Path) -> None:
+    codex.prompt_via_stdin = False
+    with pytest.raises(ValueError, match="prompt_via_stdin"):
+        invoke(codex, tmp_path)
+    assert not (tmp_path / "received.json").exists()
+
+
+@pytest.mark.parametrize("event_type", ["turn.failed", "error"])
+def test_zero_exit_status_and_turn_totals(
+    codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_type: str,
+) -> None:
+    def stream(args: list[str], **kwargs: Any) -> ProcResult:
+        feed = kwargs["on_stdout_line"]
+        for _ in range(2):
+            feed(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": 10, "cached_input_tokens": 2,
+                "output_tokens": 4, "reasoning_output_tokens": 1,
+            }}) + "\n")
+        feed(json.dumps({"type": event_type, "error": {"message": "reported error"}}) + "\n")
+        feed(json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": "intermediate message",
+        }}) + "\n")
+        Path(args[args.index("-o") + 1]).write_text("\ufeffFinal from file", encoding="utf-8")
+        return ProcResult(0, False, False, 0.1)
+
+    monkeypatch.setattr("orch.workers.codex.run_streaming", stream)
+    turn = invoke(codex, tmp_path)
+    assert turn.ok is (event_type != "turn.failed")
+    assert turn.errors == ["reported error"]
+    assert turn.final_message == "Final from file"
+    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (20, 4, 8, 2)
+
+
+def test_parser_usage_summed() -> None:
+    parser = EventParser()
+    event = {"type": "turn.completed", "usage": {
+        "input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 4, "reasoning_output_tokens": 1,
+    }}
+    for _ in range(2):
+        assert parser.feed(json.dumps(event)) == {"kind": "usage", "tokens_in": 10,
+            "tokens_cached_in": 2, "tokens_out": 4, "tokens_reasoning_out": 1}
+    assert (parser.tokens_in, parser.tokens_cached_in, parser.tokens_out, parser.tokens_reasoning_out) == (20, 4, 8, 2)
+
+
+@pytest.mark.parametrize("line", [
+    "", "   ", "not json", '{"type":', "[]", "null", "1", '"string"', "{}",
+    '{"type": []}', '{"type":"thread.started","thread_id":42}',
+    '{"type":"item.completed","item":null}', '{"type":"item.completed","item":[]}',
+    '{"type":"item.completed","item":{"type":"agent_message","text":{}}}',
+    '{"type":"item.completed","item":{"type":"command_execution","command":[]}}',
+    '{"type":"item.completed","item":{"type":"file_change","changes":null}}',
+    '{"type":"turn.completed","usage":[]}', '{"type":"error","message":{}}',
+    '{"type":"item.completed","item":{"type":[]}}',
+])
+def test_parser_malformed(line: str) -> None:
+    assert EventParser().feed(line) is None
+
+
+@pytest.mark.parametrize("kind", ["item.started", "item.updated"])
+@pytest.mark.parametrize("item_type", ["command_execution", "file_change", "agent_message", "error"])
+def test_parser_incomplete_items_ignored(kind: str, item_type: str) -> None:
+    assert EventParser().feed(json.dumps({"type": kind, "item": {
+        "type": item_type, "command": "cmd", "changes": [{"path": "a"}], "text": "text", "message": "error",
+    }})) is None
+
+
+def test_parser_events() -> None:
+    parser = EventParser()
+    assert parser.feed('\ufeff{"type":"thread.started","thread_id":"sid"}') == {"kind": "session", "session": "sid"}
+    assert parser.session_id == "sid"
+    assert parser.feed('{"type":"future.event"}') == {"kind": "other", "raw_type": "future.event"}
+    assert parser.feed('{"type":"item.completed","item":{"type":"reasoning"}}') == {"kind": "other", "raw_type": "reasoning"}
+    assert parser.feed('{"type":"item.completed","item":{"type":"agent_message","text":"你好"}}') == {"kind": "message", "text": "你好"}
+    assert parser.last_agent_message == "你好"
+    assert parser.feed(json.dumps({"type": "item.completed", "item": {
+        "type": "file_change", "changes": [{"path": "src/a.py", "kind": "update"}, None, {"path": 7}],
+    }})) == {"kind": "file_change", "paths": ["src/a.py"]}
+    assert parser.feed('{"type":"item.completed","item":{"type":"command_execution","command":"cmd","exit_code":"bad"}}') == {"kind": "command", "cmd": "cmd", "exit": None}
+
+
+def test_parser_errors_and_warnings() -> None:
+    parser = EventParser()
+    warning = "Codex is ignoring 1 unrecognized configuration setting. ..."
+    assert parser.feed(json.dumps({"type": "item.completed", "item": {"type": "error", "message": warning}})) is None
+    assert parser.errors == []
+    for event in [
+        {"type": "item.completed", "item": {"type": "error", "message": "item error"}},
+        {"type": "error", "message": "event error"},
+        {"type": "error", "error": {"message": "nested error"}},
+        {"type": "turn.failed", "error": {"message": "failed turn"}},
+    ]:
+        assert parser.feed(json.dumps(event))["kind"] == "error"
+    assert parser.errors == ["item error", "event error", "nested error", "failed turn"]
+    assert parser.turn_failed
+    assert parser.feed('{"type":"turn.failed","error":[]}') == {"kind": "error", "msg": "Codex turn failed"}
+
+
+@pytest.mark.parametrize("progress", [
+    {"type": "turn.completed", "usage": {}},
+    {"type": "item.completed", "item": {"type": "command_execution", "command": "echo ok"}},
+    {"type": "item.completed", "item": {"type": "file_change", "changes": []}},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}},
+])
+def test_progress_resets_unavailable_streak(progress: dict) -> None:
+    parser = EventParser()
+    errors = [
+        {"type": "error", "message": "RECONNECTING... 1/5"},
+        {"type": "item.completed", "item": {"type": "error", "message": "At CaPaCiTy"}},
+        {"type": "turn.failed", "error": {"message": "At capacity again"}},
+    ]
+    for error in errors:
+        parser.feed(json.dumps(error))
+    assert parser.unavailable_streak == 3 and parser.last_unavailable_message == "At capacity again"
+    parser.feed(json.dumps(progress))
+    assert parser.unavailable_streak == 0
+    parser.feed(json.dumps(errors[0]))
+    assert parser.unavailable_streak == 1
+    parser.feed('{"type":"error","message":"unrelated"}')
+    assert parser.unavailable_streak == 0
+
+
+def test_parser_bad_usage_fields() -> None:
+    parser = EventParser()
+    assert parser.feed(json.dumps({"type": "turn.completed", "usage": {
+        "input_tokens": "100", "cached_input_tokens": -2, "output_tokens": True, "reasoning_output_tokens": [],
+    }})) == {"kind": "usage", "tokens_in": 0, "tokens_cached_in": 0, "tokens_out": 0, "tokens_reasoning_out": 0}
+
+
+def test_streaming_encoding_env_stderr_and_eof(tmp_path: Path) -> None:
+    lines: list[str] = []
+    code = ("import os, sys; data = sys.stdin.buffer.read(); "
+            "assert data == '你好'.encode('utf-8'); "
+            "sys.stdout.buffer.write(b'line\\r\\ninvalid: \\xff\\nlast'); "
+            "sys.stderr.write(os.environ['STREAM_TEST'])")
+    result = run_streaming([sys.executable, "-c", code], cwd=tmp_path, stdin_text="你好",
+                           timeout_s=5, on_stdout_line=lines.append,
+                           stderr_path=tmp_path / "stderr.txt", env={**os.environ, "STREAM_TEST": "diagnostic"})
+    assert result.exit_code == 0 and not result.timed_out and not result.aborted
+    assert lines == ["line\r\n", "invalid: \ufffd\n", "last"]
+    assert (tmp_path / "stderr.txt").read_text(encoding="utf-8") == "diagnostic"
+
+
+def test_timeout_while_stdin_blocked(tmp_path: Path) -> None:
+    result = run_streaming([sys.executable, "-c", "import time; time.sleep(60)"],
+                           cwd=tmp_path, stdin_text="x" * 1_000_000, timeout_s=0.5)
+    assert result.timed_out and result.duration_s < 10
+
+
+def test_callback_failure_stops_process(tmp_path: Path) -> None:
+    def fail(line: str) -> None:
+        raise RuntimeError("callback failed")
+
+    with pytest.raises(ProcError, match="callback failed"):
+        run_streaming([sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(60)"],
+                      cwd=tmp_path, stdin_text=None, timeout_s=5, on_stdout_line=fail)
+
+
+def test_launch_error(tmp_path: Path) -> None:
+    with pytest.raises(ProcError, match="missing-program"):
+        run_streaming([str(tmp_path / "missing-program")], cwd=tmp_path, stdin_text=None, timeout_s=1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows preserves orphan parent PIDs")
+@pytest.mark.parametrize("discovery", ["immediate", "remembered", "missed"])
+def test_detached_descendant_inherits_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, discovery: str,
+) -> None:
+    script = tmp_path / "detach.py"
+    script.write_text('''import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+           if os.name == "nt" else {"start_new_session": True})
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL, **options,
+)
+Path("detached.pid").write_text(str(child.pid), encoding="utf-8")
+if "--wait-for-observation" in sys.argv:
+    deadline = time.monotonic() + 4
+    while not Path("observed").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+''', encoding="utf-8")
+    started = time.monotonic()
+    if discovery == "missed":
+        # Exercise the bounded join even if discovery cannot see the helper.
+        monkeypatch.setattr(psutil.Process, "children", lambda *args, **kwargs: [])
+    if discovery in ("missed", "remembered"):
+        monkeypatch.setattr(psutil, "process_iter", lambda *args, **kwargs: iter(()))
+    if discovery == "remembered":
+        original_children = psutil.Process.children
+
+        def observe(process: psutil.Process, recursive: bool = False) -> list[psutil.Process]:
+            children = original_children(process, recursive=recursive)
+            pid_file = tmp_path / "detached.pid"
+            if pid_file.exists():
+                pid = pid_file.read_text(encoding="utf-8")
+                if pid and any(child.pid == int(pid) for child in children):
+                    (tmp_path / "observed").touch()
+            return children
+
+        monkeypatch.setattr(psutil.Process, "children", observe)
+    try:
+        # Launch the interpreter directly: the Windows venv redirector would
+        # introduce an additional short-lived intermediary into this fixture.
+        args = [sys._base_executable, str(script)]
+        if discovery == "remembered":
+            args.append("--wait-for-observation")
+        result = run_streaming(args, cwd=tmp_path,
+                               stdin_text=None, timeout_s=5)
+        assert time.monotonic() - started < 10
+        assert result.exit_code == 0 and not result.timed_out
+        assert result.pipe_left_open is (discovery == "missed")
+        if discovery == "remembered":
+            assert (tmp_path / "observed").exists()
+        if discovery == "missed":
+            readers = [thread for thread in threading.enumerate() if thread.name == "proc-stdout"]
+            assert readers and all(thread.daemon for thread in readers)
+            assert result.duration_s >= 5
+        else:
+            assert_dead(int((tmp_path / "detached.pid").read_text(encoding="utf-8")))
+    finally:
+        if (tmp_path / "detached.pid").exists():
+            kill_tree(int((tmp_path / "detached.pid").read_text(encoding="utf-8")))

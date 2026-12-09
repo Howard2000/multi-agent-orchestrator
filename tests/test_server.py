@@ -1,0 +1,316 @@
+"""Per-directory server discovery, lifecycle, and CLI integration."""
+
+from collections.abc import Callable
+from dataclasses import replace
+import http.client
+from http.server import ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, TypeVar
+
+import psutil
+import pytest
+
+from orch import cli
+from orch.config import Config, load_config
+from orch.server_state import ServerState, read_state, write_state
+from orch.states import State
+from orch.store import TaskRecord, TaskStore
+from orch.taskspec import TaskSpec
+from orch.web import server
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    path = tmp_path / "config with spaces.yaml"
+    path.write_text("version: 1\nserver: {data_dir: data}\n"
+                    "workers: {fake: {type: claude-code, executable: fake}}\n"
+                    "profiles: {default: {worker: fake, model: fake, effort: low}}\n",
+                    encoding="utf-8")
+    return load_config(path)
+
+
+T = TypeVar("T")
+
+
+def wait_for(check: Callable[[], T | None]) -> T:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        result = check()
+        if result is not None:
+            return result
+        time.sleep(0.02)
+    pytest.fail("timed out waiting for server")
+
+
+def get(state: ServerState, path: str) -> Any:
+    connection = http.client.HTTPConnection(state.host, state.port, timeout=3)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        assert response.status == 200
+        return json.load(response)
+    finally:
+        connection.close()
+
+
+def state_for(pid: int) -> ServerState:
+    return ServerState(pid, psutil.Process(pid).create_time(), "localhost", 1234,
+                       "http://localhost:1234/", "test", "2026-01-01T00:00:00+00:00",
+                       "0.1.0", "config.yaml", 0)
+
+
+def test_state_identity_and_atomic_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = state_for(os.getpid())
+    write_state(tmp_path, state)
+    assert read_state(tmp_path) == state
+    with monkeypatch.context() as patch:
+        def fail_replace(*args: Any) -> None:
+            raise PermissionError("cannot replace")
+
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(PermissionError):
+            write_state(tmp_path, replace(state, port=999))
+    assert read_state(tmp_path) == state
+    for stale in (replace(state, pid_created=state.pid_created - 2), replace(state, pid=-1)):
+        write_state(tmp_path, stale)
+        assert read_state(tmp_path) is None
+        assert list(tmp_path.iterdir()) == [tmp_path / "server.json"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete-sharing behavior")
+def test_state_reader_during_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+
+    def pending_delete(path: Path, **kwargs: Any) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(path)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(Path, "read_text", pending_delete)
+    assert read_state(tmp_path) is None
+    assert attempts == 2
+
+
+def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    data_dir = config.server.data_dir
+    task = TaskStore(data_dir).create(TaskSpec("T-001", "demo", "Task", [], None, [], [], "", None), "default")
+    task.transition(State.QUEUED)
+    calls: list[str] = []
+
+    def launch(record: TaskRecord) -> int:
+        calls.append(record.id)
+        record.update(pid=os.getpid(), pid_created=psutil.Process().create_time())
+        return os.getpid()
+
+    thread = threading.Thread(target=server.run_server, args=(config,),
+                              kwargs=dict(host="127.0.0.1", port=0, schedule_interval=0.05, launch=launch))
+    thread.start()
+    try:
+        state = wait_for(lambda: read_state(data_dir))
+        assert state.port and state.url == f"http://127.0.0.1:{state.port}/"
+        assert (data_dir / "server.lock").is_file()
+        assert get(state, "/api/v1/tasks")[0]["id"] == task.id
+        assert server.run_server(config, host="invalid", port=state.port) == 0
+        assert f"orch server already running: {state.url} (pid {state.pid})" in capsys.readouterr().out
+
+        def launched_status() -> dict[str, Any] | None:
+            status = get(state, "/api/v1/server")
+            return status if status["launched_total"] else None
+
+        status = wait_for(launched_status)
+        assert calls == [task.id]
+        assert status == {"pid": state.pid, "version": state.version, "started": state.started,
+                          "uptime_s": status["uptime_s"], "url": state.url, "schedule_interval": 0.05,
+                          "last_tick": status["last_tick"], "last_tick_duration_s": status["last_tick_duration_s"],
+                          "last_tick_error": None, "launched_total": 1}
+        assert status["last_tick"] and status["last_tick_duration_s"] >= 0 and status["uptime_s"] >= 0
+
+        def fail(*args: Any, **kwargs: Any) -> list[str]:
+            raise RuntimeError("tick failure")
+
+        monkeypatch.setattr(server.scheduler, "schedule", fail)
+        assert wait_for(lambda: get(state, "/api/v1/server")["last_tick_error"]) == "tick failure"
+        assert get(state, "/api/tasks")[0]["id"] == task.id
+    finally:
+        (data_dir / "server.stop").touch()
+        thread.join(5)
+    assert not thread.is_alive()
+    for name in ("server.json", "server.stop", "server.lock"):
+        assert not (data_dir / name).exists()
+
+
+def test_detached_cli(config: Config) -> None:
+    def command(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-m", "orch.cli", "--config", str(config.path),
+                               "server", *args], capture_output=True, encoding="utf-8", timeout=25)
+
+    assert command("status").returncode == 3
+    try:
+        start = command("start", "--port", "0", "--schedule-interval", "0.1")
+        assert start.returncode == 0, start.stderr
+        state = read_state(config.server.data_dir)
+        assert state and f"orch server started: {state.url} (pid {state.pid})" in start.stdout
+        assert state.url in (config.server.data_dir / "logs" / "server.log").read_text(encoding="utf-8")
+        assert "already running" in command("start").stdout
+        status = command("status", "--json")
+        assert status.returncode == 0, status.stderr
+        info = json.loads(status.stdout)
+        assert info["pid"] == state.pid and info["config"] == str(config.path.resolve())
+        assert info["url"] == state.url and "last_tick_error" in info
+    finally:
+        stop = command("stop", "--timeout", "5")
+    assert stop.returncode == 0 and "stopped" in stop.stdout, stop.stderr
+    assert command("status").returncode == 3
+    stop = command("stop")
+    assert stop.returncode == 0 and "orch server is not running" in stop.stdout
+
+
+def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatch,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+    factory = server.make_server
+    bound: list[ThreadingHTTPServer] = []
+
+    def capture(*args: Any, **kwargs: Any) -> ThreadingHTTPServer:
+        httpd = factory(*args, **kwargs)
+        bound.append(httpd)
+        return httpd
+
+    monkeypatch.setattr(server, "make_server", capture)
+    thread = threading.Thread(target=cli.main, args=(["server", "run", "--config", str(config.path),
+                                                       "--port", "0", "--schedule-interval", "0"],))
+    thread.start()
+    try:
+        wait_for(lambda: read_state(config.server.data_dir))
+        bound[0].shutdown()
+    finally:
+        thread.join(5)
+    assert not thread.is_alive() and read_state(config.server.data_dir) is None
+    assert capsys.readouterr().err.strip() == "UI modes are not available yet; running headless"
+
+
+def test_start_failure_log_tail(config: Config, capsys: pytest.CaptureFixture[str]) -> None:
+    log = config.server.data_dir / "logs" / "server.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("".join(f"previous line {n}\n" for n in range(30)), encoding="utf-8")
+    assert cli.main(["server", "start", "--config", str(config.path), "--host", "invalid", "--port", "0"]) == 2
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 21 and lines[1] == "previous line 11"
+    assert "server.host" in lines[-1]
+    assert log.read_text(encoding="utf-8").startswith("previous line 0\n")
+    assert read_state(config.server.data_dir) is None
+
+
+def test_windows_breakaway_retry(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempted: list[int] = []
+    normal, breakaway = 0x8000200, 0x1000000
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", breakaway, raising=False)
+    monkeypatch.setattr(cli, "background_options", lambda: {"creationflags": normal})
+
+    def spawn(command: list[str], **options: Any) -> Any:
+        attempted.append(options["creationflags"])
+        if len(attempted) == 1:
+            error = PermissionError("access denied")
+            error.winerror = 5
+            raise error
+        state = state_for(os.getpid())
+        write_state(config.server.data_dir, state)
+        return psutil.Process(state.pid)
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    assert cli.main(["--config", str(config.path), "server", "start", "--port", "0"]) == 0
+    assert attempted == [normal | breakaway, normal]
+
+
+def test_stop_escalates_only_server_pid(config: Config, tmp_path: Path) -> None:
+    # Record the interpreter's actual PID on Windows, where Popen can be a venv shim.
+    pids = tmp_path / "pids"
+    script = ("import os, subprocess, sys, time\n"
+              "from pathlib import Path\n"
+              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+              "Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}', encoding='utf-8')\n"
+              "time.sleep(30)\n")
+    process = subprocess.Popen([sys.executable, "-c", script, str(pids)])
+    child = None
+    try:
+        def read_pids() -> str | None:
+            if pids.exists():
+                return pids.read_text(encoding="utf-8") or None
+            return None
+
+        contents = wait_for(read_pids)
+        pid, child_pid = map(int, contents.split())
+        child = psutil.Process(child_pid)
+        write_state(config.server.data_dir, state_for(pid))
+        assert cli.main(["--config", str(config.path), "server", "stop", "--timeout", "0.05"]) == 0
+        process.wait(timeout=5)
+        assert child.is_running() and child.status() != psutil.STATUS_ZOMBIE
+        assert read_state(config.server.data_dir) is None
+        assert not (config.server.data_dir / "server.stop").exists()
+    finally:
+        if child and child.is_running():
+            for descendant in child.children(recursive=True):
+                descendant.kill()
+            child.kill()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=5)
+
+
+def test_autostart(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                   capsys: pytest.CaptureFixture[str]) -> None:
+    args = ["--config", str(config.path), "server", "autostart"]
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert cli.main([*args, "status"]) == 2
+    assert "autostart is only supported on Windows" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "platform", "win32")
+    executable = tmp_path / "with spaces" / "python.exe"
+    executable.parent.mkdir()
+    monkeypatch.setattr(sys, "executable", str(executable))
+    commands: list[list[str]] = []
+    returncode = 0
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, returncode, stdout="task scheduler output")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for python in (executable, executable.with_name("pythonw.exe")):
+        python.touch()
+        assert cli.main([*args, "enable"]) == 0
+        assert commands.pop() == ["schtasks", "/Create", "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+                                  "/TN", "orch-server", "/TR",
+                                  f'"{python}" -m orch.cli --config "{config.path}" server start']
+    assert cli.main([*args, "disable"]) == 0
+    assert commands.pop() == ["schtasks", "/Delete", "/F", "/TN", "orch-server"]
+    returncode = 1
+    assert cli.main([*args, "status"]) == 2
+    assert commands.pop() == ["schtasks", "/Query", "/TN", "orch-server"]
+    assert "task scheduler output" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sibling", [True, False])
+def test_background_children_use_console_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                sibling: bool) -> None:
+    # Autostart runs under pythonw; a GUI-subsystem driver would give every console
+    # child (codex, git, MSBuild) its own visible window.
+    pythonw = tmp_path / "pythonw.exe"
+    pythonw.touch()
+    if sibling:
+        (tmp_path / "python.exe").touch()
+    monkeypatch.setattr(sys, "executable", str(pythonw))
+    assert cli.console_python() == str(tmp_path / ("python.exe" if sibling else "pythonw.exe"))
+
+
+def test_console_python_keeps_console_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "executable", r"C:\venv\Scripts\python.exe")
+    assert cli.console_python() == r"C:\venv\Scripts\python.exe"

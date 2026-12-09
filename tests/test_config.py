@@ -1,0 +1,543 @@
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from orch.config import ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
+from orch.workers import get_worker
+
+
+def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import cli
+
+    repository = tmp_path / "installation"
+    repository.mkdir()
+    current = tmp_path / "current"
+    current.mkdir()
+    monkeypatch.chdir(current)
+    monkeypatch.setattr(cli, "__file__", str(repository / "src/orch/cli.py"))
+    local = current / "orch.yaml"
+    fallback = repository / "orch.yaml"
+    with pytest.raises(ConfigError) as error:
+        cli._default_config_path()
+    message = str(error.value)
+    assert str(local) in message and str(fallback) in message
+    assert "--config" in message and "ORCH_CONFIG" in message
+    fallback.touch()
+    assert cli._default_config_path() == fallback
+    local.touch()
+    assert cli._default_config_path() == Path("orch.yaml")
+
+
+@pytest.fixture(autouse=True)
+def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
+@pytest.fixture
+def data() -> dict:
+    return {
+        "version": 1,
+        "codex": {"wrapper": "~/bin/codex.cmd"},
+        "profiles": {"default": {"model": "gpt-6-astra", "effort": "medium"}},
+    }
+
+
+@pytest.mark.parametrize(("value", "env", "expected"), [
+    ("${ORCH_TEST_WRAPPER}", "custom", "custom"),
+    ("${ORCH_TEST_WRAPPER:-codex}", None, "codex"),
+    ("${ORCH_TEST_WRAPPER:-codex}", "", "codex"),
+    ("${ORCH_TEST_WRAPPER:-}", None, ""),
+    (r"${ORCH_TEST_WRAPPER:-C:\tools\codex.cmd}", None, r"C:\tools\codex.cmd"),
+    ("${ORCH_TEST_WRAPPER:-~/some path/x.cmd}", None, "~/some path/x.cmd"),
+    ("$${ORCH_TEST_WRAPPER} $$ $$$$", None, "${ORCH_TEST_WRAPPER} $ $$"),
+    ("$name/$/end$", None, "$name/$/end$"),
+    ("${ORCH_TEST_WRAPPER}", "${OTHER}$$", "${OTHER}$$"),
+])
+def test_expand_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                    value: str, env: str | None, expected: str) -> None:
+    monkeypatch.delenv("ORCH_TEST_WRAPPER", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ORCH_TEST_WRAPPER", env)
+    assert expand_env(value, source=tmp_path / "orch.yaml", field="workers.codex.wrapper") == expected
+
+
+@pytest.mark.parametrize("value", [
+    "${ORCH_TEST_WRAPPER}", "${ORCH_TEST_WRAPPER", "${1INVALID}", "${BAD-NAME:-x}", "${}",
+])
+@pytest.mark.parametrize("env", [None, ""])
+def test_expand_env_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                           value: str, env: str | None) -> None:
+    monkeypatch.delenv("ORCH_TEST_WRAPPER", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ORCH_TEST_WRAPPER", env)
+    source = tmp_path / "orch.yaml"
+    with pytest.raises(ConfigError) as error:
+        expand_env(value, source=source, field="workers.codex.wrapper")
+    assert str(source) in str(error.value)
+    assert "workers.codex.wrapper" in str(error.value)
+    if value == "${ORCH_TEST_WRAPPER}":
+        assert "ORCH_TEST_WRAPPER" in str(error.value)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("env", [None, "custom", "bin/x.cmd", "~/bin/x.cmd"])
+def test_wrapper_expansion(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                           legacy: bool, env: str | None) -> None:
+    monkeypatch.delenv("ORCH_TEST_WRAPPER", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ORCH_TEST_WRAPPER", env)
+    data["codex"]["wrapper"] = "${ORCH_TEST_WRAPPER:-codex}"
+    data["codex"]["common_args"] = ["${ORCH_TEST_WRAPPER}"]
+    data["server"] = {"data_dir": "${ORCH_TEST_WRAPPER}"}
+    if not legacy:
+        data["workers"] = {"codex": {"type": "codex", **data.pop("codex")}}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    expected = tmp_path / "bin/x.cmd" if env and "/" in env else Path(env or "codex")
+    assert config.codex.wrapper == expected
+    assert config.codex.common_args == ["${ORCH_TEST_WRAPPER}"]
+    assert config.server.data_dir == tmp_path / "${ORCH_TEST_WRAPPER}"
+
+
+@pytest.mark.parametrize("filename", ["orch.example.yaml", "examples/toy/orch.yaml"])
+@pytest.mark.parametrize("env", [None, "~/bin/custom.cmd"])
+def test_shared_config_wrappers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                filename: str, env: str | None) -> None:
+    monkeypatch.delenv("ORCH_CODEX_WRAPPER", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ORCH_CODEX_WRAPPER", env)
+    config = load_config(Path(__file__).resolve().parents[1] / filename)
+    assert config.codex.wrapper == (tmp_path / "bin/custom.cmd" if env else Path("codex"))
+
+
+@pytest.mark.parametrize("env", [None, "claude", "~/bin/claude.cmd"])
+def test_claude_wrapper_expansion(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                  env: str | None) -> None:
+    monkeypatch.delenv("ORCH_TEST_WRAPPER", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ORCH_TEST_WRAPPER", env)
+    data["workers"] = {"claude": {"type": "claude-code", "wrapper": "${ORCH_TEST_WRAPPER:-claude}"}}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    expected = str(tmp_path / "bin/claude.cmd") if env and env.startswith("~") else "claude"
+    assert config.workers["claude"].executable == expected
+    data["workers"]["claude"] = {"type": "claude-code", "executable": "${ORCH_TEST_WRAPPER}"}
+    assert parse_config(data, tmp_path / "orch.yaml").workers["claude"].executable == "${ORCH_TEST_WRAPPER}"
+
+
+def test_wrapper_home_reference(data: dict, tmp_path: Path) -> None:
+    data["codex"]["wrapper"] = "${HOME}/bin/x.cmd"
+    assert parse_config(data, tmp_path / "orch.yaml").codex.wrapper == tmp_path / "bin/x.cmd"
+
+
+def test_example_loads(tmp_path: Path) -> None:
+    config = load_config(Path(__file__).resolve().parents[1] / "orch.example.yaml")
+    assert set(config.profiles) == {"quick", "default", "deep", "max", "review"}
+    assert len(config.ab_set) == 5
+    assert config.server.data_dir == tmp_path / ".orch"
+    project = config.project("cpp-app")
+    assert project.build is not None
+    assert "MSBuild.exe" in project.build.cmd
+    assert project.build.warning_baseline == ".orch/cpp-app-warnings.txt"
+    assert project.tests[0].cwd == "Code/Data"
+    assert project.tests[0].timeout_is_pass
+    assert project.tests[0].pass_if.log_forbid == ["Exception", "崩溃"]
+
+
+def test_defaults(data: dict, tmp_path: Path) -> None:
+    config = parse_config(data, tmp_path / "orch.yaml")
+    assert config.server.host == "127.0.0.1"
+    assert config.server.port == 8765
+    assert config.server.data_dir == tmp_path / ".orch"
+    assert config.codex.wrapper == tmp_path / "bin/codex.cmd"
+    assert config.codex.common_args == []
+    assert config.codex.prompt_via_stdin
+    assert config.codex.encoding == "utf-8"
+    assert config.codex.unavailable_patterns == ["at capacity", r"Reconnecting\.\.\. \d+/\d+"]
+    assert config.codex.unavailable_after == 6
+    assert config.codex.sandbox_preflight is True
+    assert config.codex.sandbox_preflight_cmd == ["whoami"]
+    assert config.codex.sandbox_repair_hint is None
+    assert config.codex.sandbox_error_patterns == [
+        "sandbox users missing or incompatible", "setup helper exited with status",
+    ]
+    assert config.projects == {}
+    assert config.ab_set == []
+    assert config.limits == Limits()
+    assert config.limits.auto_recover_driver == 1
+    assert config.limits.unavailable_retries == 2
+    assert config.limits.unavailable_backoff_s == [60, 300]
+    assert config.routing.rules == []
+    assert config.routing.default == "default"
+    assert config.routing.escalate_after_fix_rounds == 2
+    assert config.routing.ladder == []
+    assert config.workers == {"codex": config.codex}
+    assert config.codex.name == "codex" and config.profile("default").worker == "codex"
+
+
+def test_planning_paths(data: dict, tmp_path: Path) -> None:
+    data["projects"] = {"demo": {"repo": "repo", "base_branch": "main", "worktree_root": "wt"}}
+    source = tmp_path / "orch.yaml"
+    project = parse_config(data, source).project("demo")
+    assert project.planning_dir == tmp_path
+    assert project.tasks_dir == tmp_path / "tasks/demo"
+    assert project.plan_path == tmp_path / "plans/demo.yaml"
+    assert project.notes_dir == tmp_path / "progress/demo"
+    data["projects"]["demo"]["planning_dir"] = "shared"
+    assert parse_config(data, source).project("demo").planning_dir == tmp_path / "shared"
+    data["projects"]["demo"]["planning_dir"] = str(tmp_path / "absolute")
+    assert parse_config(data, source).project("demo").planning_dir == tmp_path / "absolute"
+    data["projects"]["demo"]["planning_dir"] = 123
+    with pytest.raises(ConfigError, match="planning_dir"):
+        parse_config(data, source)
+
+
+def test_workers(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {
+        "codex": {"type": "codex", **data.pop("codex")},
+        "claude": {"type": "claude-code", "executable": "claude", "common_args": ["--verbose"],
+                   "permission_mode": "acceptEdits", "encoding": "utf-8"},
+    }
+    data["profiles"]["claude-default"] = {"worker": "claude", "model": "sonnet", "effort": "medium"}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    assert isinstance(config.codex, CodexConfig)
+    assert config.workers["claude"] == ClaudeCodeConfig("claude", "claude", ["--verbose"])
+    for profile_name, worker_type in [("default", "codex"), ("claude-default", "claude-code")]:
+        profile = config.profile(profile_name)
+        worker = get_worker(config, profile)
+        assert worker.name == profile.worker and worker.type == worker_type
+
+
+@pytest.mark.parametrize("executable", ["claude", "bin/claude.cmd", "~/bin/claude.cmd"])
+def test_claude_only(data: dict, tmp_path: Path, executable: str) -> None:
+    del data["codex"]
+    data["workers"] = {"claude": {"type": "claude-code", "executable": executable}}
+    data["profiles"]["default"]["worker"] = "claude"
+    config = parse_config(data, tmp_path / "orch.yaml")
+    worker = config.workers["claude"]
+    assert isinstance(worker, ClaudeCodeConfig)
+    assert worker.executable == ("claude" if executable == "claude" else str(tmp_path / "bin/claude.cmd"))
+    assert worker.common_args == [] and worker.permission_mode == "acceptEdits" and worker.encoding == "utf-8"
+    with pytest.raises(ConfigError, match="workers.codex"):
+        _ = config.codex
+
+
+def test_legacy_with_other_worker(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {"claude": {"type": "claude-code", "executable": "claude"}}
+    assert set(parse_config(data, tmp_path / "orch.yaml").workers) == {"codex", "claude"}
+
+
+def test_duplicate_codex(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {"codex": {"type": "codex", "wrapper": "wrapper.cmd"}}
+    with pytest.raises(ConfigError, match="workers.codex.*legacy codex"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_unknown_worker(data: dict, tmp_path: Path) -> None:
+    data["profiles"]["default"]["worker"] = "missing"
+    with pytest.raises(ConfigError, match="profiles.default.worker.*missing"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize("worker,field", [
+    ({"type": "codex", "wrapper": "wrapper.cmd", "executable": "claude"}, "executable"),
+    ({"type": "claude-code", "executable": "claude", "wrapper": "wrapper.cmd"}, "wrapper"),
+    ({"type": "claude-code", "executable": "claude", "prompt_via_stdin": True}, "prompt_via_stdin"),
+    ({"type": "codex", "wrapper": "wrapper.cmd", "permission_mode": "acceptEdits"}, "permission_mode"),
+    ({"type": "codex"}, "wrapper"),
+    ({"type": "claude-code"}, "executable"),
+    ({"type": "unknown"}, "type"),
+    ({"wrapper": "wrapper.cmd"}, "type"),
+    ({"type": "claude-code", "executable": "claude", "common_args": "bad"}, "common_args"),
+])
+def test_worker_validation(data: dict, tmp_path: Path, worker: dict, field: str) -> None:
+    data["workers"] = {"test": worker}
+    with pytest.raises(ConfigError, match=f"workers.test.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_single_named_profile(data: dict, tmp_path: Path) -> None:
+    data["profiles"]["only"] = data["profiles"].pop("default")
+    assert resolve_profile(parse_config(data, tmp_path / "orch.yaml"), []).name == "only"
+
+
+@pytest.fixture
+def project_data(data: dict) -> dict:
+    data["projects"] = {"demo": {"repo": "~/repo", "base_branch": "main", "worktree_root": "~/wt"}}
+    return data
+
+
+def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
+    source = tmp_path / "config/orch.yaml"
+    project_data["projects"]["demo"]["standing_rules"] = "rules/demo.md"
+    p = parse_config(project_data, source).project("demo")
+    assert (p.branch_name, p.merge_method, p.delete_branch_after_merge) == ("orch/{id}", "merge-commit", False)
+    assert p.repo == tmp_path / "repo"
+    assert p.worktree_root == tmp_path / "wt"
+    assert p.standing_rules == source.parent / "rules/demo.md"
+    assert (p.isolation, p.sandbox, p.max_changed_files) == ("worktree", "workspace-write", 15)
+    assert p.build is None and p.tests == [] and p.forbidden_paths == []
+    assert p.worker_temp == "worktree"
+    project_data["projects"]["demo"].update(
+        repo="repo", worktree_root="wt", standing_rules="~/rules.md",
+        build={"cmd": "build"}, tests=[{"name": "smoke", "cmd": "test"}], worker_temp="inherit",
+    )
+    p = parse_config(project_data, source).project("demo")
+    assert p.repo == source.parent / "repo"
+    assert p.worker_temp == "inherit"
+    assert p.worktree_root == source.parent / "wt"
+    assert p.standing_rules == tmp_path / "rules.md"
+    assert p.build is not None
+    assert (p.build.cwd, p.build.timeout_min, p.build.error_parser) == (".", 20, "msbuild")
+    assert p.build.warning_baseline is None
+    assert p.tests[0].cwd == "." and p.tests[0].timeout_sec == 120
+    assert p.tests[0].timeout_is_pass and p.tests[0].pass_if.no_crash
+    assert p.tests[0].pass_if.log_forbid == []
+
+
+@pytest.mark.parametrize("template", ["{other}", "{id!r}", "{id[0]}", "{base", "bad..{id}",
+                                      "{id}/.hidden", "{project}.lock/{id}", "-bad", "bad//{id}",
+                                      "bad@{id} ", "bad*", "{id}.", "HEAD"])
+def test_invalid_branch_template(project_data: dict, tmp_path: Path, template: str) -> None:
+    project_data["projects"]["demo"]["branch_name"] = template
+    with pytest.raises(ConfigError, match=r"projects\.demo\.branch_name"):
+        parse_config(project_data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("version", 2), ("version", True), ("version", "1"), ("version", None),
+    ("typo", {}), ("codex", {}), ("profiles", {}),
+    ("profiles.default.effort", "extreme"),
+    ("projects.demo.sandbox", "unsafe"), ("projects.demo.isolation", "copy"),
+    ("projects.demo.merge_method", "fast"), ("projects.demo.delete_branch_after_merge", "yes"),
+    ("projects.demo.worker_temp", "elsewhere"),
+    ("projects.demo.build.error_parser", "gcc"),
+    ("projects.demo.build.timeout_min", 0),
+    ("routing.default", "missing"),
+    ("routing.rules", [{"tags": [], "use": "missing"}]),
+    ("routing.escalate.ladder", ["missing"]),
+    ("routing.escalate.after_fix_rounds", 0),
+    ("projects.demo.tests", [{"name": "smoke", "cmd": "test", "timeout_sec": -1}]),
+    ("server", []), ("codex.common_args", "--json"),
+    ("codex.prompt_via_stdin", "true"),
+])
+def test_validation(project_data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    project_data["projects"]["demo"]["build"] = {"cmd": "build"}
+    target = project_data
+    keys = field.split(".")
+    for key in keys[:-1]:
+        target = target.setdefault(key, {})
+    target[keys[-1]] = value
+    with pytest.raises(ConfigError) as error:
+        parse_config(project_data, tmp_path / "invalid.yaml")
+    assert "invalid.yaml" in str(error.value)
+    assert field in str(error.value)
+
+
+@pytest.mark.parametrize("field", [
+    field for field, default in vars(Limits()).items() if type(default) is int
+])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
+def test_positive_integer_limits(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["limits"] = {field: value}
+    if field in {"auto_recover_driver", "unavailable_retries"} and value == 0:
+        assert getattr(parse_config(data, tmp_path / "orch.yaml").limits, field) == 0
+        return
+    with pytest.raises(ConfigError, match=field):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_unavailable_config(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {"custom": {"type": "codex", **data.pop("codex"),
+                                  "unavailable_after": 3, "unavailable_patterns": ["overloaded"]}}
+    data["profiles"]["default"]["worker"] = "custom"
+    data["limits"] = {"unavailable_retries": 1, "unavailable_backoff_s": [0, 1]}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    worker = config.workers["custom"]
+    assert isinstance(worker, CodexConfig)
+    assert worker.unavailable_patterns == ["overloaded"] and worker.unavailable_after == 3
+    assert config.limits.unavailable_retries == 1 and config.limits.unavailable_backoff_s == [0, 1]
+
+
+def test_sandbox_config(data: dict, tmp_path: Path) -> None:
+    settings = {
+        "sandbox_preflight": False, "sandbox_preflight_cmd": ["probe", "--flag"],
+        "sandbox_repair_hint": "Repair this worker", "sandbox_error_patterns": [r"setup failed: \d+"],
+    }
+    data["workers"] = {"named": {"type": "codex", **data.pop("codex"), **settings}}
+    for profile in data["profiles"].values():
+        profile["worker"] = "named"
+    worker = parse_config(data, tmp_path / "orch.yaml").workers["named"]
+    assert all(getattr(worker, key) == value for key, value in settings.items())
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("sandbox_preflight", "false"),
+    ("sandbox_preflight_cmd", []),
+    ("sandbox_preflight_cmd", [False]),
+    ("sandbox_repair_hint", ["repair"]),
+    ("sandbox_error_patterns", ["("]),
+])
+def test_invalid_sandbox_config(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["workers"] = {"codex": {"type": "codex", **data.pop("codex"), field: value}}
+    with pytest.raises(ConfigError, match=rf"orch\.yaml.*workers\.codex\.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("unavailable_after", -1), ("unavailable_after", 0), ("unavailable_after", True),
+    ("unavailable_patterns", ["("]), ("unavailable_patterns", [10]), ("unavailable_patterns", "busy"),
+])
+def test_invalid_worker_unavailable_config(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["workers"] = {"codex": {"type": "codex", **data.pop("codex"), field: value}}
+    with pytest.raises(ConfigError, match=rf"orch\.yaml.*workers\.codex\.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize("value", [[], [-1], [True], [0.5], "0", None])
+def test_invalid_unavailable_backoff(data: dict, tmp_path: Path, value: Any) -> None:
+    data["limits"] = {"unavailable_backoff_s": value}
+    with pytest.raises(ConfigError, match=r"orch\.yaml.*limits\.unavailable_backoff_s"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_routing_and_lookup(data: dict, tmp_path: Path) -> None:
+    data["profiles"].update({name: {"model": "model", "effort": "low"} for name in ("quick", "deep", "review")})
+    data["routing"] = {
+        "rules": [{"tags": ["rename", "shared"], "use": "quick"}, {"tags": ["shared"], "use": "deep"}],
+        "default": "default", "escalate": {"ladder": ["quick", "default", "deep"]},
+    }
+    config = parse_config(data, tmp_path / "orch.yaml")
+    assert resolve_profile(config, ["shared"], "review").name == "review"
+    assert resolve_profile(config, ["unmatched", "shared"]).name == "quick"
+    assert resolve_profile(config, ["other"]).name == "default"
+    assert escalate(config, "quick") == "default"
+    assert escalate(config, "default") == "deep"
+    assert escalate(config, "deep") is None
+    assert escalate(config, "review") is None
+    for lookup in (lambda: config.profile("missing"), lambda: config.project("missing"),
+                   lambda: resolve_profile(config, [], "missing")):
+        with pytest.raises(ConfigError, match="missing"):
+            lookup()
+
+
+@pytest.mark.parametrize("text", ["[broken", "[]", "", "version: 1"])
+def test_bad_file(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="bad.yaml"):
+        load_config(path)
+
+
+def test_bom_and_missing_file(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    with pytest.raises(ConfigError, match="orch.yaml"):
+        load_config(path)
+    path.write_text('\ufeffversion: 1\ncodex: {wrapper: wrapper.cmd}\nprofiles: {default: {model: model, effort: low}}', encoding="utf-8")
+    assert load_config(path).codex.wrapper == Path("wrapper.cmd")
+
+
+@pytest.mark.parametrize("location", [
+    "", "server", "codex", "profiles.default", "routing", "routing.rules[0]",
+    "routing.escalate", "limits", "projects.demo", "projects.demo.build",
+    "projects.demo.tests[0]", "projects.demo.tests[0].pass_if",
+])
+def test_unknown_keys_in_every_mapping(project_data: dict, tmp_path: Path, location: str) -> None:
+    project_data.update(server={}, limits={}, routing={
+        "rules": [{"tags": [], "use": "default"}], "escalate": {},
+    })
+    project_data["projects"]["demo"].update(
+        build={"cmd": "build"}, tests=[{"name": "smoke", "cmd": "test", "pass_if": {}}],
+    )
+    target = project_data
+    for part in location.split(".") if location else []:
+        target = target[part[:-3]][0] if part.endswith("[0]") else target[part]
+    target["timeout_secs"] = 120
+    source = tmp_path / "typo.yaml"
+    with pytest.raises(ConfigError) as error:
+        parse_config(project_data, source)
+    field = f"{location}.timeout_secs" if location else "timeout_secs"
+    assert str(error.value) == f"{source}: {field} is an unknown key"
+
+
+def test_null_sections_load_with_defaults(tmp_path: Path) -> None:
+    path = tmp_path / "null.yaml"
+    path.write_text('''version: 1
+codex:
+  wrapper: wrapper.cmd
+  common_args:
+profiles:
+  default: {model: model, effort: low}
+server:
+limits:
+routing:
+ab_set:
+projects:
+  demo:
+    repo: repo
+    base_branch: main
+    worktree_root: wt
+    build:
+    tests:
+''', encoding="utf-8")
+    config = load_config(path)
+    assert (config.server.host, config.server.port) == ("127.0.0.1", 8765)
+    assert config.server.data_dir == tmp_path / ".orch"
+    assert config.limits == Limits()
+    assert config.limits.auto_recover_driver == 1
+    assert config.codex.common_args == [] and config.ab_set == []
+    assert config.routing.default == "default" and config.routing.rules == []
+    assert config.project("demo").tests == []
+    assert config.project("demo").build is None
+
+
+def test_null_nested_sections(project_data: dict, tmp_path: Path) -> None:
+    project_data["routing"] = {"rules": None, "escalate": None}
+    project_data["projects"]["demo"]["tests"] = [{"name": "smoke", "cmd": "test", "pass_if": None}]
+    config = parse_config(project_data, tmp_path / "orch.yaml")
+    assert config.routing.rules == [] and config.routing.ladder == []
+    assert config.routing.escalate_after_fix_rounds == 2
+    assert config.project("demo").tests[0].pass_if.no_crash
+    assert config.project("demo").tests[0].pass_if.log_forbid == []
+    project_data["projects"] = None
+    assert parse_config(project_data, tmp_path / "orch.yaml").projects == {}
+
+
+@pytest.mark.parametrize(("section", "message"), [
+    ("codex", "codex.wrapper"), ("profiles", "at least one profile"),
+])
+def test_null_required_sections_still_require_fields(data: dict, tmp_path: Path, section: str, message: str) -> None:
+    data[section] = None
+    with pytest.raises(ConfigError, match=message):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize("mode", ["auto", "orchestrator", "agent+verify", "invalid"])
+def test_validation_config(data: dict, tmp_path: Path, mode: str) -> None:
+    data["projects"] = {"demo": {"repo": ".", "base_branch": "main", "worktree_root": "wt",
+                                  "validation": mode, "artifact_paths": ["**/*.obj"]}}
+    if mode == "invalid":
+        with pytest.raises(ConfigError, match="projects.demo.validation"):
+            parse_config(data, tmp_path / "orch.yaml")
+    else:
+        project = parse_config(data, tmp_path / "orch.yaml").project("demo")
+        assert project.validation == mode and project.artifact_paths == ["**/*.obj"]
+
+
+@pytest.mark.parametrize("limit", [None, 1, 3, 0, -1, True, 1.5, "2"])
+def test_project_concurrency(project_data: dict, tmp_path: Path, limit: object) -> None:
+    project_data["projects"]["demo"].update(max_parallel_tasks=limit, exclusive_tests=True)
+    if limit is None or type(limit) is int and limit >= 1:
+        project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+        assert project.max_parallel_tasks == limit and project.exclusive_tests
+    else:
+        with pytest.raises(ConfigError, match="projects.demo.max_parallel_tasks"):
+            parse_config(project_data, tmp_path / "orch.yaml")
+
+
+def test_exclusive_tests_config(project_data: dict, tmp_path: Path) -> None:
+    project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert project.max_parallel_tasks is None and not project.exclusive_tests
+    project_data["projects"]["demo"]["exclusive_tests"] = "true"
+    with pytest.raises(ConfigError, match="projects.demo.exclusive_tests"):
+        parse_config(project_data, tmp_path / "orch.yaml")

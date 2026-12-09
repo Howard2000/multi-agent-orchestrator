@@ -1,0 +1,141 @@
+# orch
+
+**为"Claude 规划、Codex 编码"设计的确定性编排器。**
+
+[English](README.md) · [设计文档](DESIGN.md) · [更新记录](CHANGELOG.md)
+
+`orch` 让规划 agent（Claude Code）把代码改动交给编码 agent（OpenAI Codex CLI），拿回来的结果已经**隔离、编译、测试、审计过，可以直接交给人审查**。规划者不用为编译错误花 token，任何 agent 也都不能自己合入代码。
+
+```
+ 你 ──► Claude Code（规划 / 审查）──orch CLI──► orch（确定性程序）
+                                                 │  队列 · 状态机 · worktree · 审计 · 事件日志
+                                                 ▼
+                                   每个任务一个驱动进程 ──► Codex Worker
+                                                 │          在独立的 git worktree + workspace-write 沙箱里改代码
+                                                 ▼
+                           按配置编译 / 测试 ──► 错误自动回灌给同一个 Codex 会话
+                                                 ▼
+                           awaiting_review ──► Claude 审查（通过 / 打回）
+                                                 ▼
+                           awaiting_human ──► 由你批准、合入（只能在 CLI 或 TUI 里操作）
+```
+
+## 为什么用它
+
+- **默认隔离**：每个任务有自己的 git worktree 和分支（`orch/<id>`）；Worker 在 Codex 的 `workspace-write` 沙箱里运行，从不提交。
+- **编译-修复循环不花规划者的 token**：编译和测试命令只来自你的配置，在沙箱外执行；去重后的前 N 条错误自动回灌给同一个 Codex 会话。
+- **每次改动都审计**：每一轮检查 HEAD 是否被移动、是否改了禁止的路径、改动文件数是否超限、有没有按进程名杀进程。
+- **合入始终由人掌控**：批准和合并只存在于 CLI 和 TUI，永远不通过 HTTP 暴露；用 `orch setup-claude` 接入的 Claude Code 会话执行这两个命令会被拦截。
+- **唯一数据源**：每个任务有一个只追加的 `events.jsonl`，状态、报告、TUI、甘特图和统计都由它推导。
+- **为真实、不稳定的环境而做**：驱动进程死掉会被发现并自动恢复；模型满载时会重试；每个任务开工前先检查沙箱；base 分支检出在另一个 worktree 时也能正确合并。
+
+## 现状
+
+0.1 版。已在一个真实的 C++/MSBuild 项目上日常使用，但还很年轻。
+
+- **以 Windows 10/11 为主**，Linux 和 macOS 未测试。
+- Worker：**Codex CLI**（另有一个实验性的 Claude Code Worker 适配器）。
+- 规划者：围绕 **Claude Code** 设计（任何能执行 `orch` 命令的 agent 或脚本都可以）。
+
+## 前置条件
+
+- Windows 10/11、[git](https://git-scm.com/)、[uv](https://docs.astral.sh/uv/)（用来提供 Python 3.11+）
+- [Codex CLI](https://github.com/openai/codex)，并已登录。支持自定义 wrapper 脚本（`workers.codex.wrapper` 或环境变量 `ORCH_CODEX_WRAPPER`）。
+- 可选：[Claude Code](https://claude.com/claude-code)，作为规划者。
+
+## 安装
+
+```powershell
+git clone <本仓库地址> orch
+cd orch
+uv sync              # 安装 orch、TUI 和测试工具
+uv run orch --help
+```
+
+`uv sync` 会一并安装可选依赖 `orch[tui]`（`textual` 和 `ruamel.yaml`）；核心只依赖 `pyyaml` 和 `psutil`。
+
+## 快速上手（toy 示例，约 2 分钟）
+
+```powershell
+uv run python examples/toy/setup_toy.py                      # 在 ~/orch-toy 建一个带"编译器"的小仓库
+uv run orch --config examples/toy/orch.yaml doctor toy       # 探测沙箱能力，不花 token
+uv run orch --config examples/toy/orch.yaml run examples/toy/tasks/T-0001.md
+uv run orch --config examples/toy/orch.yaml report T-0001
+uv run orch --config examples/toy/orch.yaml diff T-0001
+```
+
+任务应停在 `awaiting_review`：Codex 加了一个函数，toy "编译器"按一条它事先猜不到的规则拒绝了第一次提交，orch 把错误回灌回去，直到编译通过。不想调用 Codex 时，可以用 `uv run python examples/toy/probe_toy.py` 检查示例环境。
+
+## 用在你自己的项目上
+
+1. **接入项目**：在 TUI 里交互完成（`uv run orch tui`，按 `,` 进入 Settings，再按 `n` 新增项目），或用命令行：
+   ```powershell
+   uv run orch --config my-orch.yaml project add cpp-app --repo D:/src/cpp-app
+   ```
+   orch 会识别构建系统（MSBuild、CMake、uv/pytest、npm/pnpm/yarn、cargo、go），预填编译和测试命令，在保留注释的前提下写入配置，再跑一次快速 `doctor`。全部配置项见 [`orch.example.yaml`](orch.example.yaml)。
+2. **写任务说明**：一个带 YAML frontmatter 的 Markdown 文件：
+   ```markdown
+   ---
+   id: T-0007
+   project: cpp-app
+   title: 调度器释放槽位提前一个周期
+   tags: [bugfix]
+   base_branch: topic-x        # 可选；提交时记录并锁定
+   files_hint: [src/engine/Engine.cpp]
+   acceptance: [build: pass]
+   ---
+   ## 背景 / 要改什么 / 不要动什么 / 验收标准
+   ```
+3. **提交、等待、审查**
+   ```powershell
+   uv run orch submit tasks/T-0007.md
+   uv run orch wait T-0007            # 阻塞到任务停下
+   uv run orch report T-0007
+   uv run orch diff T-0007
+   uv run orch review T-0007 --pass --notes decisions.md      # 或 --request-changes comments.md
+   ```
+4. **批准与合入（只能由人执行）**：`orch approve T-0007 --merge`，或在 TUI 里按 `a`。只批准不合入时任务停在 `approved`，之后用 `orch merge`（TUI 里按 `m`）或手工 `git merge` 合入，orch 会自动识别手工合并。
+
+### 让 Claude Code 来驱动
+
+```powershell
+uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
+```
+
+这会在目标项目里安装 `orch-workflow` skill、`orch` 命令的权限，以及阻止该会话批准或合并的 hook 和 deny 规则。之后由 Claude 写任务说明、提交、在后台等待、审查，你只负责批准。
+
+## Server 和 TUI
+
+```powershell
+uv run orch server start            # 可选的单实例后台服务（只监听 127.0.0.1）
+uv run orch server autostart enable # 登录时自动启动（Windows 任务计划程序，不需要管理员权限）
+uv run orch tui
+```
+
+server 负责调度排队中的任务、恢复死掉的驱动，并提供 JSON API（`/api/v1`，L1 写操作需要 `server.json` 里的令牌）。任务的执行从不依赖它。
+
+TUI 有四个视图：**Tasks**（可筛选的任务列表和状态灯，带概览、时间线、Diff、日志、报告、事件几个页面）、**Gantt**（按里程碑对比计划与实际）、**Agents**（运行中的 Worker、会话、token、进程树、槽位占用）和 **Settings**（全局与项目配置、doctor、新增项目）。按 `?` 查看按键。
+
+## 安全模型
+
+- Worker 在专用 worktree 里、以 Codex 的 `workspace-write` 沙箱运行；默认从不使用 `danger-full-access`。
+- 编译和测试命令只来自配置，agent 不能自己添加。
+- 批准与合并属于 **L2** 操作：只在 CLI 和 TUI 里提供，从不通过 HTTP 暴露。Claude Code 的 hook 用来防止误操作，不是针对以你的身份运行的恶意进程的安全边界。
+- 详见 [SECURITY.md](SECURITY.md)。
+
+## 配置与数据
+
+- `orch.yaml`：Worker、模型**档案**（任务引用档案名而不是模型名）、按标签的**路由**及失败升级梯度、各种限制（并发、超时、token 预算、恢复）和项目。真实项目的配置建议放在私有规划仓库里，用 `--config` 或 `ORCH_CONFIG` 指向它。
+- 数据：`~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}`，文件即数据库。
+
+## 这个项目是怎么开发的
+
+orch 本身就按它支持的方式开发：每个改动由 Claude Code 先写任务说明（见 [`specs/`](specs/)，共同约定在 [`specs/_conventions.md`](specs/_conventions.md)），交给 Codex 实现，Claude 审查 diff 并跑完整测试后再提交。设计文档见 [DESIGN.md](DESIGN.md)。
+
+## 参与贡献
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 许可证
+
+[Apache License 2.0](LICENSE)

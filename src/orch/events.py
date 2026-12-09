@@ -1,0 +1,63 @@
+"""Thread-safe, append-only JSON event logs."""
+
+from datetime import datetime
+from enum import Enum
+import json
+from pathlib import Path
+import threading
+from typing import Any
+
+
+EVENT_TYPES = frozenset({"state", "codex", "codex_event", "build", "test", "audit", "review", "human", "merge", "error", "handoff", "lock", "recovery"})
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _json_default(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else str(value)
+
+
+class EventLog:
+    def __init__(self, path: Path, task_id: str) -> None:
+        self.path = path
+        self.task_id = task_id
+        self._lock = threading.Lock()
+
+    def append(self, type: str, round: int | None = None, **fields: Any) -> dict:
+        if type not in EVENT_TYPES:
+            raise ValueError(f"{self.path}: invalid event type {type!r}")
+        reserved = fields.keys() & {"ts", "task", "type", "round"}
+        if reserved:
+            raise ValueError(f"{self.path}: reserved event fields: {', '.join(sorted(reserved))}")
+        with self._lock:
+            event = {"ts": now_iso(), "task": self.task_id, "type": type, **fields}
+            if round is not None:
+                event["round"] = round
+            line = json.dumps(event, ensure_ascii=False, default=_json_default)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+                stream.flush()
+        return json.loads(line)
+
+    def read(self, types: set[str] | None = None) -> list[dict]:
+        events = []
+        with self._lock:
+            try:
+                stream = self.path.open(encoding="utf-8-sig", errors="replace")
+            except FileNotFoundError:
+                return []
+            with stream:
+                for line in stream:
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict) and (types is None or event.get("type") in types):
+                        events.append(event)
+        return events
+
+    def tail(self, n: int) -> list[dict]:
+        return self.read()[-n:] if n > 0 else []

@@ -1,0 +1,68 @@
+version: 1
+
+server:
+  host: 127.0.0.1
+  port: 8765
+  data_dir: ~/.orch
+
+workers:
+  codex:
+    type: codex
+    wrapper: ${ORCH_CODEX_WRAPPER:-codex}  # Set ORCH_CODEX_WRAPPER to use a custom wrapper path.
+    common_args: [--skip-git-repo-check, --json]
+    prompt_via_stdin: true
+    encoding: utf-8
+
+profiles:
+  quick: { model: gpt-6-astra, effort: low }
+  default: { model: gpt-6-astra, effort: medium }
+  deep: { model: gpt-6-astra, effort: high }
+  max: { model: gpt-6-astra, effort: xhigh }
+  review: { model: codex-auto-review, effort: medium }
+
+ab_set: [gpt-6-astra, gpt-6-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-5.6-sol]
+
+routing:
+  rules:
+    - { tags: [trivial, rename, format], use: quick }
+    - { tags: [bugfix, feature], use: default }
+    - { tags: [concurrency, deadlock, scheduler-core], use: deep }
+  default: default
+  escalate:
+    after_fix_rounds: 2
+    ladder: [quick, default, deep, max]
+
+limits:
+  max_parallel_workers: 2
+  max_fix_rounds: 4
+  max_review_rounds: 3
+  turn_timeout_min: 30
+  task_timeout_min: 180
+  token_budget_per_task: 400000
+
+projects:
+  cpp-app:
+    repo: D:/src/cpp-app
+    validation: auto
+    artifact_paths: ["**/x64/**", "**/*.obj", "__pycache__/**"]
+    base_branch: main
+    worktree_root: D:/.orch-wt
+    isolation: worktree
+    sandbox: workspace-write
+    forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
+    max_changed_files: 15
+    standing_rules: rules/example.md
+    build:
+      cmd: >-
+        "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"
+        Code/Build/App.sln /p:Configuration=Debug /p:Platform=x64 /m /v:minimal /nologo
+      timeout_min: 20
+      error_parser: msbuild
+      warning_baseline: .orch/cpp-app-warnings.txt
+    tests:
+      - name: smoke
+        cwd: Code/Data
+        cmd: ../Build/x64/Debug/App.exe --headless
+        timeout_sec: 120
+        timeout_is_pass: true
+        pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }

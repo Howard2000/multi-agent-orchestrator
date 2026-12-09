@@ -1,0 +1,850 @@
+from dataclasses import dataclass, replace
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import psutil
+import pytest
+import yaml
+
+from orch import pipeline
+from orch.config import BuildSpec, Config, ConfigError, TestSpec as CommandTest, load_config
+from orch.pipeline import RunOptions, build_report, run_task
+from orch.proc import ProcResult, kill_tree
+from orch.states import State
+from orch.store import StoreError, TaskRecord, TaskStore
+from orch.worktree import WorktreeError, git
+from orch.workers import WorkerTurn
+from orch.config import ClaudeCodeConfig
+
+
+@dataclass
+class PipelineEnv:
+    root: Path
+    config: Config
+    spec: Path
+    store: TaskStore
+    command: str
+
+    def run(self, opts: RunOptions | None = None) -> TaskRecord:
+        return run_task(self.config, self.spec, self.store, opts or RunOptions())
+
+    def history(self) -> list[dict]:
+        return [json.loads(line) for line in
+                (self.root / "history.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def pipeline_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PipelineEnv:
+    # Keep Git settings and all child artifacts independent of the user's home.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("FAKE_CODEX_SEQUENCE", "FAKE_CODEX_COUNTER"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fixed")
+    monkeypatch.setenv("FAKE_CODEX_LOG", str(tmp_path / "received.json"))
+    monkeypatch.setenv("FAKE_CODEX_HISTORY", str(tmp_path / "history.jsonl"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(["-c", "init.defaultBranch=main", "init"], repo)
+    git(["config", "user.name", "Pipeline Test"], repo)
+    git(["config", "user.email", "pipeline@example.invalid"], repo)
+    git(["config", "core.autocrlf", "false"], repo)
+    for name in ("answer.txt", "protected.txt"):
+        (repo / name).write_text("original\n", encoding="utf-8")
+    git(["add", "."], repo)
+    git(["commit", "-m", "base"], repo)
+    script = Path(__file__).with_name("fake_codex.py").resolve()
+    if os.name == "nt":
+        wrapper = tmp_path / "fake.cmd"
+        wrapper.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+    else:
+        wrapper = tmp_path / "fake-codex"
+        wrapper.write_text(f"#!{sys.executable}\n" + script.read_text(encoding="utf-8"), encoding="utf-8")
+        wrapper.chmod(0o755)
+    validator = tmp_path / "validate.py"
+    validator.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        "ok = Path('answer.txt').read_text(encoding='utf-8').strip() == 'fixed'\n"
+        "if not ok: print('answer.txt(3,2): error C1234: expected fixed')\n"
+        "print('answer.txt(1): warning C4321: sample warning')\n"
+        "sys.exit(0 if ok else 1)\n", encoding="utf-8",
+    )
+    command = '{python} "' + str(validator) + '"'
+    config_path = tmp_path / "orch.yaml"
+    config_path.write_text(yaml.safe_dump({
+        "version": 1, "server": {"data_dir": str(tmp_path / "data")},
+        "codex": {"wrapper": str(wrapper), "common_args": ["--json"]},
+        "profiles": {"quick": {"model": "fake-quick", "effort": "low"},
+                     "deep": {"model": "fake-deep", "effort": "high"}},
+        "routing": {"default": "quick", "escalate": {
+            "after_fix_rounds": 2, "ladder": ["quick", "deep"]}},
+        "projects": {"demo": {"repo": str(repo), "base_branch": "main",
+                               "worktree_root": str(tmp_path / "worktrees"),
+                               "forbidden_paths": ["protected.txt"]}},
+    }), encoding="utf-8")
+    spec = tmp_path / "task.md"
+    spec.write_text("---\nid: T1\nproject: demo\ntitle: 修复 answer\n"
+                    "files_hint: [answer.txt]\nacceptance: [Works]\n---\n修改内容。\n",
+                    encoding="utf-8")
+    config = load_config(config_path)
+    return PipelineEnv(tmp_path, config, spec, TaskStore(config.server.data_dir), command)
+
+
+def sequence(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, modes: str) -> None:
+    monkeypatch.setenv("FAKE_CODEX_SEQUENCE", modes)
+    monkeypatch.setenv("FAKE_CODEX_COUNTER", str(env.root / "counter"))
+
+
+def transitions(record: TaskRecord) -> list[str]:
+    return [event["to"] for event in record.events.read({"state"})]
+
+
+def test_happy_path(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    rules = env.root / "rules.md"
+    rules.write_text("\ufeffKeep the public API.", encoding="utf-8")
+    env.config.project("demo").standing_rules = rules
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    assert transitions(record) == ["draft", "queued", "preparing", "coding", "awaiting_review"]
+    meta = env.store.load("T1").meta
+    assert meta == record.meta
+    assert meta["round"] == 1 and meta["pid"] is None
+    assert meta["branch"] == "orch/T1" and meta["base_commit"]
+    assert meta["session"] and meta["tokens_billable"] == 103
+    assert (Path(meta["worktree"]) / "answer.txt").read_text(encoding="utf-8") == "fixed\n"
+    assert (env.config.project("demo").repo / "answer.txt").read_text(encoding="utf-8") == "original\n"
+    assert "Keep the public API." in env.history()[0]["stdin"]
+    codex = record.events.read({"codex"})[0]
+    assert (codex["tokens_in"], codex["tokens_cached_in"], codex["tokens_out"],
+            codex["tokens_reasoning_out"]) == (101, 11, 13, 3)
+    assert codex["profile"] == "quick" and codex["ok"] and codex["exit"] == 0
+    assert codex["worker"] == "codex" and codex["cost_usd"] is None
+    assert {event["kind"] for event in record.events.read({"codex_event"})} == {"command", "file_change"}
+    preflight, audit = record.events.read({"audit"})
+    assert preflight["check"] == "sandbox_preflight" and preflight["ok"]
+    assert audit["changed"] == ["answer.txt"]
+    report = (record.dir / "report.md").read_text(encoding="utf-8")
+    assert report == build_report(env.store.load("T1"))
+    for text in ("修复 answer", "awaiting_review", "fake-quick", "Round 1", "answer.txt",
+                 "Diff --stat", "no violations", "Final Codex message"):
+        assert text in report
+    assert record.round_path(1, "final.md").read_text(encoding="utf-8") in report
+
+
+@pytest.mark.parametrize(("exit_code", "timed_out", "enabled", "sandbox", "hint"), [
+    (0, False, True, "workspace-write", None),
+    (1, False, True, "workspace-write", None),
+    (0, True, True, "workspace-write", "Fix this worker"),
+    (1, False, False, "workspace-write", None),
+    (1, False, True, "danger-full-access", None),
+])
+def test_sandbox_preflight(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                           exit_code: int, timed_out: bool, enabled: bool,
+                           sandbox: str, hint: str | None) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.sandbox = sandbox
+    env.config.codex.sandbox_preflight = enabled
+    env.config.codex.sandbox_preflight_cmd = ["custom", "probe"]
+    env.config.codex.sandbox_repair_hint = hint
+    calls: list[str] = []
+    log_lines = [f"probe line {index}" for index in range(25)]
+
+    def sandbox_exec(args: list[str], **kwargs: Any) -> ProcResult:
+        calls.append("preflight")
+        assert args == ["custom", "probe"]
+        assert kwargs["cwd"] == project.worktree_root / "T1"
+        assert kwargs["sandbox"] == sandbox and kwargs["timeout_s"] == 60
+        assert Path(kwargs["env"]["TEMP"]).parent == kwargs["cwd"]
+        assert kwargs["log_path"].name == "r1.sandbox-preflight.txt"
+        kwargs["log_path"].write_text("\n".join(log_lines), encoding="utf-8")
+        return ProcResult(exit_code, timed_out, False, 0.5)
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        calls.append("turn")
+        return WorkerTurn("session", 0, "", 1, 0, 0, 0, 0.1, False, False, [], True)
+
+    worker = SimpleNamespace(name="codex", run_turn=turn, supports_sandbox_exec=lambda: True,
+                             sandbox_exec=sandbox_exec)
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile: worker)
+    record = env.run()
+    events = [event for event in record.events.read({"audit"})
+              if event.get("check") == "sandbox_preflight"]
+    if not enabled or sandbox == "danger-full-access":
+        assert not events and calls == ["turn"]
+        assert record.state == State.AWAITING_REVIEW
+        return
+    preflight, = events
+    ok = exit_code == 0 and not timed_out
+    assert (preflight["round"], preflight["ok"], preflight["duration_s"]) == (1, ok, 0.5)
+    if ok:
+        assert record.state == State.AWAITING_REVIEW and calls == ["preflight", "turn"]
+    else:
+        assert record.state == State.FAILED and calls == ["preflight"]
+        assert record.events.tail(1)[0]["reason"] == "sandbox_unavailable"
+        error, = record.events.read({"error"})
+        assert error["reason"] == "sandbox_unavailable"
+        assert error["message"].splitlines() == log_lines[-20:]
+        assert (error["hint"] == hint if hint is not None else
+                "orch doctor <project>" in error["hint"] and "orch reopen <task>" in error["hint"])
+        assert error["hint"] in (record.dir / "report.md").read_text(encoding="utf-8")
+        assert not record.meta["session"] and record.meta["tokens_billable"] == 0
+        assert not record.events.read({"codex"})
+
+
+def test_sandbox_error_during_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    monkeypatch.setenv("FAKE_CODEX_MODE", "sandbox_error")
+    env.config.codex.sandbox_repair_hint = "Repair this worker"
+    record = env.run()
+    assert record.state == State.FAILED and len(env.history()) == 1
+    turn, error, failed = record.events.tail(3)
+    assert turn["type"] == "codex" and turn["sandbox_broken"]
+    assert error["reason"] == failed["reason"] == "sandbox_unavailable"
+    assert error["message"] == "Setup helper exited with status 1"
+    assert error["hint"] == "Repair this worker"
+
+
+@pytest.mark.parametrize("parsed_errors", [True, False])
+def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                          parsed_errors: bool) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command, error_parser="msbuild" if parsed_errors else "none")
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    assert transitions(record) == ["draft", "queued", "preparing", "coding", "building",
+                                   "fixing", "building", "awaiting_review"]
+    history = env.history()
+    assert "answer.txt(3,2): error C1234: expected fixed" in history[1]["stdin"]
+    assert "build step failed in round 1" in history[1]["stdin"]
+    turns = record.events.read({"codex"})
+    assert turns[0]["session"] == turns[1]["session"] == history[1]["argv"][-2]
+    assert history[1]["argv"][:2] == ["exec", "resume"]
+    builds = record.events.read({"build"})
+    assert [build["ok"] for build in builds] == [False, True]
+    assert builds[0]["error_count"] == int(parsed_errors)
+    assert builds[1]["warning_count"] == int(parsed_errors)
+    if parsed_errors:
+        assert builds[0]["errors"][0]["code"] == "C1234"
+        assert builds[1]["new_warnings"][0]["code"] == "C4321"
+    assert record.meta["tokens_billable"] == 206
+
+
+@pytest.mark.parametrize("worker_temp", ["worktree", "inherit"])
+def test_worker_temp_environment(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                 worker_temp: str) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.worker_temp = worker_temp
+    project.build = BuildSpec(env.command)
+    project.forbidden_paths.append(".orch-tmp/**")
+    project.max_changed_files = 1
+    inherited = env.root / "inherited-temp"
+    inherited.mkdir()
+    monkeypatch.setenv("TEMP", str(inherited))
+    monkeypatch.setenv("TMP", str(inherited))
+    monkeypatch.setenv("FAKE_CODEX_WRITE_TEMP", "1")
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    expected = Path(record.meta["worktree"]) / ".orch-tmp" if worker_temp == "worktree" else inherited
+    assert (expected / "worker-temp.txt").is_file()
+    assert all(call["env"] == {"TEMP": str(expected), "TMP": str(expected)} for call in env.history())
+    assert ".orch-tmp" not in json.dumps(record.events.read({"audit"}))
+    assert record.meta["validation_outputs"] == []
+
+
+@pytest.mark.parametrize("validation", ["build", "tests", "both"])
+def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
+                                    monkeypatch: pytest.MonkeyPatch, validation: str) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.max_changed_files = 1
+    project.forbidden_paths.append("out/**")
+    validator = env.root / "validate.py"
+    validator.write_text(
+        "from pathlib import Path\n"
+        "Path('out').mkdir(exist_ok=True)\n"
+        "Path('out/artifact.bin').write_bytes(Path('answer.txt').read_bytes())\n"
+        + validator.read_text(encoding="utf-8"), encoding="utf-8",
+    )
+    if validation == "build":
+        project.build = BuildSpec(env.command)
+    else:
+        project.tests = [CommandTest("artifact", env.command)]
+        if validation == "both":
+            project.build = BuildSpec('{python} -c "print(123)"')
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    assert all(event.get("reason") != "audit_violation" for event in record.events.read())
+    audits = [event for event in record.events.read({"audit"}) if "violations" in event]
+    assert audits[0]["ignored"] == []
+    assert audits[1]["ignored"] == ["out/artifact.bin"]
+    assert audits[1]["changed"] == audits[1]["round_changed"] == ["answer.txt"]
+    assert audits[1]["forbidden"] == audits[1]["violations"] == []
+    assert not audits[1]["too_many"]
+    assert env.store.load("T1").meta["validation_outputs"] == ["out/artifact.bin"]
+    assert "ignored 1 validation outputs" in build_report(record)
+
+
+def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command)
+    env.config.limits.max_fix_rounds = 1
+    monkeypatch.setenv("FAKE_CODEX_MODE", "broken")
+    record = env.run()
+    assert record.state == State.FAILED and record.round == 2
+    assert record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert len(env.history()) == 2 and record.meta["pid"] is None
+
+
+def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command)
+    sequence(env, monkeypatch, "broken,broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.meta["profile"] == "deep"
+    models = [call["argv"][call["argv"].index("-m") + 1] for call in env.history()]
+    assert models == ["fake-quick", "fake-quick", "fake-deep"]
+    escalation = [event for event in record.events.read({"codex_event"}) if event["kind"] == "escalate"]
+    assert len(escalation) == 1
+    assert escalation[0]["from"] == "quick" and escalation[0]["to"] == "deep"
+    assert escalation[0]["round"] == 2
+
+
+def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    monkeypatch.setenv("FAKE_CODEX_MODE", "forbidden")
+    env.config.project("demo").build = BuildSpec(env.command)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    assert record.events.tail(1)[0]["reason"] == "audit_violation"
+    audit = record.events.read({"audit"})[-1]
+    assert audit["forbidden"] == ["protected.txt"] and audit["violations"]
+    assert not record.events.read({"build"})
+    assert "Forbidden paths changed: protected.txt" in build_report(record)
+
+
+def test_codex_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
+    record = pipeline_env.run()
+    assert record.state == State.FAILED
+    assert record.events.read({"error"})[0]["message"] == "Fake turn failed"
+    assert [event["check"] for event in record.events.read({"audit"})] == ["sandbox_preflight"]
+    assert record.meta["pid"] is None and (record.dir / "report.md").exists()
+
+
+def test_kill_by_name_warning(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        kwargs["on_event"]({"kind": "command", "cmd": "taskkill /IM python.exe", "exit": 0})
+        return WorkerTurn("session", 0, "", 0, 0, 0, 0, 0.1, False, False, [], True)
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    record = pipeline_env.run()
+    assert record.state == State.AWAITING_REVIEW
+    warning, audit = record.events.read({"audit"})
+    assert (warning["round"], warning["warning"], warning["cmd"]) == (
+        1, "kill_by_name", "taskkill /IM python.exe",
+    )
+    assert audit["violations"] == []
+    assert "- Warnings:\n  - kill_by_name: taskkill /IM python.exe" in build_report(record)
+
+
+@pytest.mark.parametrize("saved_session", [True, False])
+def test_unavailable_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                           saved_session: bool) -> None:
+    env = pipeline_env
+    env.config.limits.unavailable_backoff_s = [0]
+    mode = "unavailable" if saved_session else "unavailable_without_session"
+    sequence(env, monkeypatch, f"{mode},fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 1
+    first, second = env.history()
+    interrupted, success = record.events.read({"codex"})
+    assert interrupted["unavailable"] and not success["unavailable"]
+    assert interrupted["round"] == success["round"] == 1
+    assert record.meta["tokens_billable"] == 6 + 103
+    if saved_session:
+        assert second["argv"][1] == "resume"
+        assert second["argv"][-2] == interrupted["session"] == success["session"]
+        assert second["stdin"] == (
+            "Your previous turn was interrupted by a model service error. Continue the task from where you "
+            "stopped; inspect the current changes first."
+        )
+    else:
+        assert second["argv"][1] != "resume"
+        assert second["stdin"] == first["stdin"] and interrupted["session"] is None
+    error, = record.events.read({"error"})
+    assert error["reason"] == "worker_unavailable" and error["attempt"] == 1
+    assert error["message"] == "Reconnecting... 1/5 (Selected model is at capacity...)"
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+def test_unavailable_exhausted(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                               retries: int) -> None:
+    env = pipeline_env
+    env.config.limits.unavailable_retries = retries
+    env.config.limits.unavailable_backoff_s = [7]
+    delays = []
+
+    class Abort(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            delays.append(timeout)
+            return False
+
+    monkeypatch.setenv("FAKE_CODEX_MODE", "unavailable")
+    record = env.run(RunOptions(abort=Abort()))
+    assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "worker_unavailable"
+    assert delays == [7] * retries
+    assert [e["attempt"] for e in record.events.read({"error"})] == list(range(1, retries + 2))
+    assert len(env.history()) == retries + 1
+    assert all(e["unavailable"] for e in record.events.read({"codex"}))
+
+
+@pytest.mark.parametrize("user_abort", [True, False])
+def test_unavailable_backoff_stops(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                   user_abort: bool) -> None:
+    pipeline_env.config.limits.task_timeout_min = 1
+    pipeline_env.config.limits.unavailable_backoff_s = [120]
+    elapsed = 0.0
+
+    class Abort(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal elapsed
+            assert timeout == 60
+            if user_abort:
+                self.set()
+            else:
+                elapsed += timeout
+            return self.is_set()
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setenv("FAKE_CODEX_MODE", "unavailable")
+    record = pipeline_env.run(RunOptions(abort=Abort()))
+    if user_abort:
+        assert record.state == State.ABANDONED and record.events.tail(1)[0]["reason"] == "aborted"
+    else:
+        assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "task_timeout"
+    assert len(pipeline_env.history()) == 1
+
+
+def assert_dead(pid: int) -> None:
+    try:
+        process = psutil.Process(pid)
+        process.wait(timeout=3)
+    except psutil.NoSuchProcess:
+        return
+    except psutil.TimeoutExpired:
+        kill_tree(pid)
+        pytest.fail(f"Process {pid} survived abort")
+    assert not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+
+
+def test_abort_file_kills_tree(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    monkeypatch.setenv("FAKE_CODEX_MODE", "hang")
+    # A finite fallback ensures a broken poller cannot hang the test suite.
+    env.config.limits.turn_timeout_min = 0.15
+    observed = threading.Event()
+
+    def cancel() -> None:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                log = json.loads((env.root / "received.json").read_text(encoding="utf-8"))
+                if log.get("child_pid"):
+                    (env.store.tasks_dir / "T1" / "ABORT").touch()
+                    observed.set()
+                    return
+            except (FileNotFoundError, ValueError):
+                pass
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=cancel)
+    thread.start()
+    try:
+        record = env.run()
+    finally:
+        thread.join(timeout=7)
+    assert observed.is_set()
+    assert record.state == State.ABANDONED and record.meta["pid"] is None
+    assert not any(t.name == "orch-abort-T1" for t in threading.enumerate())
+    log = json.loads((env.root / "received.json").read_text(encoding="utf-8"))
+    assert_dead(log["pid"])
+    assert_dead(log["child_pid"])
+
+
+@pytest.mark.parametrize("with_build", [False, True])
+def test_test_failure_fix(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                          with_build: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    if with_build:
+        project.build = BuildSpec('{python} -c "print(123)"')
+    project.tests = [CommandTest("smoke", env.command)]
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    assert [test["ok"] for test in record.events.read({"test"})] == [False, True]
+    prompt = env.history()[1]["stdin"]
+    for text in ("test step failed", "smoke: exit=1", "timed_out=False", "crashed=True",
+                 "forbidden_hits=[]", "expected fixed"):
+        assert text in prompt
+    states = transitions(record)
+    assert states[states.index("fixing") + 1] == ("building" if with_build else "testing")
+    assert "Test smoke: ok=True" in build_report(record)
+
+
+@pytest.mark.parametrize("budget", [102, 103])
+def test_billable_budget(pipeline_env: PipelineEnv, budget: int) -> None:
+    env = pipeline_env
+    env.config.limits.token_budget_per_task = budget
+    env.config.project("demo").tests = [CommandTest("smoke", env.command)]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.meta["tokens_billable"] == 103
+    assert record.events.tail(1)[0].get("over_budget", False) == (budget < 103)
+    assert record.events.read({"test"})[0]["ok"]
+    assert not record.events.read({"error"})
+    assert f"Billable tokens: 103 (this cycle: 103 / {budget})" in build_report(record)
+
+
+@pytest.mark.parametrize("last_turn", ["fixed", "broken"])
+def test_cumulative_budget(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                           last_turn: str) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command)
+    env.config.limits.token_budget_per_task = 150
+    sequence(env, monkeypatch, "broken," + last_turn)
+    record = env.run()
+    assert record.meta["tokens_billable"] == 206
+    if last_turn == "fixed":
+        assert record.state == State.AWAITING_REVIEW
+        assert record.events.tail(1)[0]["over_budget"]
+    else:
+        assert record.state == State.FAILED
+        assert record.events.tail(1)[0]["reason"] == "token_budget"
+    assert len(record.events.read({"build"})) == 2
+    assert len([event for event in record.events.read({"audit"}) if "violations" in event]) == 2
+
+
+def test_rework_budget_base(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.limits.token_budget_per_task = 150
+    record = env.run()
+    comments = env.root / "comments.md"
+    comments.write_text("Fix this.", encoding="utf-8")
+    record.update(review_comments_path=str(comments), driver_recoveries=1)
+    record.transition(State.CHANGES_REQUESTED)
+    env.config.project("demo").build = BuildSpec(env.command)
+    sequence(env, monkeypatch, "broken,fixed")
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW
+    assert record.meta["driver_recoveries"] == 0
+    assert record.meta["budget_base"] == 103
+    assert record.meta["tokens_billable"] == 309
+    assert len(env.history()) == 3
+    assert "Billable tokens: 309 (this cycle: 206 / 150)" in build_report(record)
+
+
+def test_task_timeout(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    elapsed = [0.0]
+    worker = pipeline.get_worker(pipeline_env.config, pipeline_env.config.profile("quick"))
+    original = worker.run_turn
+
+    def turn(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        elapsed[0] = 61
+        return result
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    pipeline_env.config.limits.task_timeout_min = 1
+    record = pipeline_env.run()
+    assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "task_timeout"
+
+
+def test_preparation_exception(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").base_branch = "missing-branch"
+    with pytest.raises(WorktreeError, match="missing-branch"):
+        env.run()
+    record = env.store.load("T1")
+    assert record.state == State.FAILED and record.meta["pid"] is None
+    assert record.events.read({"error"})[0]["error_type"] == "WorktreeError"
+    assert "No worktree" in (record.dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_keyboard_interrupt(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    abort = threading.Event()
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=interrupt))
+    record = pipeline_env.run(RunOptions(abort=abort))
+    assert record.state == State.ABANDONED and abort.is_set()
+    assert record.meta["pid"] is None and (record.dir / "report.md").exists()
+
+
+def test_pre_cancelled(pipeline_env: PipelineEnv) -> None:
+    abort = threading.Event()
+    abort.set()
+    record = pipeline_env.run(RunOptions(abort=abort))
+    assert record.state == State.ABANDONED and record.meta["worktree"] is None
+    assert not (pipeline_env.root / "history.jsonl").exists()
+
+
+def test_in_place_and_override(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").isolation = "in-place"
+    record = env.run(RunOptions(profile="deep"))
+    assert record.state == State.AWAITING_REVIEW and record.meta["profile"] == "deep"
+    assert Path(record.meta["worktree"]) == env.config.project("demo").repo
+    assert record.meta["branch"] == "main"
+    assert "answer.txt" in build_report(record)
+
+
+@pytest.mark.parametrize("step", ["build", "test"])
+def test_abort_during_validation(pipeline_env: PipelineEnv, step: str) -> None:
+    env = pipeline_env
+    script = env.root / "hang.py"
+    ready = env.root / "validation.pid"
+    script.write_text(
+        "import os, sys, time\nfrom pathlib import Path\n"
+        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n", encoding="utf-8",
+    )
+    command = '{python} "' + str(script) + '" "' + str(ready) + '"'
+    project = env.config.project("demo")
+    if step == "build":
+        project.build = BuildSpec(command, timeout_min=0.15)
+    else:
+        project.tests = [CommandTest("hanging", command, timeout_sec=9)]
+    abort = threading.Event()
+
+    def cancel() -> None:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if ready.exists() and ready.read_text(encoding="utf-8").strip():
+                abort.set()
+                return
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=cancel)
+    thread.start()
+    try:
+        record = env.run(RunOptions(abort=abort))
+    finally:
+        thread.join(timeout=7)
+    assert abort.is_set() and record.state == State.ABANDONED
+    assert not record.events.read({step})[0]["ok"]
+    assert record.meta["pid"] is None
+    assert_dead(int(ready.read_text(encoding="utf-8")))
+
+
+def test_report_write_failure_clears_pid(pipeline_env: PipelineEnv,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    original = Path.write_text
+
+    def write(path: Path, *args: Any, **kwargs: Any) -> int:
+        if path.name == "report.md":
+            raise OSError("report disk failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+    with pytest.raises(StoreError, match="report.md.*report disk failure"):
+        pipeline_env.run()
+    record = pipeline_env.store.load("T1")
+    assert record.state == State.FAILED and record.meta["pid"] is None
+    assert record.events.read({"error"})[-1]["error_type"] == "StoreError"
+
+
+def test_missing_standing_rules(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").standing_rules = env.root / "missing-rules.md"
+    with pytest.raises(ConfigError, match="projects.demo.standing_rules"):
+        env.run()
+    record = env.store.load("T1")
+    assert record.state == State.FAILED and record.meta["pid"] is None
+    assert (record.dir / "report.md").exists()
+
+
+@pytest.mark.parametrize("destination", ["claude", "another-codex"])
+def test_escalation_switches_worker(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                    destination: str) -> None:
+    env = pipeline_env
+    env.config.workers[destination] = (
+        ClaudeCodeConfig(destination, "unused-claude", []) if destination == "claude"
+        else replace(env.config.codex, name=destination)
+    )
+    env.config.profiles["deep"] = replace(env.config.profile("deep"), worker=destination)
+    env.config.routing.escalate_after_fix_rounds = 1
+    env.config.project("demo").build = BuildSpec(env.command)
+    monkeypatch.setenv("FAKE_CODEX_MODE", "broken")
+    original = pipeline.get_worker
+    calls: list[dict] = []
+    cost = 0.125 if destination == "claude" else None
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        calls.append({"profile": profile, "prompt": prompt, **kwargs})
+        (kwargs["cwd"] / "answer.txt").write_text("fixed\n", encoding="utf-8")
+        (kwargs["out_dir"] / f"r{kwargs['round']}.final.md").write_text("fixed", encoding="utf-8")
+        return WorkerTurn("new-worker-session", 0, "fixed", 20, 5, 3, 0,
+                          0.1, False, False, [], True, cost_usd=cost)
+
+    def worker(config: Config, profile: Any) -> Any:
+        if profile.worker == destination:
+            return SimpleNamespace(name=destination, run_turn=turn)
+        return original(config, profile)
+
+    monkeypatch.setattr(pipeline, "get_worker", worker)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    assert len(calls) == 1 and calls[0]["resume_session"] is None
+    assert calls[0]["prompt"].startswith(env.history()[0]["stdin"])
+    assert "## Previous attempt" in calls[0]["prompt"]
+    assert "build step failed in round 1" in calls[0]["prompt"]
+    assert "expected fixed" in calls[0]["prompt"]
+    switches = [event for event in record.events.read({"codex_event"}) if event["kind"] == "worker_switch"]
+    assert len(switches) == 1 and switches[0]["from"] == "codex" and switches[0]["to"] == destination
+    turns = record.events.read({"codex"})
+    assert turns[0]["session"] != turns[1]["session"] == "new-worker-session"
+    assert turns[1]["worker"] == destination and turns[1]["cost_usd"] == cost
+    assert record.meta["tokens_billable"] == 121 and record.meta["profile"] == "deep"
+
+
+@pytest.mark.parametrize("worker,build,tests,required,expected", [
+    (None, True, True, False, "orchestrator"),
+    ("codex", True, None, False, "agent+verify"),
+    ("other", True, True, False, "orchestrator"),
+    ("codex", True, False, True, "orchestrator"),
+    ("codex", True, True, True, "agent+verify"),
+    ("codex", False, True, False, "orchestrator"),
+])
+def test_validation_auto(pipeline_env: PipelineEnv, worker: str | None, build: bool,
+                         tests: bool | None, required: bool, expected: str) -> None:
+    from orch.doctor import capabilities_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    if required:
+        project.tests = [CommandTest("check", env.command)]
+    if worker is not None:
+        path = capabilities_path(env.config, project.name)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"worker": worker, "capabilities": {
+            "sandbox_build": build, "sandbox_tests": tests,
+        }}), encoding="utf-8")
+    assert pipeline.resolve_validation_mode(env.config, project, "codex") == expected
+    for explicit in ("orchestrator", "agent+verify"):
+        project.validation = explicit
+        assert pipeline.resolve_validation_mode(env.config, project, "other") == explicit
+
+
+def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.validation = "agent+verify"
+    project.artifact_paths = ["**/*.obj"]
+    project.forbidden_paths.append("**/*.obj")
+    project.max_changed_files = 1
+    project.build = BuildSpec(env.command)
+    project.tests = [CommandTest("check", env.command)]
+    monkeypatch.setenv("FAKE_CODEX_VALIDATION", "1")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    assert record.meta["validation_mode"] == "agent+verify"
+    coding = next(e for e in record.events.read({"state"}) if e["to"] == "coding")
+    assert coding["validation_mode"] == "agent+verify"
+    turn = record.events.read({"codex"})[0]
+    assert turn["validation_mode"] == "agent+verify" and turn["self_validation_runs"] == 2
+    audit = record.events.read({"audit"})[-1]
+    assert audit["changed"] == ["answer.txt"] and audit["ignored"] == ["build.obj"]
+    assert not audit["violations"]
+    assert record.events.read({"build"})[0]["ok"]
+    assert record.events.read({"test"})[0]["ok"]
+    prompt = env.history()[0]["stdin"]
+    assert "{python}" not in prompt and sys.executable in prompt
+    assert record.meta["worktree"] in prompt and "Do not build" not in prompt
+    assert "build.obj" not in build_report(record)
+
+
+@pytest.mark.parametrize("outcome", ["release", "abort", "timeout"])
+def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                              outcome: str) -> None:
+    from orch.locks import FileLock, test_lock_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.exclusive_tests = True
+    project.build = BuildSpec(env.command)
+    project.tests = [CommandTest("smoke", env.command, timeout_sec=0.1)]
+    abort = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    path = test_lock_path(env.config.server.data_dir, project.name)
+    original_enter = FileLock.__enter__
+
+    def enter(lock: FileLock) -> FileLock:
+        if lock.timeout == 0.05:
+            waiting.set()
+        return original_enter(lock)
+
+    monkeypatch.setattr(FileLock, "__enter__", enter)
+    called: list[float] = []
+
+    def run_test(test: CommandTest, worktree: Path, log_path: Path, **kwargs: Any) -> pipeline.TestResult:
+        assert release.is_set()
+        assert path.exists()
+        called.append(test.timeout_sec)
+        return pipeline.TestResult(test.name, True, 0, False, False, 0, False, [], log_path)
+
+    monkeypatch.setattr(pipeline, "run_test", run_test)
+    observed: list[bool] = []
+    holder = FileLock(path, timeout=1)
+    with holder:
+        def control() -> None:
+            if not waiting.wait(10):
+                abort.set()
+                return
+            observed.append(env.store.load("T1").state == State.TESTING)
+            # Waiting exceeds the test's timeout; its configured timeout stays intact.
+            time.sleep(0.2)
+            if outcome == "abort":
+                abort.set()
+            elif outcome == "timeout":
+                env.config.limits.task_timeout_min = 0.0001
+            else:
+                release.set()
+                holder.__exit__(None, None, None)
+
+        thread = threading.Thread(target=control)
+        thread.start()
+        try:
+            record = env.run(RunOptions(abort=abort))
+        finally:
+            thread.join(timeout=11)
+    assert observed == [True]
+    assert record.events.read({"build"})[0]["ok"]  # build runs with lock held
+    if outcome == "release":
+        assert record.state == State.AWAITING_REVIEW
+        assert called == [0.1]
+        locks = record.events.read({"lock"})
+        assert len(locks) == 1 and locks[0]["waited_s"] >= 0.2
+    else:
+        assert not called and not record.events.read({"lock"})
+        assert record.state == (State.ABANDONED if outcome == "abort" else State.FAILED)
+        assert record.events.tail(1)[0]["reason"] == ("aborted" if outcome == "abort" else "task_timeout")

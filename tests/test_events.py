@@ -1,0 +1,82 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from enum import Enum
+import json
+from pathlib import Path
+
+import pytest
+
+from orch.events import EVENT_TYPES, EventLog, now_iso
+
+
+def test_roundtrip(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "nested" / "events.jsonl", "T1")
+    assert log.read() == []
+    event = log.append("build", round=0, message="编译成功")
+    assert event == {"ts": event["ts"], "task": "T1", "round": 0, "type": "build", "message": "编译成功"}
+    assert log.read() == [event]
+    assert "编译成功" in log.path.read_text(encoding="utf-8")
+    assert "round" not in log.append("review", verdict="pass")
+    assert log.read({"build"}) == [event]
+    assert log.read(set()) == []
+    assert log.tail(1) == log.read()[1:]
+    assert log.tail(10) == log.read()
+    assert log.tail(0) == []
+    assert log.tail(-1) == []
+
+
+def test_timestamp() -> None:
+    timestamp = now_iso()
+    parsed = datetime.fromisoformat(timestamp)
+    assert parsed.utcoffset() is not None
+    assert parsed.microsecond == 0
+    assert "." not in timestamp
+
+
+def test_malformed_lines_and_bom(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    path.write_text('\ufeff{"type":"state"}\n\nnot json\n[]\nnull\n{"type":"test"}\n{"type":', encoding="utf-8")
+    log = EventLog(path, "T1")
+    assert log.read() == [{"type": "state"}, {"type": "test"}]
+    assert log.read({"test"}) == [{"type": "test"}]
+
+
+def test_invalid_type_and_reserved_fields(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    with pytest.raises(ValueError, match="type"):
+        log.append("unknown")
+    for field in ("ts", "task"):
+        with pytest.raises(ValueError, match=field):
+            log.append("state", **{field: "override"})
+    # Python rejects duplicate explicitly bound type/round arguments itself.
+    with pytest.raises(TypeError, match="type"):
+        log.append("state", **{"type": "error"})
+    with pytest.raises(TypeError, match="round"):
+        log.append("state", 1, **{"round": 2})
+    assert not log.path.exists()
+
+
+def test_serialization(tmp_path: Path) -> None:
+    class Verdict(Enum):
+        PASS = "pass"
+
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    event = log.append("audit", path=tmp_path, nested={"verdict": Verdict.PASS})
+    assert event["path"] == str(tmp_path)
+    assert event["nested"] == {"verdict": "pass"}
+    assert log.read() == [event]
+
+
+def test_concurrent_append(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda i: log.append("codex_event", index=i), range(100)))
+    lines = log.path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 100
+    assert {json.loads(line)["index"] for line in lines} == set(range(100))
+
+
+@pytest.mark.parametrize("event_type", sorted(EVENT_TYPES))
+def test_all_types(tmp_path: Path, event_type: str) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    assert log.append(event_type)["type"] == event_type

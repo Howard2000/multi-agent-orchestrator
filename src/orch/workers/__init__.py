@@ -1,0 +1,82 @@
+"""Worker-neutral turn results and adapter selection."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+import subprocess
+import threading
+from typing import Protocol
+
+from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile
+from orch.proc import ProcResult
+
+
+@dataclass
+class WorkerTurn:
+    session_id: str | None
+    exit_code: int | None
+    final_message: str
+    tokens_in: int
+    tokens_cached_in: int
+    tokens_out: int
+    tokens_reasoning_out: int
+    duration_s: float
+    timed_out: bool
+    aborted: bool
+    errors: list[str]
+    ok: bool
+    # Appended with a default to preserve existing CodexTurn constructors.
+    cost_usd: float | None = None
+    unavailable: bool = False
+    unavailable_message: str | None = None
+    sandbox_broken: bool = False
+    sandbox_error: str | None = None
+
+
+class Worker(Protocol):
+    name: str
+    type: str
+
+    def run_turn(
+        self, profile: Profile, prompt: str, *, cwd: Path, sandbox: str,
+        out_dir: Path, round: int, resume_session: str | None = None,
+        timeout_s: float | None = None, on_event: Callable[[dict], None] | None = None,
+        abort: threading.Event | None = None, env: dict[str, str] | None = None,
+        on_spawn: Callable[[int], None] | None = None,
+    ) -> WorkerTurn: ...
+
+    def version(self) -> str | None: ...
+
+    def supports_sandbox_exec(self) -> bool: ...
+
+    def sandbox_exec(
+        self, args: list[str], *, cwd: Path, sandbox: str, env: dict[str, str] | None,
+        timeout_s: float | None, log_path: Path, abort: threading.Event | None = None,
+        on_spawn: Callable[[int], None] | None = None,
+    ) -> ProcResult: ...
+
+
+def get_worker(config: Config, profile: Profile) -> Worker:
+    from orch.workers.claude_code import ClaudeCodeWorker
+    from orch.workers.codex import CodexWorker
+
+    try:
+        worker = config.workers[profile.worker]
+    except KeyError as exc:
+        raise ConfigError(f"{config.path}: profiles.{profile.name}.worker "
+                          f"references unknown worker {profile.worker!r}") from exc
+    if isinstance(worker, CodexConfig):
+        return CodexWorker(worker)
+    if isinstance(worker, ClaudeCodeConfig):
+        return ClaudeCodeWorker(worker)
+    raise ConfigError(f"{config.path}: workers.{profile.worker} has an unsupported config")
+
+
+def _version(executable: str, encoding: str) -> str | None:
+    try:
+        result = subprocess.run([executable, "--version"], capture_output=True,
+                                encoding=encoding, errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError, LookupError):
+        return None
+    lines = result.stdout.strip().splitlines()
+    return lines[0].strip() if result.returncode == 0 and lines else None

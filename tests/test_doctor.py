@@ -1,0 +1,481 @@
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import threading
+from typing import Any
+
+import pytest
+import yaml
+
+from orch import doctor
+from orch.cli import main
+from orch.config import BuildSpec, PassIf, TestSpec as CommandTest
+from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capabilities, run_doctor
+from orch.proc import ProcResult
+from orch.workers.codex import CodexWorker
+from orch.worktree import ORCH_TMP, git, open_worktree, remove_worktree
+from test_pipeline import PipelineEnv, pipeline_env
+
+
+NAMES = ["sandbox", "worker_version", "repo", "worktree", "sandbox_write", "sandbox_build", "host_build",
+         "sandbox_tests", "artifacts"]
+
+
+@pytest.fixture
+def env(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> PipelineEnv:
+    env = pipeline_env
+    for key in ("FAKE_CODEX_DENY_TEMP", "FAKE_CODEX_SANDBOX_FAIL", "FAKE_CODEX_PREFLIGHT_FAIL"):
+        monkeypatch.delenv(key, raising=False)
+    temporary = env.root / "default-temp"
+    temporary.mkdir()
+    monkeypatch.setenv("TEMP", str(temporary))
+    monkeypatch.setenv("TMP", str(temporary))
+    env.config.project("demo").build = BuildSpec('{python} -c "print(123)"', error_parser="none")
+    return env
+
+
+def statuses(report: DoctorReport) -> dict[str, str]:
+    assert [check.name for check in report.checks] == NAMES
+    return {check.name: check.status for check in report.checks}
+
+
+def assert_removed(env: PipelineEnv) -> None:
+    project = env.config.project("demo")
+    assert not list(project.worktree_root.glob("_doctor-*"))
+    assert not git(["branch", "--list", "orch/_doctor-*"], project.repo).strip()
+
+
+@pytest.mark.parametrize("isolation,use_log", [("worktree", False), ("in-place", False), ("worktree", True)])
+def test_sandbox_write_probe(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                             isolation: str, use_log: bool) -> None:
+    project = env.config.project("demo")
+    project.isolation = isolation
+    nested = project.repo / "nested"
+    nested.mkdir()
+    tracked_file = nested / "tracked file.txt"
+    tracked_file.write_bytes(b"tracked contents")
+    (project.repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+    git(["add", ".gitignore", "nested"], project.repo)
+    git(["commit", "-m", "Add write probe fixture"], project.repo)
+    paths = git(["ls-files", "-z"], project.repo).rstrip("\0").split("\0")
+    original = CodexWorker.sandbox_exec
+    targets: list[Path] = []
+
+    def sandbox_exec(self: CodexWorker, args: list[str], **kwargs: Any) -> ProcResult:
+        if args[1:2] != ["-I"]:
+            return original(self, args, **kwargs)
+        cwd: Path = kwargs["cwd"]
+        targets.append(cwd)
+        assert kwargs["env"] == {key: str(cwd / ORCH_TMP) for key in ("TEMP", "TMP")}
+        assert kwargs["timeout_s"] == 300
+        assert kwargs["sandbox"] == project.sandbox
+        assert Path(args[2]).is_relative_to(cwd / ORCH_TMP / "sandbox-write")
+
+        extra = cwd / "extra"
+        extra.mkdir()
+        untracked = extra / "untracked.txt"
+        untracked.write_bytes(b"untracked")
+        ignored = extra / "file.ignored"
+        ignored.write_bytes(b"ignored")
+        metadata = cwd / ".git"
+        if metadata.is_dir():
+            metadata = metadata / "probe-test"
+            metadata.write_bytes(b"metadata")
+        untouched = [untracked, ignored, metadata]
+        watched = [*(cwd / path for path in paths), *untouched]
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in watched}
+        output = Path(args[-1])
+        try:
+            for path in untouched:
+                path.chmod(stat.S_IREAD)
+            if use_log:
+                output.mkdir()
+            execution = run_write_probe(args, **kwargs)
+        finally:
+            for path in untouched:
+                path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in watched} == before
+        if use_log:
+            assert "sandbox write probe result: " in kwargs["log_path"].read_text(encoding="utf-8")
+        else:
+            data = json.loads(output.read_text(encoding="utf-8"))
+            assert data == {"checked_files": len(paths), "checked_dirs": 2,
+                            "failed_total": 0, "failures": []}
+        assert not list(cwd.rglob(".orch-write-probe-*"))
+        return execution
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", sandbox_exec)
+    report = run_doctor(env.config, "demo", build=False)
+    checkout = Path(report.checks[NAMES.index("worktree")].detail)
+    check = report.checks[NAMES.index("sandbox_write")]
+    assert (check.status, check.detail) == (
+        "ok", f"{len(paths)} files and 2 directories writable in the sandbox",
+    )
+    assert report.capabilities["sandbox_write"] is True
+    assert targets == [project.repo if isolation == "in-place" else checkout]
+    assert not (targets[0] / ORCH_TMP / "sandbox-write").exists()
+    assert_removed(env)
+
+
+def run_write_probe(args: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float,
+                    log_path: Path, **kwargs: Any) -> ProcResult:
+    with log_path.open("w", encoding="utf-8") as log:
+        result = subprocess.run(args, cwd=cwd, env={**os.environ, **env}, timeout=timeout_s,
+                                stdout=log, stderr=subprocess.STDOUT)
+    return ProcResult(result.returncode, False, False, 0)
+
+
+def test_sandbox_write_readonly_file(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = env.config.project("demo")
+    project.isolation = "in-place"
+    readonly = project.repo / "readonly.txt"
+    writable = project.repo / "writable.txt"
+    for path in (readonly, writable):
+        path.write_bytes(b"content")
+    git(["add", readonly.name, writable.name], project.repo)
+    paths = git(["ls-files", "-z"], project.repo).rstrip("\0").split("\0")
+    original = CodexWorker.sandbox_exec
+    result: dict[str, Any] = {}
+
+    def sandbox_exec(self: CodexWorker, args: list[str], **kwargs: Any) -> ProcResult:
+        if args[1:2] != ["-I"]:
+            return original(self, args, **kwargs)
+        execution = run_write_probe(args, **kwargs)
+        result.update(json.loads(Path(args[-1]).read_text(encoding="utf-8")))
+        return execution
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", sandbox_exec)
+    mode = stat.S_IMODE(readonly.stat().st_mode)
+    readonly.chmod(stat.S_IREAD)
+    try:
+        if os.access(readonly, os.W_OK):
+            pytest.skip("Current user can write read-only files")
+        report = run_doctor(env.config, "demo", build=False)
+    finally:
+        readonly.chmod(mode)
+    check = report.checks[NAMES.index("sandbox_write")]
+    assert check.status == "fail"
+    assert readonly.name in check.detail
+    assert doctor._SANDBOX_WRITE_REPAIR_HINT in check.detail
+    assert report.capabilities["sandbox_write"] is False
+    assert result["checked_files"] == len(paths)
+    assert result["failed_total"] == 1
+    assert result["failures"][0]["kind"] == "file"
+    assert result["failures"][0]["error"].startswith("PermissionError: ")
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_sandbox_write_no_result(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                 timed_out: bool) -> None:
+    original = CodexWorker.sandbox_exec
+
+    def sandbox_exec(self: CodexWorker, args: list[str], **kwargs: Any) -> ProcResult:
+        if args[1:2] != ["-I"]:
+            return original(self, args, **kwargs)
+        start = "sandbox write probe started\n" if timed_out else ""
+        kwargs["log_path"].write_text(start + "probe launch log tail\n", encoding="utf-8")
+        return ProcResult(None if timed_out else 1, timed_out, False, 0)
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", sandbox_exec)
+    report = run_doctor(env.config, "demo", build=False)
+    check = report.checks[NAMES.index("sandbox_write")]
+    assert check.status == "fail"
+    assert f"timed_out={timed_out}" in check.detail
+    assert "probe launch log tail" in check.detail
+    assert ("Python interpreter could not be started in the sandbox" in check.detail) == (not timed_out)
+    assert report.capabilities["sandbox_write"] is False
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("key,value,reason", [
+    ("sandbox", "danger-full-access", "sandbox is disabled by danger-full-access"),
+    ("sandbox_preflight", False, "sandbox preflight is disabled"),
+])
+def test_sandbox_write_skips_with_preflight(env: PipelineEnv, key: str, value: str | bool,
+                                            reason: str) -> None:
+    setattr(env.config.project("demo") if key == "sandbox" else env.config.codex, key, value)
+    report = run_doctor(env.config, "demo", build=False)
+    for name in ("sandbox", "sandbox_write"):
+        check = report.checks[NAMES.index(name)]
+        assert (check.status, check.detail) == ("skip", reason)
+    assert "sandbox_write" not in report.capabilities
+    assert_removed(env)
+
+
+def test_success_persisted_and_removed(env: PipelineEnv) -> None:
+    assert load_capabilities(env.config, "demo") is None
+    project = env.config.project("demo")
+    project.tests = [CommandTest("smoke", '{python} -c "print(456)"')]
+    report = run_doctor(env.config, "demo")
+    assert statuses(report) == dict(zip(NAMES, ["ok", "ok", "ok", "ok", "ok", "ok", "skip", "ok", "ok"]))
+    assert report.capabilities == {"sandbox_write": True, "sandbox_build": True, "sandbox_tests": True}
+    path = capabilities_path(env.config, "demo")
+    assert path.parent == env.config.server.data_dir / "capabilities"
+    assert path.name == f"demo@{report.host}.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == asdict(report)
+    assert load_capabilities(env.config, "demo") == asdict(report)
+    assert report.worker_version == "codex-cli 0.167.0"
+    assert all(check.duration_s is not None for check in report.checks if check.status != "skip")
+    assert_removed(env)
+    run_doctor(env.config, "demo", build=False)
+    assert load_capabilities(env.config, "demo")["capabilities"] == {
+        "sandbox_write": True, "sandbox_build": None, "sandbox_tests": None,
+    }
+
+
+@pytest.mark.parametrize("host_ok", [True, False])
+def test_sandbox_failure_host_fallback(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                      host_ok: bool) -> None:
+    monkeypatch.setenv("FAKE_CODEX_SANDBOX_FAIL", "1")
+    if not host_ok:
+        env.config.project("demo").build = BuildSpec('{python} -c "raise SystemExit(2)"')
+    report = run_doctor(env.config, "demo")
+    checks = statuses(report)
+    assert checks["sandbox_build"] == "fail"
+    assert checks["host_build"] == ("ok" if host_ok else "fail")
+    assert checks["sandbox_tests"] == "skip"
+    assert report.capabilities["sandbox_build"] is False
+    assert_removed(env)
+
+
+def test_sandbox_preflight_failure(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.config.codex.sandbox_repair_hint = "Repair the worker installation"
+    env.config.project("demo").tests = [CommandTest("smoke", '{python} -c "print(456)"')]
+    monkeypatch.setenv("FAKE_CODEX_PREFLIGHT_FAIL", "1")
+    report = run_doctor(env.config, "demo")
+    checks = {check.name: check for check in report.checks}
+    preflight = report.checks[0]
+    assert preflight.name == "sandbox" and preflight.status == "fail"
+    assert "Sandbox users missing or incompatible" in preflight.detail
+    assert "Repair the worker installation" in preflight.detail
+    for name in ("sandbox_write", "sandbox_build", "sandbox_tests"):
+        assert (checks[name].status, checks[name].detail) == ("skip", "sandbox unavailable")
+    assert checks["host_build"].status == "ok"
+    assert report.capabilities == {"sandbox_build": None, "sandbox_tests": None}
+    assert_removed(env)
+
+
+def test_default_temp_denied_still_builds_with_redirect(env: PipelineEnv,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_DENY_TEMP", "1")
+    # Doctor always measures with a worktree-local TEMP, even when workers opt out.
+    env.config.project("demo").worker_temp = "inherit"
+    report = run_doctor(env.config, "demo")
+    assert statuses(report)["sandbox_build"] == "ok"
+    assert report.capabilities["sandbox_build"] is True
+    assert_removed(env)
+
+
+def test_artifacts_and_keep_worktree(env: PipelineEnv) -> None:
+    script = env.root / "artifacts.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "Path('out/nested').mkdir(parents=True)\n"
+        "for i in range(7): Path(f'out/nested/{i}.bin').write_bytes(b'x')\n"
+        "Path('single.bin').write_bytes(b'x')\n"
+        "Path('.gitignore').write_text('*.ignored', encoding='utf-8')\n"
+        "Path('file.ignored').write_bytes(b'x')\n"
+        "Path('.orch-tmp/temp.bin').write_bytes(b'x')\n", encoding="utf-8",
+    )
+    env.config.project("demo").build = BuildSpec(f'{{python}} "{script}"', error_parser="none")
+    report = run_doctor(env.config, "demo", keep_worktree=True)
+    assert statuses(report)["artifacts"] == "warn"
+    assert report.artifact_suggestions == [".gitignore", "out/", "single.bin"]
+    project = env.config.project("demo")
+    path = Path(report.checks[NAMES.index("worktree")].detail)
+    assert path.is_dir() and (path / "out/nested/0.bin").exists()
+    branch = f"orch/{path.name}"
+    assert git(["branch", "--list", branch], project.repo).strip()
+    remove_worktree(open_worktree(project.repo, path, branch,
+                                 git(["rev-parse", "main"], project.repo).strip()))
+    git(["branch", "-D", "--", branch], project.repo)
+
+
+def test_suggestion_limit() -> None:
+    suggestions = doctor._suggestions([f"file-{i:03}.bin" for i in range(70)] +
+                                      [f"objects/{i}.bin" for i in range(6)])
+    assert len(suggestions) == 50
+    assert suggestions == sorted(suggestions)
+
+
+def test_profile_override(env: PipelineEnv) -> None:
+    env.config.workers["other"] = replace(env.config.codex, name="other")
+    env.config.profiles["deep"] = replace(env.config.profile("deep"), worker="other")
+    report = run_doctor(env.config, "demo", profile="deep", build=False)
+    assert report.worker == "other"
+    assert report.worker_version == "codex-cli 0.167.0"
+
+
+def test_cwd_and_placeholders(env: PipelineEnv) -> None:
+    project = env.config.project("demo")
+    project.worktree_root = env.root / "worktrees with spaces"
+    subdir = project.repo / "subdir"
+    subdir.mkdir()
+    (subdir / "check.py").write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[1])\n"
+        "assert Path.cwd() == root / 'subdir'\n"
+        "assert Path(os.environ['TEMP']) == root / '.orch-tmp'\n"
+        "assert os.environ['TMP'] == os.environ['TEMP']\n"
+        "assert Path(os.environ['TEMP']).is_dir()\n", encoding="utf-8",
+    )
+    git(["add", "subdir"], project.repo)
+    git(["commit", "-m", "probe cwd"], project.repo)
+    command = '{python} check.py {worktree}'
+    project.build = BuildSpec(command, cwd="subdir", error_parser="none")
+    project.tests = [CommandTest("cwd", command, cwd="subdir")]
+    report = run_doctor(env.config, "demo")
+    assert report.capabilities["sandbox_build"] is True
+    assert report.capabilities["sandbox_tests"] is True
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("no_crash,timeout_pass,command,forbid,expected", [
+    (True, True, "raise SystemExit(3)", [], False),
+    (False, True, "raise SystemExit(3)", [], True),
+    (True, True, "print('Exception')", ["Exception"], False),
+    (True, True, "import time; time.sleep(30)", [], True),
+    (True, False, "import time; time.sleep(30)", [], False),
+])
+def test_test_pass_rules(env: PipelineEnv, no_crash: bool, timeout_pass: bool,
+                         command: str, forbid: list[str], expected: bool) -> None:
+    project = env.config.project("demo")
+    # Only the sleep cases should hit the timeout; a 0.4 s limit on the others made them
+    # time out under load (python startup via the .cmd fake) and flip to "pass".
+    timeout = 0.4 if "sleep" in command else 30
+    project.tests = [CommandTest("smoke", f'{{python}} -c "{command}"', timeout_sec=timeout,
+                                 timeout_is_pass=timeout_pass, pass_if=PassIf(no_crash, forbid)),
+                     CommandTest("second", '{python} -c "print(123)"')]
+    report = run_doctor(env.config, "demo")
+    assert report.capabilities["sandbox_tests"] is expected
+    assert "second: ok" in report.checks[NAMES.index("sandbox_tests")].detail
+    assert_removed(env)
+
+
+def test_msbuild_environment_and_parsed_errors(env: PipelineEnv) -> None:
+    script = env.root / "msbuild.py"
+    script.write_text(
+        "import os\n"
+        "assert os.environ['VSLANG'] == '1033'\n"
+        "assert os.environ['MSBUILDDISABLENODEREUSE'] == '1'\n"
+        "print('source.cpp(1): error C1234: broken')\n", encoding="utf-8",
+    )
+    env.config.project("demo").build = BuildSpec(f'{{python}} "{script}"')
+    report = run_doctor(env.config, "demo")
+    assert statuses(report)["sandbox_build"] == statuses(report)["host_build"] == "fail"
+    detail = report.checks[NAMES.index("sandbox_build")].detail
+    assert "C1234" in detail and "exit=0" in detail
+
+
+@pytest.mark.parametrize("failure", ["version", "repo", "unsupported", "no_build"])
+def test_missing_prerequisites(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    if failure == "version":
+        monkeypatch.setattr(CodexWorker, "version", lambda self: None)
+    elif failure == "repo":
+        env.config.project("demo").base_branch = "missing"
+    elif failure == "unsupported":
+        monkeypatch.setattr(CodexWorker, "supports_sandbox_exec", lambda self: False)
+    else:
+        env.config.project("demo").build = None
+    report = run_doctor(env.config, "demo")
+    checks = statuses(report)
+    if failure == "version":
+        assert checks["worker_version"] == "fail"
+    else:
+        assert report.capabilities["sandbox_build"] is None
+        assert checks["sandbox_build"] == "skip"
+    if failure == "unsupported":
+        assert checks["host_build"] == "ok"
+        assert report.checks[NAMES.index("sandbox_write")].detail == report.checks[0].detail
+    elif failure == "repo":
+        assert checks["repo"] == "fail" and checks["worktree"] == "skip"
+        assert checks["sandbox_write"] == "skip"
+        assert report.checks[NAMES.index("sandbox_write")].detail == "worktree unavailable"
+    assert_removed(env)
+
+
+def test_worker_without_codex_config_skips_preflight(env: PipelineEnv,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = CodexWorker(env.config.workers.pop("codex"))
+    monkeypatch.setattr(doctor, "get_worker", lambda config, profile: worker)
+    checks = statuses(run_doctor(env.config, "demo"))
+    assert checks["sandbox"] == "skip" and checks["sandbox_build"] == "ok"
+    assert_removed(env)
+
+
+def test_abort_and_interrupt_cleanup(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", interrupt)
+    abort = threading.Event()
+    report = run_doctor(env.config, "demo", abort=abort)
+    assert abort.is_set()
+    assert statuses(report)["sandbox"] == "fail"
+    assert all(check.status == "skip" for check in report.checks[1:])
+    assert_removed(env)
+    report = run_doctor(env.config, "demo", abort=abort)
+    assert all(check.status == "skip" for check in report.checks)
+
+
+def test_report_load_bom_and_invalid(env: PipelineEnv) -> None:
+    path = capabilities_path(env.config, "demo")
+    path.parent.mkdir(parents=True)
+    path.write_text('\ufeff{"capabilities": {"sandbox_build": true}}', encoding="utf-8")
+    assert load_capabilities(env.config, "demo") == {"capabilities": {"sandbox_build": True}}
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(DoctorError, match="demo@"):
+        load_capabilities(env.config, "demo")
+
+
+@pytest.mark.parametrize("json_output", [True, False])
+def test_cli_no_build(env: PipelineEnv, capsys: pytest.CaptureFixture[str], json_output: bool) -> None:
+    argv = ["--config", str(env.config.path), "doctor", "demo", "--no-build", "--profile", "deep"]
+    if json_output:
+        argv.append("--json")
+    assert main(argv) == 0
+    output = capsys.readouterr().out
+    if json_output:
+        report = json.loads(output)
+        assert all(check["status"] == "skip" for check in report["checks"][NAMES.index("sandbox_build"):])
+        assert report["capabilities"] == {"sandbox_write": True, "sandbox_build": None, "sandbox_tests": None}
+    else:
+        assert "CHECK\tSTATUS\tDURATION\tDETAIL" in output
+        assert "Capabilities:" in output
+    assert_removed(env)
+
+
+def test_cli_failure(env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"]["build"] = {"cmd": '{python} -c "raise SystemExit(2)"'}
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert main(["--config", str(env.config.path), "doctor", "demo", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["capabilities"]["sandbox_build"] is False
+    assert_removed(env)
+
+
+def test_cli_sigint_cleans_up(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                              capsys: pytest.CaptureFixture[str]) -> None:
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"]["build"] = {"cmd": '{python} -c "import time; time.sleep(30)"'}
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    original = CodexWorker.sandbox_exec
+    previous = signal.getsignal(signal.SIGINT)
+
+    def interrupt(self: CodexWorker, *args: Any, **kwargs: Any) -> Any:
+        signal.raise_signal(signal.SIGINT)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", interrupt)
+    assert main(["--config", str(env.config.path), "doctor", "demo", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert all(check["status"] == "skip" for check in report["checks"][1:])
+    assert signal.getsignal(signal.SIGINT) == previous
+    assert_removed(env)

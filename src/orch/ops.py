@@ -1,0 +1,572 @@
+"""Task operations shared by interactive clients and the HTTP API."""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+import re
+import sys
+import time
+
+import psutil
+
+from orch import scheduler
+from orch.config import MERGE_METHODS, Config, Project, resolve_profile
+from orch.pipeline import build_report, reopen_task, start_task
+from orch.plan.handoff import write_task_note
+from orch.states import State, TERMINAL
+from orch.store import StoreError, TaskRecord, TaskStore
+from orch.taskspec import TaskSpecError, parse_task
+from orch.worktree import (
+    ORCH_TMP, SandboxDelete, Worktree, WorktreeError, changed_files, commit_all, diff,
+    check_merge_target, export_commit_patch, git, glob_match, merge_dir, merge_into_base, open_worktree,
+    rebase_task, remove_worktree,
+)
+from orch.workers import get_worker
+
+
+Launch = Callable[[TaskRecord], int]
+Schedule = Callable[[Config, TaskStore, Launch], list[str]]
+
+
+class OpsError(Exception):
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class Submitted:
+    id: str
+    state: str
+    pid: int | None
+    waiting: bool
+    busy: int
+    limit: int
+    log: str
+
+
+@dataclass(frozen=True)
+class Scheduled:
+    launched: list[str]
+    busy: int
+    limit: int
+
+
+@dataclass(frozen=True)
+class Aborted:
+    id: str
+    state: str
+    requested: bool
+
+
+@dataclass(frozen=True)
+class ApprovalPreview:
+    id: str
+    title: str
+    project: str
+    branch: str
+    base_branch: str
+    diffstat: str
+    rounds: int
+    review_rounds: int
+    last_review_verdict: str | None
+    tokens_billable: int
+    merge_method: str = "merge-commit"
+    current_branch: str | None = None   # branch checked out in merge_dir
+    project_default: bool = False
+    merge_dir: str | None = None        # where --merge would run (the base's checkout, else the repo)
+    merge_ready: bool = False
+    not_ready_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class MergePreview:
+    id: str
+    branch: str
+    base_branch: str
+    merge_method: str
+    merge_dir: str
+    current_branch: str | None
+    merge_ready: bool
+    not_ready_reason: str | None
+    diffstat: str
+
+
+@dataclass(frozen=True)
+class Merged:
+    id: str
+    merge_method: str
+    merge_commit: str
+    merge_dir: str
+
+
+@dataclass(frozen=True)
+class Approved:
+    id: str
+    commit: str | None
+    patch: str | None
+    merged: bool
+    merge_commit: str | None
+    marked_merged: bool
+    skipped: list[str]
+    merge_method: str = "merge-commit"
+    branch_deleted: bool = False
+    merge_dir: str | None = None
+
+
+@contextmanager
+def _changing_queue(config: Config) -> Iterator[None]:
+    # Publish the complete task change before a scheduler can start its driver.
+    with scheduler.SchedulerLock(config.server.data_dir) as lock:
+        if not lock.acquired:
+            raise OpsError(f"{lock.path}: queue is busy", 409)
+        yield
+
+
+def _load(store: TaskStore, task_id: str) -> TaskRecord:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task_id):
+        raise OpsError(f"Invalid task id: {task_id!r}", 400)
+    try:
+        return store.load(task_id)
+    except StoreError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            raise OpsError(str(exc), 404) from exc
+        raise
+
+
+def schedule_now(config: Config, store: TaskStore, *, launch: Launch,
+                 run_schedule: Schedule = scheduler.schedule) -> Scheduled:
+    launched = run_schedule(config, store, launch)
+    return Scheduled(launched, len(scheduler.active_drivers(store)), config.limits.max_parallel_workers)
+
+
+def schedule_submission(config: Config, store: TaskStore, record: TaskRecord, *, launch: Launch,
+                        run_schedule: Schedule = scheduler.schedule) -> Submitted:
+    pid = None
+
+    def capture_driver(candidate: TaskRecord) -> int:
+        nonlocal pid
+        launched_pid = launch(candidate)
+        if candidate.id == record.id:
+            pid = launched_pid
+        return launched_pid
+
+    scheduled = schedule_now(config, store, launch=capture_driver, run_schedule=run_schedule)
+    record = store.load(record.id)
+    if pid is None and scheduler.driver_alive(record):
+        pid = record.meta["pid"]  # A concurrent scheduling pass launched the driver.
+    return Submitted(record.id, record.state.value, pid, pid is None, scheduled.busy,
+                     scheduled.limit, str(record.dir / "driver.log"))
+
+
+def submit(config: Config, store: TaskStore, spec_path: Path, *, profile: str | None = None,
+           base_branch: str | None = None, ignore_deps: bool = False, launch: Launch, by: str) -> Submitted:
+    spec = parse_task(spec_path)
+    with _changing_queue(config):
+        if not ignore_deps:
+            unmet = [dep for dep in spec.depends_on
+                     if not store.exists(dep) or store.load(dep).state != State.MERGED]
+            if unmet:
+                raise TaskSpecError(f"{spec_path}: unmet dependencies: {', '.join(unmet)}")
+        try:
+            record = start_task(config, spec, store, profile, base_branch=base_branch)
+        except WorktreeError as exc:
+            raise OpsError(str(exc), 400) from exc
+        if ignore_deps and spec.depends_on:
+            record.update(ignore_deps=True)
+        record.events.append("human", action="submit", by=by, base_branch=record.meta["base_branch"])
+    return schedule_submission(config, store, record, launch=launch)
+
+
+def reopen(config: Config, store: TaskStore, task_id: str, *, reason: str = "",
+           profile: str | None = None, launch: Launch, by: str,
+           run_schedule: Schedule = scheduler.schedule) -> Submitted:
+    with _changing_queue(config):
+        record = _load(store, task_id)
+        if profile is not None and profile not in config.profiles:
+            raise OpsError(f"{config.path}: unknown profile {profile!r}", 400)
+        reopen_task(record, reason, by, profile=profile)
+    return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
+
+
+def abort(config: Config, store: TaskStore, task_id: str, *, by: str) -> Aborted:
+    with _changing_queue(config):
+        record = _load(store, task_id)
+        pid = record.meta.get("pid")
+        requested = bool(pid and psutil.pid_exists(pid))
+        try:
+            if requested:
+                (record.dir / "ABORT").touch()
+            elif record.state in TERMINAL:
+                return Aborted(record.id, record.state.value, False)
+            else:
+                record.transition(State.ABANDONED, reason="aborted")
+                record.update(pid=None, pid_created=None)
+                (record.dir / "report.md").write_text(build_report(record), encoding="utf-8")
+            record.events.append("human", round=record.round, action="abort", by=by)
+        except OSError as exc:
+            raise StoreError(f"{record.id}: {exc}") from exc
+        return Aborted(record.id, record.state.value, requested)
+
+
+def task_report(record: TaskRecord) -> str:
+    report = build_report(record)
+    if record.state in {State.APPROVED, State.MERGED} and record.meta.get("cleanup_pending"):
+        report += "\nWorktree: cleanup pending\n"
+    return report
+
+
+def sandbox_delete(config: Config, project: Project, *, worker_factory: Callable = get_worker) -> SandboxDelete | None:
+    try:
+        worker = worker_factory(config, resolve_profile(config, []))
+        if not worker.supports_sandbox_exec():
+            return None
+    except Exception:
+        return None
+
+    def delete(target: Path, cwd: Path) -> bool:
+        try:
+            log = config.server.data_dir / "logs" / f"sandbox-delete-{time.time_ns()}.log"
+            result = worker.sandbox_exec(
+                ["cmd", "/c", "rd", "/s", "/q", str(target)], cwd=cwd,
+                sandbox=project.sandbox, env=None, timeout_s=120, log_path=log,
+            )
+            return result.exit_code == 0
+        except Exception:
+            return False
+
+    return delete
+
+
+def _ancestor(repo: Path, commit: str, branch: str) -> bool:
+    try:
+        git(["merge-base", "--is-ancestor", commit, branch], repo)
+        return True
+    except WorktreeError:
+        return False
+
+
+def check_branch_deletion(project: Project, record: TaskRecord) -> bool:
+    """Return whether the branch exists, raising if its current tip cannot be deleted."""
+    branch = record.meta["branch"]
+    if record.state == State.APPROVED:
+        raise WorktreeError(f"{branch}: approved task still needs its branch for merging")
+    base = record.meta.get("base_branch", project.base_branch)
+    if branch == base:
+        raise WorktreeError(f"refusing to delete base branch {base!r}")
+    tip = git(["branch", "--list", "--format=%(objectname)", "--", branch], project.repo).strip()
+    if tip and record.state == State.MERGED:
+        squash = (record.meta.get("merged") and record.meta.get("merged_via") == "squash"
+                  and record.meta.get("commit") == tip)
+        if not squash and not _ancestor(project.repo, tip, f"refs/heads/{base}"):
+            raise WorktreeError(f"{branch}: not merged into {base}; refusing deletion")
+    return bool(tip)
+
+
+def delete_task_branch(project: Project, record: TaskRecord) -> None:
+    branch = record.meta["branch"]
+    if check_branch_deletion(project, record):
+        git(["branch", "-D", "--", branch], project.repo)
+    record.update(branch_deleted=True, branch_delete_pending=False)
+
+
+def _finish_branch_cleanup(project: Project, record: TaskRecord) -> None:
+    if record.meta.get("branch_delete_pending") and record.meta.get("worktree_removed"):
+        try:
+            delete_task_branch(project, record)
+        except WorktreeError as exc:
+            record.events.append("error", reason="branch_delete_failed", message=str(exc))
+            print(f"Warning: {exc}", file=sys.stderr)
+
+
+def _approval_cleanup(config: Config, project: Project, record: TaskRecord,
+                      wt: Worktree, skipped: list[str], remove: Callable, sandbox: Callable) -> None:
+    try:
+        if wt.path.exists():
+            remove(wt, sandbox_delete=sandbox(config, project))
+        else:
+            git(["worktree", "prune"], wt.repo)
+            skipped.append("remove_worktree")
+    except Exception as exc:
+        message = f"{wt.path}: {exc}"
+        print(f"Warning: worktree cleanup failed: {message}", file=sys.stderr)
+        record.update(worktree_removed=False, cleanup_pending=True)
+        record.events.append("error", reason="worktree_cleanup_failed", message=message)
+    else:
+        record.update(worktree_removed=True, cleanup_pending=False)
+
+
+def _approval_record(store: TaskStore, task_id: str, *, mark_merged: bool) -> TaskRecord:
+    record = _load(store, task_id)
+    if record.state != State.AWAITING_HUMAN and not (mark_merged and record.state == State.APPROVED):
+        raise OpsError(f"{task_id}: cannot approve state {record.state.value}", 409)
+    return record
+
+
+def _approval_worktree(project: Project, record: TaskRecord) -> Worktree:
+    return Worktree(project.repo, Path(record.meta["worktree"]),
+                    record.meta["branch"], record.meta["base_commit"], True)
+
+
+def _diffstat(record: TaskRecord, project: Project, wt: Worktree, ref: str) -> str:
+    if (wt.path / ".git").exists():
+        return diff(wt, stat=True, exclude=set(record.meta.get("validation_outputs", [])),
+                    artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
+    return git(["diff", "--stat", wt.base_commit, ref], wt.repo)
+
+
+def _merge_readiness(repo: Path, base: str) -> tuple[str, str | None, str | None]:
+    target = repo
+    current = None
+    try:
+        target = merge_dir(repo, base)
+        current = git(["branch", "--show-current"], target).strip()
+        if current != base:
+            return str(target), current, f"{target} is on branch {current or 'detached HEAD'}"
+        if git(["status", "--porcelain=v1", "--untracked-files=no"], target):
+            return str(target), current, f"{target} has uncommitted tracked changes"
+    except WorktreeError as exc:
+        return str(target), current, str(exc)
+    return str(target), current, None
+
+
+def approval_preview(config: Config, store: TaskStore, task_id: str, *,
+                     mark_merged: bool = False, commit: str | None = None) -> ApprovalPreview:
+    record = _approval_record(store, task_id, mark_merged=mark_merged)
+    project = config.project(record.meta["project"])
+    wt = _approval_worktree(project, record)
+    ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
+    reviews = record.events.read({"review"})
+    base = record.meta.get("base_branch", project.base_branch)
+    target, current, reason = _merge_readiness(wt.repo, base)
+    return ApprovalPreview(task_id, record.meta["title"], project.name, wt.branch, base,
+                           _diffstat(record, project, wt, ref), record.round,
+                           record.meta.get("review_rounds", 0), reviews[-1].get("verdict") if reviews else None,
+                           record.meta.get("tokens_billable", 0), project.merge_method,
+                           current, "base_branch" not in record.meta, target, reason is None, reason)
+
+
+def _merge_record(store: TaskStore, task_id: str) -> TaskRecord:
+    record = _load(store, task_id)
+    if record.state != State.APPROVED:
+        raise OpsError(f"{task_id}: cannot merge state {record.state.value}", 409)
+    return record
+
+
+def merge_preview(config: Config, store: TaskStore, task_id: str) -> MergePreview:
+    record = _merge_record(store, task_id)
+    project = config.project(record.meta["project"])
+    base = record.meta.get("base_branch", project.base_branch)
+    branch = record.meta["branch"]
+    ref = record.meta.get("commit") or f"refs/heads/{branch}"
+    target, current, reason = _merge_readiness(project.repo, base)
+    stat = git(["diff", "--stat", f"refs/heads/{base}", ref, "--"], project.repo)
+    return MergePreview(task_id, branch, base, project.merge_method, target, current, reason is None, reason, stat)
+
+
+@dataclass(frozen=True)
+class ApprovalServices:
+    export_patch: Callable = export_commit_patch
+    remove: Callable = remove_worktree
+    note: Callable = write_task_note
+    sandbox: Callable = sandbox_delete
+
+
+def _merge_approval(record: TaskRecord, wt: Worktree, base: str, method: str, message: str,
+                   sha: str, patch: Path, export_patch: Callable, skipped: list[str],
+                   *, rebase_root: Path | None = None) -> str:
+    base_ref = f"refs/heads/{base}"
+    squashed = (record.meta.get("merged_via") == "squash" and record.meta.get("merged")
+                and _ancestor(wt.repo, record.meta["merge_commit"], base_ref))
+    if squashed or _ancestor(wt.repo, f"refs/heads/{wt.branch}", base_ref):
+        target = check_merge_target(wt.repo, base)
+        result = record.meta["merge_commit"] if squashed else git(["rev-parse", base_ref], wt.repo).strip()
+        record.update(merge_commit=result, merged_via=record.meta.get("merged_via") or method,
+                      merge_skipped="already merged", merge_dir=str(target))
+        skipped.append("merge")
+        return sha
+
+    # The base may be checked out in another worktree; checks and the merge run there.
+    target = check_merge_target(wt.repo, base)
+    record.update(merge_dir=str(target))
+    if method == "rebase":
+        with _rebase_checkout(wt, record.id, rebase_root) as checkout:
+            rebased = rebase_task(checkout, base)
+            if rebased != sha:
+                sha = rebased
+                record.update(commit=sha)
+                patch.unlink(missing_ok=True)
+            if not patch.exists():
+                export_patch(checkout, sha, patch)
+    result = merge_into_base(wt.repo, wt.branch, base, message=message,
+                             method="ff-only" if method == "rebase" else method)
+    record.update(merge_commit=result, merged=True, merged_via=method)
+    return sha
+
+
+@contextmanager
+def _rebase_checkout(wt: Worktree, task_id: str, root: Path | None) -> Iterator[Worktree]:
+    if root is None or (wt.path / ".git").exists():
+        yield open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
+        return
+    path = root / f"{task_id}.rebase"
+    if path.exists() or path.is_symlink():
+        raise WorktreeError(f"Temporary rebase worktree already exists: {path}")
+    # A manually removed directory can leave the task branch registered as checked out.
+    git(["worktree", "prune"], wt.repo)
+    git(["worktree", "add", str(path), wt.branch], wt.repo)
+    temporary = replace(wt, path=path)
+    try:
+        yield temporary
+    finally:
+        remove_worktree(temporary)
+
+
+def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None = None, by: str) -> Merged:
+    with _changing_queue(config):
+        record = _merge_record(store, task_id)
+        project = config.project(record.meta["project"])
+        base = record.meta.get("base_branch", project.base_branch)
+        method = project.merge_method if method is None else method
+        wt = _approval_worktree(project, record)
+        try:
+            if method not in MERGE_METHODS:
+                raise WorktreeError(f"Unknown merge method {method!r}")
+            tip = git(["rev-parse", "--verify", f"refs/heads/{wt.branch}"], wt.repo).strip()
+            if tip != record.meta.get("commit"):
+                raise WorktreeError(f"{wt.branch}: tip differs from the approved commit")
+            _merge_approval(record, wt, base, method, f"{task_id}: {record.meta['title']}",
+                            tip, record.dir / "approved.patch", export_commit_patch, [],
+                            rebase_root=project.worktree_root)
+        except (WorktreeError, StoreError, OSError) as exc:
+            record.events.append("error", reason="merge_failed", by=by, message=str(exc))
+            raise StoreError(f"{task_id}: merge failed: {exc}") from exc
+        commit = record.meta["merge_commit"]
+        target = record.meta["merge_dir"]
+        method = record.meta["merged_via"]
+        delete_branch = (project.delete_branch_after_merge and wt.branch != base
+                         and wt.path.resolve() != wt.repo.resolve())
+        record.update(merged=True, branch_delete_pending=delete_branch)
+        record.transition(State.MERGED, commit=record.meta["commit"], merged=True)
+        record.events.append("merge", by=by, method=method, merge_dir=target,
+                             commit=commit, base=base, source="merge")
+        record.events.append("human", by=by, action="merge", merge_method=method, merge_dir=target)
+        _finish_branch_cleanup(project, record)
+        try:
+            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+        except OSError as exc:
+            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+        return Merged(task_id, method, commit, target)
+
+
+def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = False,
+            mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
+            message: str | None = None, by: str, services: ApprovalServices = ApprovalServices()) -> Approved:
+    with _changing_queue(config):
+        record = _approval_record(store, task_id, mark_merged=mark_merged)
+        project = config.project(record.meta["project"])
+        base = record.meta.get("base_branch", project.base_branch)
+        base_ref = f"refs/heads/{base}"
+        method = project.merge_method
+        commit_message = message or f"{record.id}: {record.meta['title']}"
+        wt = _approval_worktree(project, record)
+        ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
+        diffstat = _diffstat(record, project, wt, ref)
+        exclude = set(record.meta.get("validation_outputs", []))
+        artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+        has_checkout = (wt.path / ".git").exists()
+        sha = record.meta.get("commit")
+        skipped: list[str] = []
+        patch = record.dir / "approved.patch"
+        try:
+            if merge and method == "rebase" and not has_checkout:
+                raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
+            if mark_merged:
+                sha = git(["rev-parse", "--verify", "--end-of-options",
+                           f"{commit or sha or wt.branch}^{{commit}}"], wt.repo).strip()
+                result = git(["rev-parse", base_ref], wt.repo).strip()
+                if not _ancestor(wt.repo, sha, result):
+                    raise WorktreeError(f"{sha}: not an ancestor of {base}")
+                try:
+                    target = str(merge_dir(wt.repo, base))
+                except WorktreeError:
+                    target = None
+                record.update(commit=sha, merged=True, manual=True, merged_via="manual",
+                              merge_commit=result, merge_dir=target, base_branch=base)
+                record.transition(State.MERGED, commit=sha, merged=True, manual=True)
+            else:
+                branch_ref = f"refs/heads/{wt.branch}"
+                if has_checkout and git(["branch", "--show-current"], wt.path).strip() != wt.branch:
+                    raise WorktreeError(f"{wt.path}: expected task branch {wt.branch!r} checked out")
+                if sha and _ancestor(wt.repo, sha, branch_ref):
+                    tip = git(["rev-parse", branch_ref], wt.repo).strip()
+                    if tip != sha:
+                        raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+                    if has_checkout:
+                        paths = set(changed_files(replace(wt, base_commit=sha)))
+                        paths.update(p for p in git(
+                            ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
+                        ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
+                        extra = [p for p in paths
+                                 if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
+                        if extra:
+                            raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+                    skipped.append("commit")
+                else:
+                    wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
+                    sha = commit_all(wt, commit_message,
+                                     exclude=exclude, exclude_globs=artifacts)
+                    record.update(commit=sha)
+                if patch.exists():
+                    skipped.append("patch")
+                else:
+                    services.export_patch(wt, sha, patch)
+                record.update(patch=str(patch))
+                if merge:
+                    sha = _merge_approval(record, wt, base, method, commit_message, sha, patch,
+                                          services.export_patch, skipped)
+        except (WorktreeError, StoreError, OSError) as exc:
+            record.events.append("error", reason="approval_failed", message=str(exc))
+            retained = record.meta.get("commit")
+            detail = f"; commit {retained} retained" if retained else ""
+            raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
+        delete_branch = ((merge or mark_merged) and project.delete_branch_after_merge
+                         and wt.branch != base and wt.path.resolve() != wt.repo.resolve())
+        record.update(branch_deleted=False, branch_delete_pending=delete_branch)
+        if not keep_worktree:
+            _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)
+        if not mark_merged:
+            record.update(merged=merge, base_branch=base)
+            record.transition(State.MERGED if merge else State.APPROVED, commit=sha, merged=merge)
+        if merge or mark_merged:
+            record.events.append("merge", by=by, method=record.meta["merged_via"],
+                                 merge_dir=record.meta["merge_dir"], commit=record.meta["merge_commit"],
+                                 base=base, source="manual" if mark_merged else "approve")
+        _finish_branch_cleanup(project, record)
+        deleted = record.meta["branch_deleted"]
+        if mark_merged:
+            record.events.append("human", action="mark_merged", by=by, commit=sha,
+                                 merge_method=method, branch_deleted=deleted)
+        else:
+            record.events.append("human", action="approve", by=by, commit=sha, merged=merge,
+                                 merge_method=method, branch_deleted=deleted,
+                                 merge_dir=record.meta.get("merge_dir") if merge else None,
+                                 patch=str(patch), skipped=skipped,
+                                 cleanup_pending=record.meta.get("cleanup_pending", False))
+        try:
+            services.note(config, record, diffstat=diffstat)
+        except Exception as exc:
+            message = f"{record.id}: handoff note failed: {exc}"
+            print(f"Warning: {message}", file=sys.stderr)
+            try:
+                record.events.append("error", message=message)
+            except Exception as event_exc:
+                print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+        try:
+            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+        except OSError as exc:
+            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+        return Approved(task_id, sha, None if mark_merged else str(patch), merge or mark_merged,
+                        record.meta.get("merge_commit"), mark_merged, skipped, method, deleted,
+                        record.meta.get("merge_dir") if merge else None)

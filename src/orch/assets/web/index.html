@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>orch · 任务看板</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/board">orch</a>
+    <nav aria-label="主导航">
+      <a href="#/board" data-view="board">看板</a>
+      <a href="#/agents" data-view="agents">Agent 池</a>
+      <a href="#/gantt" data-view="gantt">甘特图</a>
+    </nav>
+    <label class="project-label">项目 <select id="project"><option value="">全部</option></select></label>
+    <span id="connection" class="connection" role="status"><span class="dot"></span><span>重新连接中</span></span>
+    <div id="alerts" class="alerts" aria-label="任务告警"></div>
+  </header>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <main id="app" tabindex="-1"><p class="empty">正在加载…</p></main>
+  <noscript>请启用 JavaScript 以查看任务看板。</noscript>
+</body>
+</html>

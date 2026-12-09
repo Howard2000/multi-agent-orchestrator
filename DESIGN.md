@@ -1,0 +1,373 @@
+# 多 Agent 编排器 + 可视化监控 设计方案
+
+> 目标：Claude Code 负责规划 / 审查 / 验收，Codex 负责改代码与修编译错误，编排器（确定性程序）负责调度、隔离、编译测试闭环与审计，Web 看板实时监控并沉淀评测数据。
+> 首个落地对象：一个大型 C++ / VS 解决方案（Windows）。编排器本身做成通用工具，具体项目只是一个 project profile（配置与规则放在项目自己的私有规划仓库，不进本仓库）。
+
+---
+
+## 0. 已实测的事实（2026-11，Windows + codex-cli 0.167，设计依据）
+
+| 事实 | 对设计的影响 |
+|---|---|
+| Codex 可经自定义 `.cmd` wrapper 调用（例如设 `CODEX_HOME`、自定义 `model_provider` 后 `%*` 透传）；codex-cli 0.167.0 | Worker 统一经配置的 wrapper 调用（默认 `codex`） |
+| 可用模型因 provider 而异，同一 provider 下多个型号的能力/成本档位往往不透明 | 配置里做 model profile；**档位靠本工具的评测数据来定**（M4） |
+| `-m <model>`、`-c model_reasoning_effort=<low|medium|high|xhigh>`、`-c sandbox_mode=<...>` 可逐次覆盖；`exec resume <id>` 不支持 `-s`，用 `-c sandbox_mode=` 统一 | 调用参数生成器统一用 `-c` |
+| `.cmd` 会被 cmd 二次解析，提示词含 `& | < > "` 会坏；`exec` 末尾传 `-` 从 stdin 读提示词 | **提示词一律走 stdin，UTF-8 无 BOM** |
+| `-o <file>` 输出最终消息；日志首部有 `session id: <uuid>`；有 `--json` 事件流 | 用 `--json` 做实时监控，`-o` 做最终报告 |
+| 部分企业环境有透明加密：msys/Git Bash 读源码得到密文；PowerShell / git.exe / Python / Codex 读到明文 | 编排器用 Python/PowerShell/git.exe 读写，不依赖 msys 工具处理目标仓库源码 |
+| Codex `workspace-write` 沙箱内（已是 `[windows] sandbox="elevated"`）MSBuild 失败：`CL` 任务 FileTracker 初始化 `E_ACCESSDENIED`，`TrackFileAccess=false` 无效；同命令沙箱外成功 | ~~编译不交给 Codex~~ → 根因已查明，见下一行 |
+| **根因（2026-11-06 复现）**：Windows 沙箱命令以独立本地账户 `CodexSandboxOffline` 运行，但 `TEMP/TMP` 仍指向当前用户目录，沙箱账户无权写入。最小 C++ 工程：默认 TEMP → MSB4018；**把 TEMP/TMP 指到工作区内 → 沙箱内编译成功**；以此环境启动的真实 `codex exec` 轮次也能自行编译成功。`codex sandbox -- <cmd>` 可零 token 复现沙箱环境 | 编排器启动 Worker 时把 TEMP/TMP 设到 worktree 内的临时目录；"谁来编译"做成可配置（见 §3），用 `codex sandbox` 做零成本环境探测 |
+| Claude Code auto mode 会拦截"创建以 danger-full-access 运行的 agent"的脚本（Create Unsafe Agents） | 默认保持沙箱；Claude Code 只调用编排器 CLI，并为其加显式权限规则 |
+| `--json` 事件：首条 `thread.started.thread_id` 即 session id；token 在 `turn.completed.usage`（`input_tokens/cached_input_tokens/output_tokens/reasoning_output_tokens`）；config 中废弃项 `disable_response_storage` 每次产生两条 `type:error` 的 item（无害） | 解析层按 kind 归一化，忽略该告警 |
+| `exec resume` 每轮重发整个会话上下文：实测一个两轮任务原始 input 累计 120 万，其中 78–85% 命中缓存 | `token_budget_per_task` 按 Σ(input − cached + output) 计；修复轮次越多越贵，fix 提示词要精简 |
+| Codex 沙箱以另一 Windows 身份运行：它在 `%TEMP%` 下创建的目录（如 pytest 的 `pytest-of-<user>`）普通用户无法访问；工作区内文件双方可正常读写 | 沙箱内产生的临时文件一律放在 worktree 内。反方向同理：编排器要交给沙箱读写的文件不能放在 `tempfile.mkdtemp`/`TemporaryDirectory` 建的目录里——Python 3.13+ 在 Windows 上把其 0o700 变成仅当前用户可访问的 ACL（实测沙箱 Errno 13），用普通 `mkdir` |
+| **沙箱写权限按 Codex home 区分（2026-11-20 查明）**：Windows 沙箱用受限令牌运行命令，写入除普通 ACL 外还要求文件 ACL 授予令牌中的 capability SID；每个 `CODEX_HOME` 有自己的 SID（`<home>/cap_sid`，按 cwd / writable root 分配）。Codex 只在可写根目录上加可继承 ACE，**不传播到已存在的子项**——之后新建/被重写的文件才继承。实测：同一仓库里，桌面版 home 的 SID 缺失的 34/66 个文件恰好全部写入被拒（WinError 5，含在缺失目录下新建文件），换 CLI home 则全部可写。同机两个 Codex 安装（桌面版 + CLI）共用沙箱账户，但 SID 与凭据各自独立 | Worker 一律经配置的 wrapper（固定 `CODEX_HOME`）调用，不回退到其他安装；`orch doctor` 在沙箱内逐个探测已跟踪文件的可写性并给出修复提示（R-04）；R-03 的 `whoami` 预检测不到这类问题 |
+| 真实 C++ 项目源码编码混杂：ASCII 为主，UTF-8 有/无 BOM 并存，另有少量非 UTF-8 历史文件 | 统一按 UTF-8 处理；standing rules 要求保留原 BOM；diff/patch 按字节处理 |
+| 编译命令形如 VS MSBuild `<solution>.sln /p:Configuration=Debug /p:Platform=x64 /m /v:minimal /nologo`（v143 / MSVC 14.44） | project profile 的 build 步骤 |
+
+---
+
+## 1. 角色与职责
+
+```
+           ┌──────────────── 人（你）────────────────┐
+           │ 提需求 / 最终批准合入                    │
+           ▼                                          ▲
+   ┌───────────────┐  orch submit/approve   ┌─────────┴────────┐
+   │ Claude Code   │ ─────────────────────► │  Orchestrator    │──► Web 看板 (只读 + 少量操作)
+   │ Planner/Review│ ◄───── 通知/报告 ────── │  (Python 守护进程)│
+   └───────────────┘                         └──┬─────┬─────┬───┘
+                                                │     │     │
+                                  ┌─────────────┘     │     └──────────────┐
+                                  ▼                   ▼                    ▼
+                          Codex Worker(s)      Build/Test Runner     Reviewer (可选)
+                          沙箱, 独立 worktree   确定性, 沙箱外         codex-auto-review
+```
+
+| 角色 | 实现 | 职责 | 不做 |
+|---|---|---|---|
+| Planner | Claude Code 会话 | 读代码、拆任务、写任务说明、审 diff、给返工意见、向人汇报 | 不直接改代码（小修除外） |
+| Orchestrator | Python 程序 | 队列、状态机、worktree、调用 Codex、跑编译测试、自动回灌错误、审计、事件日志、看板 | 不做"判断"（判断交给 Agent/人） |
+| Worker | Codex（经 wrapper） | 按说明改代码、根据编译/测试错误修复 | 不编译（沙箱限制）、不提交 |
+| Build/Test Runner | 编排器内的子进程 | MSBuild、冒烟测试，结果结构化 | — |
+| Auto Reviewer（可选） | `codex-auto-review` | 在 Claude 审查前做一轮机审，过滤明显问题 | 不替代 Claude/人审 |
+
+---
+
+## 2. 任务生命周期（状态机）
+
+```
+draft ─submit─► queued ─► preparing(worktree) ─► coding ─► building ─┬─ok─► testing ─┬─ok─► auto_review ─► awaiting_review
+                                                   ▲                  │               │                        │
+                                                   │      build_failed│   test_failed │                        │
+                                                   └──── fixing ◄─────┴───────────────┘                        │
+                                                         (自动 resume 回灌, ≤ max_fix_rounds)                  │
+                                                                                                               ▼
+                                   changes_requested ◄──── Claude 审查 ─────────────────────────── review_passed
+                                   (resume + 意见)                                                       │
+                                                                                                         ▼
+                                                                                         awaiting_human ─approve─► merged
+任意阶段：timeout / 超出轮次 / 超预算 / 审计违规 ─► failed（保留 worktree 供排查）；人可 abort ─► abandoned
+```
+
+- **fixing 循环是本设计的关键**：编排器拿到 MSBuild 错误后，截取前 N 条去重错误（file:line + msg），自动 `codex exec resume <session> -` 发回，不经 Claude，零 Claude token。
+- 每次状态迁移写一条事件（§5），看板据此渲染。
+- 实测（首个项目 19 个任务）：`agent+verify` 下 Worker 在回合内自编译 10~30 次，编排器复核编译 100% 一次通过，fixing 几乎只由环境问题触发；返工主要来自审查打回，失败全部来自基础设施（驱动被杀、模型容量、沙箱凭据、文件占用）。
+
+**驱动死亡与恢复（R-01）**：meta 记录驱动 `pid` + `pid_created`（防 PID 复用）、Worker 一产生 session 即落盘、驱动启动的子进程记入 `children`。`reconcile` 在每次调度前运行（驱动退出、submit、`orch serve` 定时、`orch wait`）：运行态但驱动已死 → 按身份校验杀掉残留子进程 → `failed (driver_died)`；每周期最多自动 reopen `limits.auto_recover_driver` 次（默认 1，走原地复核，记 `recovery` 事件），再死则停在 `failed` 等人处理。
+
+---
+
+## 3. 隔离与安全
+
+1. **每任务一个 git worktree**：`<repo>\..\.orch-wt\<task-id>`，分支 `orch/<task-id>`，基于提交时的 HEAD。并行任务互不干扰；失败保留现场。
+   - ⚠ 待验证：git 检出到新 worktree 的文件是否会被加密软件加密、VS/MSBuild 读取是否正常（git.exe 读到明文，推测可行）。
+   - ⚠ 每个 worktree 首次全量编译耗时较长；可考虑 `/p:OutDir` 共享或预热。
+2. **Codex 默认 `sandbox_mode=workspace-write`**，`--cd` 指向 worktree。`danger-full-access` 仅作为 profile 级开关，默认关闭。
+3. **编译/测试在编排器进程中执行**（沙箱外），命令来自配置文件的白名单，不由 Agent 生成。
+4. **审计**：每轮前后记录 HEAD 与所有 dirty 文件哈希；检测到 HEAD 移动、改了 `forbidden_paths`、改动超出 `max_changed_files` → 标记违规并停在 awaiting_review。
+5. **从不自动合入**：`merged` 只能由人在看板或 CLI `orch approve` 触发；合入方式默认"生成 patch / 分支，由人 merge"。
+6. **Claude Code 权限**：在新项目 `.claude/settings.json` 中只放行 `orch *` 命令；Claude 不直接拼 Codex 命令行。
+
+---
+
+## 4. 配置文件（`orch.yaml`）
+
+```yaml
+version: 1
+
+server:
+  host: 127.0.0.1
+  port: 8765
+  data_dir: ~/.orch            # 事件日志、任务元数据、报告
+
+codex:
+  wrapper: codex                # 或自定义 wrapper 脚本路径
+  common_args: [--skip-git-repo-check, --json]
+  prompt_via_stdin: true       # 必须：.cmd 二次解析
+  encoding: utf-8
+
+# 模型档案：任务说明里引用 profile 名，而不是直接写模型
+profiles:
+  quick:   { model: gpt-6-astra,   effort: low }
+  default: { model: gpt-6-astra,   effort: medium }
+  deep:    { model: gpt-6-astra,   effort: high }
+  max:     { model: gpt-6-astra,   effort: xhigh }
+  review:  { model: codex-auto-review, effort: medium }
+
+# 评测用：同一任务跑多个模型做 A/B（档位未知时用这个摸底）
+ab_set: [ gpt-6-astra, gpt-6-sol, gpt-6.1-sol, gpt-6.1-terra, gpt-5.6-sol ]
+
+# 路由：任务未指定 profile 时按规则选（首条命中任一 tag 的规则生效）
+routing:
+  rules:
+    - { tags: [trivial, rename, format], use: quick }
+    - { tags: [bugfix, feature], use: default }
+    - { tags: [concurrency, deadlock, scheduler-core], use: deep }
+  default: default
+  escalate:                       # 失败升级
+    after_fix_rounds: 2           # 连续 2 轮修不好编译 → 升到下一档
+    ladder: [quick, default, deep, max]
+
+limits:
+  max_parallel_workers: 2
+  max_fix_rounds: 4               # 编译/测试自动修复上限
+  max_review_rounds: 3            # Claude 打回上限
+  turn_timeout_min: 30
+  task_timeout_min: 180
+  token_budget_per_task: 400000   # 从 --json 事件累计
+
+projects:
+  cpp-app:
+    repo: D:/src/cpp-app
+    base_branch: main
+    worktree_root: D:/.orch-wt
+    isolation: worktree           # worktree | in-place
+    sandbox: workspace-write      # workspace-write | danger-full-access
+    forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
+    max_changed_files: 15
+    standing_rules: rules/cpp-app.md # 注入给 Codex 的固定规则（类型别名、不提交、编码等）
+    build:
+      cmd: >-
+        "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"
+        Code/Build/App.sln /p:Configuration=Debug /p:Platform=x64 /m /v:minimal /nologo
+      timeout_min: 20
+      error_parser: msbuild       # 解析 "file(line,col): error CXXXX: msg"
+      warning_baseline: .orch/cpp-app-warnings.txt   # 只把新增 warning 当问题
+    tests:
+      - name: smoke
+        cwd: Code/Data           # 工作目录必须是 Data/（以实际目录为准）
+        cmd: ../Build/x64/Debug/App.exe --headless
+        timeout_sec: 120         # 超时视为"跑满"，非失败；崩溃/异常退出码视为失败
+        pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
+```
+
+---
+
+## 5. 任务说明格式（Planner 产出）
+
+`tasks/<id>.md`，YAML frontmatter + 正文：
+
+```markdown
+---
+id: T-0007
+project: cpp-app
+title: 调度器释放时机提前一个周期
+tags: [bugfix, scheduler-core]
+profile: deep            # 可省略，走 routing
+files_hint: [src/engine/Engine.cpp]
+milestone: MS-sched        # 可省略；对应 plans/<project>.yaml（§12）
+depends_on: [T-0005]     # 可省略；未合入的依赖会让 submit 拒绝入队
+acceptance:
+  - build: pass
+  - test: smoke
+  - 说明中列出的 3 个场景在日志里不再出现 "wait timeout"
+---
+## 背景
+## 要改什么（函数/行号级）
+## 不要动什么
+## 验收标准
+```
+
+---
+
+## 6. 事件模型（监控与评测的唯一数据源）
+
+每任务一个 `events.jsonl`，追加写；看板通过 SSE 订阅。
+
+```json
+{"ts":"2026-11-06T14:03:11+08:00","task":"T-0007","round":2,"type":"state","from":"building","to":"fixing"}
+{"ts":"...","task":"T-0007","round":2,"type":"build","exit":1,"errors":[{"file":"src/engine/Engine.cpp","line":812,"code":"C2065","msg":"..."}],"duration_s":143}
+{"ts":"...","task":"T-0007","round":2,"type":"codex","session":"01a1...","profile":"deep","model":"gpt-6-astra","effort":"high","tokens_in":51234,"tokens_out":2210,"duration_s":96}
+{"ts":"...","task":"T-0007","round":2,"type":"codex_event","kind":"command","cmd":"Get-Content ...","exit":0}
+{"ts":"...","task":"T-0007","round":2,"type":"audit","head_moved":false,"changed":["src/engine/Engine.cpp"],"violations":[]}
+{"ts":"...","task":"T-0007","type":"review","by":"claude","verdict":"changes_requested","comments":3}
+```
+
+事件类型：`state`, `codex`（每轮汇总）, `codex_event`（来自 `--json` 的细粒度事件，可采样）, `build`, `test`, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）。
+
+---
+
+## 7. 可视化监控（Web 看板）
+
+技术（M2 定稿）：`orch serve` 用标准库 `ThreadingHTTPServer` 提供只读 JSON API + SSE + 静态页，不引入 Web 框架依赖；前端单页（原生 JS，无构建、无第三方库，时间线/甘特用内联 SVG 绘制，离线可用）。仅监听 127.0.0.1，校验 `Host` 头防 DNS rebinding，无 CORS。
+
+- 数据源：只读 `~/.orch/tasks/*`（meta/events/rounds/reviews）与 `collect_progress`；SSE 由服务端轮询各 `events.jsonl` 的增量行推送。
+- **M2 看板只读**：abort/重试仍走 CLI；approve 永不进 Web（否则 Claude 可经 HTTP 绕过 CLI 的拦截）。后续若加写操作，须要求只有人能拿到的一次性确认码。
+
+| 视图 | 内容 | 用途 |
+|---|---|---|
+| **任务看板** | 按状态分列的卡片：id、标题、profile、当前轮次、耗时、token、红/绿灯 | 一眼看全局 |
+| **任务详情** | ① 时间线（状态迁移 + 每轮 codex/build/test/review 色块，横轴时间）② 当前 diff（worktree vs base）③ 最近一次编译错误表 ④ Codex 实时输出流（`--json` 事件）⑤ 各轮 result.md ⑥ 审计结果 | 排查与审查 |
+| **Agent 池** | 正在运行的 worker：PID、模型、effort、已运行时长、token、所在任务；可 abort | 资源与卡死监控 |
+| **评测/统计** | 按 model×effort：一次编译通过率、平均修复轮次、平均耗时、平均 token、审查打回率、最终成功率；按 tag 拆分 | **回答"哪个模型/强度适合哪类任务"** |
+| **项目甘特** | 按 milestone 分组的任务条：计划条（plan）与实际条（events）叠放，依赖连线，今日线；点击进任务详情（网页看板用内联 SVG，TUI 用字符条，数据同 `orch gantt --format json`） | 项目整体进度、延期与阻塞 |
+| **告警条** | 超时、超预算、审计违规、连续失败升级 | 需要人介入时显眼提示 |
+
+操作：M2 不提供（见上）。后续候选：abort、重试（可换 profile）、导出报告——均需二次确认；approve 合入不在 Web 提供。
+
+**调度（M2）**：不强制常驻 daemon。`submit`/`review --request-changes` 只在运行中的 driver 数 < `limits.max_parallel_workers` 时立即启动，否则停在 `queued`/`changes_requested` 等待；每个 driver 退出时、以及 `orch serve` 每隔数秒，按创建时间 FIFO 拉起下一个可运行任务（依赖未合入的跳过）。拉起动作用数据目录下的锁文件串行化，锁持有者 pid 已死则视为过期。
+
+**项目级并发与测试锁（M2-04）**：`projects.<p>.max_parallel_tasks` 限制同一项目同时运行的任务数（目标程序有全局单实例互斥等共享资源时设 1）；`exclusive_tests: true` 只串行化编排器执行的测试（覆盖不到 Worker 在自己回合里启动的程序）。
+
+**预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。
+
+### 7.1 orchestrator server（M5 定稿，2026-11-20）
+
+- **编排不依赖它**：每个任务仍由独立驱动（`orch _drive`）执行，驱动脱离启动者运行，server 退出/崩溃/关窗都不影响正在跑的任务；server 重启后从文件恢复全部状态。CLI 在 server 不在时全部可用。
+- **职责**：监控全部项目、任务、agent 进程；常驻时每隔数秒 `schedule`（含 R-01 `reconcile`），消除"无人 wait 时驱动死亡无人发现"的空窗；配置 agent/wrapper、项目环境、doctor、规则、计划；`/api/v1` JSON + SSE；托盘图标显示"需要我处理"数量，`awaiting_review`/`awaiting_human`/`failed`/告警时发系统通知。
+- **单实例**：启动写 `~/.orch/server.json`（pid、pid_created、端口、会话令牌）；已在运行时再次启动只唤出窗口。TUI/CLI 经此文件发现 server。
+- **命令（M5-01）**：`orch server run|start|stop|status|autostart enable|disable|status`。`start` 以隐藏控制台脱离启动 `run --headless`，日志到 `<data_dir>/logs/server.log`；`stop` 写停止文件请求干净退出，超时只杀 server 自身 pid（绝不动驱动）；`autostart` 用当前用户的任务计划程序"登录时"运行 `pythonw -m orch.cli server start`（无控制台闪窗、无需管理员）。`orch serve` 保留为 `server run --headless` 的别名。现有 `/api/*` 同时以 `/api/v1/*` 提供，新增 `GET /api/v1/server`（运行状态与最近一次调度 tick）。
+- **操作层与写接口（M5-02）**：L1 操作（submit / reopen（可换 profile）/ abort / schedule）集中在 `orch/ops.py`，CLI、API、TUI 共用，事件记 `by`。写接口只在 `/api/v1/` 下、只接受 `POST` JSON：`Authorization: Bearer <server.json token>`、`Content-Type: application/json`、`Origin`（若有）须为本服务、64 KiB 上限。L2 路由不存在（测试保证）。
+- **TUI（M5-03）**：左侧任务列表（状态灯：◆ 需要我处理 / ✕ 失败 / 运行中 = 绿色盲文点阵动画，按阶段区分：preparing `dots ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、coding `dots3 ⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓`、building `fill ⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀`、testing `bounce ⠁⠂⠄⡀⢀⠠⠐⠈`、fixing `dots2 ⣾⣽⣻⢿⡿⣟⣯⣷`，可关闭（退回 ●） / ◐ 排队 / ○ 草稿 / ✓ 合入；可按任务号/标题筛选、按状态组筛选、四种排序），顶部项目标签（含"全部"），右侧主区域标签页（概览/时间线/Diff/日志/报告/事件），底栏只显示当前状态可用的操作。server 在则经 API（L1 写带令牌），不在则直接读文件 + 本地 ops；**approve 始终在 TUI 进程内调用 `ops.approve`**，确认时须输入完整任务号（与 CLI 一致）。每个项目的筛选/排序/选中任务记在 `<data_dir>/tui-state.json`。M5-03a = 框架、列表、概览、操作；M5-03b = 其余标签页、项目甘特视图（项目标签下的视图标签 `Tasks | Gantt`，`g` 或点击切换；甘特默认铺满、左侧任务列表收起，`b` 展开/收起，两个视图各自记住；计划 `░` 与实际 `█` 叠放、颜色随状态、半格表示不足一天、依赖以 `⇠` 标注、按里程碑分组、日/周/月缩放，数据同 `orch gantt --format json`）、SSE、窄终端。
+- **任务 / 会话 / agent（M5-04a）**：任务从提交到合入；通常只有 **1 个 Worker 会话**，所有轮次与返工都 `exec resume` 续用（仅无会话重启时新开）；**agent** = 某一轮正在运行的 Worker 进程（meta `children` 中 `role: worker`），由该任务的驱动进程拉起。TUI 视图标签 `Tasks | Gantt | Agents n/limit`：Agents 视图列出运行中的驱动与 Worker（模型/强度、会话、耗时、本周期 token、内存、当前动作、进程树）与槽位占用；概览里显示该任务的会话历史。
+- **配置编辑（M5-04b，计划）**：TUI 的 Settings 视图编辑全局与项目配置，用 `ruamel.yaml` 保留注释（`orch[tui]` 可选依赖），保存前用 `parse_config` 校验并显示前后对比；只在 TUI 进程内写文件，**不开 HTTP 写接口**（build/test 命令会被执行，等同代码执行权限）。写回规划仓库后默认不自动提交（显示未提交提示与"提交这次改动"按钮，可开启自动提交）。
+- **形态**：`orch server`（托盘 + 按需打开 TUI 窗口：优先 Windows Terminal，退回 conhost，运行 `orch tui`）；`orch server --tui`（当前终端内）；`orch server --headless`（无界面）。`orch tui` 可连接已运行的 server。
+- **运行身份**：登录后的普通用户进程（托盘 / 任务计划程序"登录时"），**不做 Windows 服务**——Codex 配置、凭据、沙箱都绑定当前用户，session 0/SYSTEM 下不可用。
+- **无窗口**：所有后台进程用 `CREATE_NO_WINDOW`（不加 `DETACHED_PROCESS`），隐藏控制台由子进程继承；venv `python.exe` 是转发程序，`DETACHED_PROCESS` 会让真正的解释器和其下的 codex/git/MSBuild 各弹出可见控制台（实测）。
+- **一套界面**：TUI（`orch[tui]` = textual，托盘 `orch[app]` = pystray，均为可选依赖）同时服务终端和窗口；现有只读网页看板保留作兜底。丰富 Web 以后按需做。
+- **权限分级**：L0 只读；L1 普通写（submit/abort/reopen/retry、编辑任务说明/计划/配置、doctor）进操作层与 HTTP API（会话令牌 + CSRF）；**L2（approve/merge/mark-merged）只在 CLI 与 TUI**，HTTP API 永不暴露。TUI 需要交互式终端输入（Claude 的工具不具备），approve 前显示 diff 统计、轮次与审查结论并要求确认；CLI 仍由 deny 规则 + hook 拦截 Claude。系统级身份验证（Windows Hello）暂不做，需要时作为可选开关加入，并同时作用于 CLI。
+
+---
+
+## 8. Claude Code 接入
+
+CLI（编排器提供）：
+
+```
+orch submit tasks/T-0007.md          # 入队，返回 task id
+orch status [T-0007] [--json]        # 状态/摘要
+orch wait T-0007 --until awaiting_review   # 阻塞到指定状态（Claude 后台运行，完成即通知）
+orch report T-0007                   # 汇总：diff 统计、编译/测试结果、各轮 Codex 报告、审计
+orch diff T-0007
+orch review T-0007 --request-changes comments.md   # 打回，编排器 resume Codex
+orch review T-0007 --pass
+orch approve T-0007                  # 仅人用；Claude 不调用
+orch abort T-0007
+orch progress cpp-app                 # 项目进度：计划 × 实际状态，下一个可开工任务（§12）
+orch handoff cpp-app                  # 交接简报，供新的人/agent 接手
+orch gantt cpp-app --format mermaid|csv|json [--dialect generic|jira] [-o file]
+orch plan import plan.csv --project cpp-app   # 生成/更新 plans/cpp-app.yaml 与 draft 任务骨架
+```
+
+Claude Code 典型流程：读代码 → 写 `tasks/*.md` → `orch submit` → 后台 `orch wait` → 收到通知后 `orch report` / `orch diff` 审查 → `--pass` 或 `--request-changes` → 向人汇报，人点 approve。
+
+新项目 `.claude/settings.json` 放行：`Bash(orch:*)`、`PowerShell(orch *)`。
+
+---
+
+## 9. 技术选型与目录
+
+- Python 3.11+（Windows 原生，subprocess 读写明文、UTF-8 可控），运行时依赖仅 `pyyaml psutil`（看板用标准库 HTTP 服务，见 §7）；可选 `orch[tui]` = `textual` + `ruamel.yaml`（保留注释地编辑 `orch.yaml`），只在 `orch/tui/` 内使用（开发环境的 dev 组也包含它，测试缺它时跳过）。
+- 进程管理：`subprocess.Popen` + 读写线程（`proc.run_streaming`），stdin 写提示词；用 `psutil` 进程树（带创建时间校验）保证 abort 和驱动死亡清理能杀干净 codex/node/MSBuild 子进程；后台进程一律 `CREATE_NO_WINDOW` + 控制台 python。
+- 存储：文件即数据库（`~/.orch/tasks/<id>/{meta.json,events.jsonl,rounds/r<N>.*}`）；统计时现读聚合。
+
+```
+src/orch/
+  cli.py              # orch 命令（薄壳，调用 ops）
+  ops.py              # L1/L2 操作层：submit/reopen/abort/schedule、approve/merge（L2 不进 HTTP）
+  pipeline.py         # 单任务驱动：worktree → Worker 轮次 → 编译/测试 → 审计 → 报告
+  scheduler.py        # 无常驻 daemon 的有界并发调度（FIFO、依赖、项目并发）
+  recovery.py         # 驱动死亡 reconcile、自动恢复、手工合并识别
+  launch.py           # 后台驱动/服务进程的启动参数
+  workers/            # Worker 适配层：codex.py（参数、stdin、--json 解析）、claude_code.py（实验）
+  runner.py           # build/test 执行、MSBuild 错误解析
+  worktree.py         # worktree 创建/清理、审计快照、合并（含 base 检出在其他 worktree）
+  events.py states.py store.py   # 事件、状态机、文件存储
+  config.py config_doc.py        # 配置加载 / 保留注释的编辑（ruamel，惰性导入）
+  doctor.py project_setup.py     # 环境探测 / 新项目接入
+  server_state.py web/           # orch server：单实例状态、HTTP API + SSE
+  tui/                # textual 界面（可选依赖 orch[tui]）
+  plan/               # 计划、进度、交接、甘特导出
+  claude_setup.py claude_hook.py # 目标项目的 Claude 接入与 L2 拦截 hook
+  assets/             # 网页看板静态文件、orch-workflow skill 模板
+rules/example.md      # standing rules 示例（真实项目的规则放在其规划仓库）
+```
+
+---
+
+## 10. 分阶段落地
+
+**进度（2026-12-01）**：M1、M2、M3 完成；M3.5 脱敏完成，干净历史发布未做；R-01…R-06 完成（另有"合并到检出在其他 worktree 的 base"修复）；M5-01…M5-04c 完成（server、L1 写接口、TUI 含 Tasks/Gantt/Agents/Settings 与新项目向导），M5-05 托盘与通知待做；M4 未开始。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。下一批：Worker 额度窗口用尽后自动续跑、M5-05、M4 统计，之后按需做 MCP（仅 L1）与开源发布。
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| M1 单任务闭环 | CLI + 状态机（无 daemon，前台跑）、worktree、Codex 调用、MSBuild 自动修复循环、审计、events.jsonl | 用一个小改动任务在首个真实 C++ 项目上跑通：编译错误被自动回灌并修好 |
+| M2 看板 | 并发调度（M2-01）；`orch serve` 只读 API + SSE（M2-02）；单页看板：任务看板/详情/Agent 池/项目甘特/告警（M2-03） | 超过 `max_parallel_workers` 的任务排队并被自动拉起；跑任务时能实时看到状态、输出流、diff；甘特图与 `orch gantt` 数据一致 |
+| M3 Claude 接入 | `wait/report/review` 命令、权限规则、审查打回循环（M3-01/02）；`orch-workflow` skill（M3-03）；项目进度与交接 `plan/progress/handoff`（M3-04）；甘特导出 mermaid·csv（generic/jira）与 csv 导入（M3-05） | Claude 从写任务到审查通过全程只用 `orch` 命令；新会话只读 `orch handoff` + skill 即可续做下一个任务 |
+| M3.5 脱敏开源 | 首个项目的 profile/rules/脚本移出到其私有规划仓库，代码/测试/文档泛化，`scripts/check_public.py` 按外部 denylist 扫描；干净历史发布 | 扫描零命中，toy 示例可端到端跑通 |
+| R 可靠性 | R-06 新状态 `approved`（已批准、未合入；依赖方仍等待 `merged`），单独的人工合并步骤（CLI `merge` 子命令 / TUI `m`，与 approve 同为 L2：hook 与 deny 规则拦截、无 HTTP 路由），每次合并记 `merge` 事件，server 调度时自动识别手工合并（`merged_via: detected`）并迁移旧的 `merged`+`merged: false` 记录；TUI 批准对话框在合并目标就绪时默认勾选合并。R-05 任务级 base 分支（frontmatter / `submit --base`，提交时记录并锁定，合入按记录的分支）、项目级 `merge_method`（merge-commit/squash/rebase/ff-only）、`branch_name` 模板、`delete_branch_after_merge`；推送/PR/多目标合并暂不做（合入由人在本地完成）；R-01 驱动死亡检测/清理/自动恢复；R-02 禁止按名杀进程（提示词 + 审计留痕）、模型容量类错误提前结束并退避/升级；R-03 开工前零 token 沙箱预检（`<wrapper> sandbox -- whoami`）与回合内沙箱失效识别；R-04 doctor 沙箱内逐文件可写性探测（capability SID 缺失，见 §0） | 杀掉驱动、模型满载、沙箱凭据失效三种场景都不需要人手工改 meta，且不空耗一整轮 |
+| M4 评测 | 统计视图（按 profile × tag：审查打回率、每合入任务 token/墙钟、自编译次数）、打回意见归类回填 standing rules、routing 升级；同任务多 profile 并行 A/B 降为可选（成本高、样本小） | 得出各模型/强度的对比表，回填 `profiles/routing` |
+| M5 orchestrator server | 见 §7.1。① server 骨架：单实例、`server.json`、`--headless`、定时调度+reconcile ② 操作层 + `/api/v1` L1 写接口 ③ TUI（监控、操作、配置、approve）④ 托盘 + 通知 + TUI 窗口、登录自启 | server 不在时编排照常；常驻时驱动死亡秒级发现；日常操作与配置不离开托盘/TUI |
+| 之后按需 | 丰富 Web `orch-web`（同仓库独立包，预构建静态文件：可编辑甘特、项目接入向导、审查视图、统计图表） | — |
+
+---
+
+## 11. 待确认 / 风险
+
+1. 有透明加密的环境：worktree 检出文件与加密软件的交互（§3.1），以及 Codex 写出文件的落盘形态是否合规（首个项目实测无影响）。
+2. ~~冒烟测试判定~~ 已定（2026-11-09）：对不会自行退出、配置文件会覆盖命令行参数的程序，用项目自带的 wrapper 在数据副本中强制无界面、补齐运行时依赖、跑固定时长，只保证"能启动、初始化不崩溃"（无提前非零退出、无 crash dump、日志无禁止关键字）；业务行为由人在模拟环境验证。已知缺口：Debug assert 弹窗会被判为通过（已接受）。
+   - 首个项目实测：worktree 检出 8 秒；沙箱内全量编译 ~110 秒；沙箱内冒烟通过 → `agent+verify`。
+3. `--json` 事件格式随 codex-cli 版本变化，解析层要容错。
+4. 各模型档位未知，M4 前先用 `default` 单 profile。
+5. 是否允许 Codex 在某些 profile 下 `danger-full-access`（默认不允许）。
+
+---
+
+## 12. 项目进度、交接与甘特图
+
+目标：换人或换 agent 后，只读仓库内文件即可知道"项目做到哪、为什么这样做、下一步做什么"。
+
+**两层数据**
+- 执行层：`~/.orch/tasks/<id>/`（本机、可丢），`events.jsonl` 仍是任务实际进度的唯一数据源。
+- 进度层：进 git、长期、可共享，放在项目配置的 `planning_dir`（默认为配置文件所在目录；开源拆分后指向独立的规划仓库）：
+  - `tasks/<project>/<id>.md` —— 任务说明。
+  - `plans/<project>.yaml` —— 计划：里程碑与任务的计划日期、依赖。只写"计划"，不写状态。
+  - `progress/<project>/<id>.md` —— 交接记录：approve 时由编排器确定性生成（diff 统计、轮次/token、各轮审查意见原文、最后一轮 Codex 报告、决策），已存在则不覆盖。"决策与原因"由 Planner 在 `orch review --pass --notes <file>` 时提供（审查时上下文最全，避免合入后无人补写）。生成时记 `handoff` 事件。
+
+```yaml
+# plans/cpp-app.yaml
+project: cpp-app
+milestones:
+  - { id: MS-sched, title: 调度释放时机优化, due: 2026-11-30 }
+tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先于任务说明存在 → 状态 planned）
+  - { id: T-0005, milestone: MS-sched, start: 2026-11-12, days: 2 }
+  - { id: T-0007, milestone: MS-sched, start: 2026-11-14, days: 3, depends_on: [T-0005] }
+```
+
+`depends_on` 以任务 frontmatter 为准，plan 中的同名字段用于尚无任务说明的条目；两处冲突时 `orch progress` 报警告。
+
+**实际进度由事件推导**（不手写状态）：实际开始 = 首次离开 `queued`；实际结束 = `merged`/`failed`/`aborted` 的时间；进行中的任务条延伸到当前时刻并按状态着色。无任务说明的计划条目显示为 `planned`。
+
+**命令**（§8）
+- `orch progress <project>`：计划 × 实际状态表，标出延期、被依赖阻塞、下一个可开工任务。
+- `orch handoff <project>`：交接简报 = 进度摘要 + 最近 N 条 `progress/*.md` 的决策 + 进行中任务的当前状态；配合 `orch-workflow` skill，新会话即可接手。
+- `orch gantt <project> --format ...`：
+  - `mermaid` —— 写入/刷新 `plans/<project>.md` 中的 mermaid gantt 块，GitHub 直接渲染，零依赖。
+  - `csv` —— UTF-8（带 BOM，便于 Excel 打开），日期 `yyyy-MM-dd`。`--dialect generic`（默认）列为 id, title, milestone, start, end, depends_on, state, actual_start, actual_end；`--dialect jira` 用 Jira CSV 导入向导可自动映射的列名（Issue Id, Summary, Issue Type, Status, Start date, Due date, Parent Id, Labels），里程碑导出为 Epic 行、任务以 Parent Id 挂到 Epic，依赖导出为 Blocks 链接列。飞书/Excel 用 generic。
+  - `json` —— 看板（§7 项目甘特）与外部工具使用的同一份数据。
+- `orch plan import <file>`：从 generic `csv` 导入计划（jira 方言导入后续按需），生成或更新 `plans/<project>.yaml`，对缺失的任务生成 `draft` 骨架 `tasks/<id>.md`（正文由 Planner 补全）；只导入计划字段，不覆盖实际状态。
+
+**约束**：甘特/进度只是事件与计划的只读投影，编排器不据此自动调度或改计划；导出格式的解析/生成放在独立模块 `orch/plan/`，核心状态机不依赖它。
+
+延后：MS Project XML（mspdi）导入导出，有实际需求时再做。

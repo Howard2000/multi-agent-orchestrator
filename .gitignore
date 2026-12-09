@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.pytest-tmp-*/
+.orch/
+.codex-runs/
+
+# local / project-specific (lives in the private planning repo)
+orch.yaml
+CLAUDE.local.md

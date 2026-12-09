@@ -1,0 +1,31 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uv run orch *)",
+      "PowerShell(uv run orch *)"
+    ],
+    "deny": [
+      "Bash(uv run orch approve *)",
+      "Bash(uv run orch approve)",
+      "Bash(uv run * orch approve *)",
+      "Bash(uv run * orch approve)",
+      "PowerShell(uv run orch approve *)",
+      "PowerShell(uv run orch approve)",
+      "PowerShell(uv run * orch approve *)",
+      "PowerShell(uv run * orch approve)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/.venv/Scripts/python.exe\" -m orch.claude_hook"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,336 @@
+"""Local YAML editing, file boundaries and Settings interactions."""
+
+import asyncio
+from pathlib import Path
+import subprocess
+from threading import Event
+from unittest.mock import Mock
+
+import pytest
+
+pytest.importorskip("ruamel.yaml")
+pytest.importorskip("textual")
+
+from textual.pilot import Pilot
+from textual.widgets import Button, DataTable, Input, OptionList, Select, Static, Switch, TextArea
+
+from orch import cli
+from orch.config import Config, ConfigError, load_config
+from orch.doctor import Check, DoctorReport
+from orch.tui import settings
+from orch.tui.app import OrchApp
+from orch.tui.config_doc import ConfigDoc, commit, git_status
+
+SOURCE = """# 项目 · editorial spacing and quotes
+version: 1
+
+server: { data_dir: data }
+codex:
+  wrapper: 'codex'
+  common_args: [ --json, "--local" ] # leave spacing alone
+profiles:
+  default:   { model: 'worker', effort: high } # 默认
+  quick: { model: fast, effort: low }
+routing:
+  escalate: { ladder: [default, quick] }
+limits:
+  max_parallel_workers: 2    # 并发
+projects:
+  sample:
+    repo: .
+    base_branch: main
+    worktree_root: ../trees
+    build:
+      cmd: >-
+        build --target
+        "a long target"
+    tests:
+      - name: smoke
+        cmd: "run smoke"
+"""
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    target = tmp_path / "orch.yaml"
+    target.write_bytes(SOURCE.encode("utf-8"))
+    return target
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\n"])
+@pytest.mark.parametrize("bom", ["\ufeff", ""])
+def test_round_trip_and_surgical_edits(path: Path, newline: str, bom: str) -> None:
+    original = bom + SOURCE.replace("\n", newline)
+    path.write_bytes(original.encode("utf-8"))
+    doc = ConfigDoc.load(path)
+    assert doc.render().encode("utf-8") == path.read_bytes()
+    key = ("limits", "max_parallel_workers")
+    doc.set(key, 3)
+    assert doc.render() == original.replace("workers: 2", "workers: 3")
+    assert [line for line in doc.diff(doc.render()).splitlines() if line[:2] in ("- ", "+ ")] == [
+        "-  max_parallel_workers: 2    # 并发", "+  max_parallel_workers: 3    # 并发"]
+    doc.set(("profiles", "default", "model"), "new model")
+    assert doc.render() == original.replace("workers: 2", "workers: 3").replace("'worker'", "'new model'")
+    doc.set(("codex", "common_args"), ["--json", "--changed"])
+    assert '[ --json, "--changed" ]' in doc.render()
+    doc.set(key, 2)
+    assert doc.get(key) == 2
+    assert not doc.validate(doc.render())
+
+
+def test_defaults_lists_and_loader(path: Path) -> None:
+    doc = ConfigDoc.load(path)
+    project = ("projects", "sample")
+    doc.set((*project, "artifact_paths"), ["a", "b"], [])
+    assert doc.validate(doc.render()) == []
+    assert "artifact_paths:" in doc.render()
+    doc.set((*project, "artifact_paths"), [], [])
+    assert doc.render() == SOURCE
+    doc.set(("limits", "unavailable_retries"), 0)
+    doc.set(("limits", "unavailable_retries"), 2)
+    assert doc.render() == SOURCE
+    doc.set(("limits", "max_parallel_workers"), 0)
+    assert "positive integer" in doc.validate(doc.render())[0]
+    doc.set(("limits", "max_parallel_workers"), 2)
+    doc.set(("routing", "default"), "missing")
+    assert "unknown profile" in doc.validate(doc.render())[0]
+    with pytest.raises(ConfigError, match="unknown profile"):
+        doc.save(doc.render(), backup_dir=path.parent / "backups")
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_save_conflict_backup_rotation_and_cleanup(path: Path) -> None:
+    backups = path.parent / "backups"
+    doc = ConfigDoc.load(path)
+    for i in range(22):
+        before = path.read_bytes()
+        doc.set(("limits", "max_parallel_workers"), i + 3)
+        doc.save(doc.render(), backup_dir=backups)
+        assert max(backups.iterdir()).read_bytes() == before
+    assert len(list(backups.iterdir())) == 20
+    assert set(path.parent.iterdir()) == {path, backups}
+    path.write_bytes(b"# external\n" + before)
+    with pytest.raises(ConfigError, match="changed on disk"):
+        doc.save(doc.render(), backup_dir=backups)
+    assert path.read_bytes().startswith(b"# external")
+
+
+def test_git_commits_only_config(path: Path) -> None:
+    repo = path.parent
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True,
+                              encoding="utf-8").stdout.strip()
+
+    git("init")
+    git("config", "user.email", "test@localhost")
+    git("config", "user.name", "Test")
+    other = repo / "other"
+    other.write_bytes(b"original")
+    git("add", "--", "orch.yaml", "other")
+    git("commit", "-m", "initial")
+    assert git_status(path) == {"repo": repo, "dirty": False}
+    other.write_bytes(b"staged separately")
+    git("add", "other")
+    path.write_bytes(path.read_bytes() + b"# edited\n")
+    assert git_status(path)["dirty"]
+    commit(path, "save config")
+    assert git("diff", "--cached", "--name-only") == "other"
+    assert git("diff", "--name-only", "HEAD^", "HEAD") == "orch.yaml"
+    assert not git_status(path)["dirty"]
+
+
+async def section(app: OrchApp, pilot: Pilot, title: str) -> None:
+    options = app.query_one("#settings-sections", OptionList)
+    options.highlighted = options.get_option_index(title)
+    options.focus()
+    await pilot.press("enter")
+    await pilot.pause()
+
+
+def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = load_config(path)
+    stage = Mock()
+    stop, start = Mock(return_value=0), Mock(return_value=0)
+    monkeypatch.setattr(cli, "_stop_server", stop)
+    monkeypatch.setattr(cli, "_start_server", start)
+    monkeypatch.setattr(settings, "commit", stage)
+    monkeypatch.setattr(settings, "git_status", lambda path: {"repo": path.parent, "dirty": True})
+    monkeypatch.setattr(settings, "read_state", lambda directory: object())
+
+    async def exercise() -> None:
+        app = OrchApp(config)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.press("comma")
+            assert app.view.mode == "settings" and str(app.query_one("#settings-scope", Static).content) == "Global"
+            await section(app, pilot, "Limits")
+            field = app.query_one("#field-max-parallel-workers", Input)
+            field.value = "0"
+            await pilot.pause()
+            assert app.query_one("#settings-save", Button).disabled
+            assert "positive integer" in str(app.query_one("#settings-validation", Static).content)
+            assert "•" in str(field.parent.query_one(".field-label").content)
+            field.value = "4"
+            await pilot.pause()
+            field.focus()
+            assert not app.query_one("#settings-save", Button).disabled, str(app.query_one("#settings-validation", Static).content)
+            await pilot.press("ctrl+s")
+            assert "+  max_parallel_workers: 4" in str(app.screen.query_one("#settings-diff", Static).content)
+            await pilot.click("#confirm")
+            assert load_config(path).limits.max_parallel_workers == 4
+            hints = str(app.query_one("#settings-hints", Static).content)
+            assert "press R" in hints and "press C" in hints
+            stage.assert_not_called()
+            app.query_one("#settings-sections").focus()
+            await pilot.press("R")
+            await app.workers.wait_for_complete()
+            stop.assert_called_once_with(config.server.data_dir, 10.0)
+            restarted, host, port, _ = start.call_args.args
+            assert (restarted.limits.max_parallel_workers, host, port) == (4, "127.0.0.1", 8765)
+            await pilot.press("C")
+            app.screen.query_one("#commit-message", Input).value = "reviewed settings"
+            await pilot.click("#confirm")
+            stage.assert_called_once_with(path, "reviewed settings")
+
+            app.query_one("#commit-after-save", Switch).value = True
+            app.query_one("#field-max-parallel-workers", Input).value = "5"
+            await pilot.pause()
+            assert not app.query_one("#settings-save", Button).disabled, str(app.query_one("#settings-validation", Static).content)
+            await pilot.press("ctrl+s")
+            await pilot.click("#confirm")
+            stage.assert_called_with(path, "orch settings: limits.max_parallel_workers")
+            await section(app, pilot, "Profiles")
+            app.query_one("#settings-table", DataTable).move_cursor(row=1)
+            await pilot.click("#entry-remove")
+            assert "ladder" in str(app.query_one("#settings-message", Static).content)
+            await pilot.press("2")
+            assert str(app.query_one("#settings-scope", Static).content) == "Project sample"
+            await section(app, pilot, "Sandbox & validation")
+            sandbox = app.query_one("#field-sandbox", Select)
+            sandbox.value = "danger-full-access"
+            await pilot.pause()
+            assert "unrestricted" in str(sandbox.parent.query_one(".field-note", Static).content)
+            await pilot.press("ctrl+z")
+            await pilot.click("#settings-global")
+            assert app.project == "" and app.view.mode == "settings"
+        assert OrchApp(config).commit_after_save
+
+    asyncio.run(exercise())
+
+
+def test_doctor_report_abort_and_saved_config(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = Event()
+    aborted = Event()
+    calls = []
+
+    def doctor(config: Config, project: str, *, build: bool, abort: Event) -> DoctorReport:
+        calls.append((config.project(project).base_branch, build))
+        started.set()
+        if build and abort.wait(5):
+            aborted.set()
+        return DoctorReport(project, "host", "today", "codex", None, [
+            Check("Repo", "ok", "present"), Check("Sandbox", "fail", "Repair sandbox write permissions"),
+            Check("Build", "skip", "no build")], {"sandbox_write": False}, [])
+
+    monkeypatch.setattr(settings, "run_doctor", doctor)
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path), project="sample")
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.press("comma")
+            app.query_one("#field-base-branch", Input).value = "pending"
+            await section(app, pilot, "Doctor")
+            assert "Pending edits" in str(app.query_one("#doctor-pending", Static).content)
+            await pilot.click("#doctor-quick")
+            await app.workers.wait_for_complete()
+            table = app.query_one("#doctor-report", DataTable)
+            assert [str(table.get_row_at(i)[1]) for i in range(table.row_count)] == ["fail", "ok", "skip"]
+            assert "Repair sandbox write" in str(table.get_row_at(0)[2])
+            assert "sandbox_write: False" in str(app.query_one("#doctor-capabilities", Static).content)
+            started.clear()
+            await pilot.click("#doctor-full")
+            assert started.is_set()
+            await pilot.press("escape")
+            assert aborted.is_set()
+            assert calls == [("main", False), ("main", True)]
+            await pilot.press("ctrl+z")
+            assert not app.query_one(settings.SettingsView).doc.changed_paths
+
+    asyncio.run(exercise())
+
+def test_collection_forms_and_disk_conflict(path: Path) -> None:
+    async def exercise() -> None:
+        app = OrchApp(load_config(path))
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.press("comma")
+            await section(app, pilot, "Profiles")
+            await pilot.click("#entry-add")
+            app.screen.query_one("#field-name", Input).value = "extra"
+            app.screen.query_one("#field-model", Input).value = "new-model"
+            await pilot.click("#confirm")
+            table = app.query_one("#settings-table", DataTable)
+            assert table.row_count == 3
+            table.move_cursor(row=2)
+            await pilot.click("#entry-remove")
+            assert app.query_one("#settings-table", DataTable).row_count == 2
+
+            await section(app, pilot, "Routing")
+            await pilot.click("#entry-add")
+            app.screen.query_one("#field-tags", TextArea).text = "core\nfix"
+            await pilot.click("#confirm")
+            await pilot.press("2")
+            await section(app, pilot, "Tests")
+            await pilot.click("#entry-add")
+            app.screen.query_one("#field-name", Input).value = "unit"
+            app.screen.query_one("#field-cmd", TextArea).text = "cmd1\ncmd2"
+            # The long row dialog scrolls to reveal its Apply action.
+            app.screen.query_one("#confirm").focus()
+            await pilot.press("enter")
+            table = app.query_one("#settings-table", DataTable)
+            assert table.row_count == 2
+            table.move_cursor(row=1)
+            await pilot.click("#entry-edit")
+            app.screen.query_one("#field-pass-if-log-forbid", TextArea).text = "Failure"
+            app.screen.query_one("#confirm").focus()
+            await pilot.press("enter")
+            await pilot.press("ctrl+s")
+            await pilot.click("#confirm")
+            config = load_config(path)
+            assert config.routing.rules[0].tags == ["core", "fix"]
+            test = config.project("sample").tests[1]
+            assert (test.name, test.cmd, test.pass_if.log_forbid) == ("unit", "cmd1\ncmd2", ["Failure"])
+
+            await section(app, pilot, "Repository")
+            assert app.query_one("#field-branch-name", Input).value == "orch/{id}"
+            assert app.query_one("#field-merge-method", Select).value == "merge-commit"
+            assert not app.query_one("#field-delete-branch-after-merge", Switch).value
+            app.query_one("#field-base-branch", Input).value = "unsaved"
+            await pilot.pause()
+            await pilot.press("ctrl+s")
+            external = path.read_bytes().replace(b"base_branch: main", b"base_branch: external")
+            path.write_bytes(external)
+            await pilot.click("#confirm")
+            assert path.read_bytes() == external
+            assert app.query_one("#conflict-line").display
+            assert app.query_one("#settings-save", Button).disabled
+            await pilot.click("#settings-reload")
+            assert app.query_one("#field-base-branch", Input).value == "external"
+            assert not app.query_one("#conflict-line").display
+    asyncio.run(exercise())
+
+
+def test_empty_sections_and_comment_preserving_list_insert(path: Path) -> None:
+    original = SOURCE.replace("limits:\n  max_parallel_workers: 2    # 并发", "limits:   # 并发").replace(
+        '      - name: smoke\n        cmd: "run smoke"', '      - { name: smoke, cmd: "run smoke" }   # keep')
+    path.write_bytes(original.encode("utf-8"))
+    doc = ConfigDoc.load(path)
+    doc.set(("limits", "max_parallel_workers"), 3)
+    tests = ("projects", "sample", "tests")
+    doc.set(tests, [*doc.get(tests), {"name": "second", "cmd": "check"}])
+    text = doc.render()
+    assert "# 并发" in text and '      - { name: smoke, cmd: "run smoke" }   # keep' in text
+    assert not doc.validate(text)
+    doc.save(text, backup_dir=path.parent / "backups")
+    assert load_config(path).limits.max_parallel_workers == 3
+    doc.set(("projects", "sample", "validation"), "auto")
+    assert not doc.changed_paths

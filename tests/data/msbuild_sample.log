@@ -1,0 +1,9 @@
+Build started.
+  Engine.cpp
+D:\.orch-wt\T-0007\src\engine\Engine.cpp(812,5): error C2065: 'foo': undeclared identifier [D:\.orch-wt\T-0007\Code\Build\Engine.vcxproj]
+D:\.orch-wt\T-0007\src\engine\Engine.cpp(812,5): error C2065: 'foo': undeclared identifier [D:\.orch-wt\T-0007\Code\Build\Engine.vcxproj]
+  3>D:\.orch-wt\T-0007\src\engine\Engine.h(10): warning C4244: 'argument': conversion from 'double' to 'int', possible loss of data [D:\.orch-wt\T-0007\Code\Build\Engine.vcxproj]
+Engine.obj : error LNK2019: unresolved external symbol "void __cdecl bar(void)" (?bar@@YAXXZ) referenced in function main [D:\.orch-wt\T-0007\Code\Build\App.vcxproj]
+LINK : fatal error LNK1104: cannot open file 'D:\.orch-wt\T-0007\Code\Build\x64\Debug\App.exe' [D:\.orch-wt\T-0007\Code\Build\App.vcxproj]
+C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Microsoft\VC\v170\Microsoft.CppCommon.targets(254,5): error MSB8066: Custom build exited with code 1. [D:\.orch-wt\T-0007\Code\Build\App.vcxproj]
+Build FAILED.
