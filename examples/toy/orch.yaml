@@ -1,0 +1,45 @@
+version: 1
+
+server:
+  data_dir: ~/orch-toy/data
+
+workers:
+  codex:
+    type: codex
+    wrapper: ${ORCH_CODEX_WRAPPER:-codex}  # Set ORCH_CODEX_WRAPPER to use a custom wrapper path.
+    common_args: [--skip-git-repo-check, --json]
+
+profiles:
+  quick:   { model: gpt-6-astra, effort: low }
+  default: { model: gpt-6-astra, effort: medium }
+
+routing:
+  rules: []
+  default: quick
+  escalate: { after_fix_rounds: 2, ladder: [quick, default] }
+
+limits:
+  max_fix_rounds: 3
+  turn_timeout_min: 10
+  task_timeout_min: 30
+  token_budget_per_task: 400000
+
+projects:
+  toy:
+    repo: ~/orch-toy/repo
+    validation: auto
+    artifact_paths: ["__pycache__/**"]
+    base_branch: main
+    worktree_root: ~/orch-toy/wt
+    forbidden_paths: ["build.py", "check.py"]
+    max_changed_files: 3
+    build:
+      cmd: "{python} build.py"
+      error_parser: msbuild
+      timeout_min: 2
+    tests:
+      - name: check
+        cmd: "{python} check.py"
+        timeout_sec: 60
+        timeout_is_pass: false
+        pass_if: { no_crash: true, log_forbid: ["Traceback"] }

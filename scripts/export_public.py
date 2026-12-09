@@ -63,7 +63,9 @@ def main() -> int:
     print(f"extracted {args.ref} into {out}")
 
     git(["init", "-q", "-b", "main"], out)
-    git(["add", "-A"], out)
+    # -f: the export holds exactly the tracked files of REF; .gitignore patterns must not
+    # drop any of them (an `orch.yaml` pattern once dropped examples/toy/orch.yaml).
+    git(["add", "-A", "-f"], out)
     scan = subprocess.run([sys.executable, str(ROOT / "scripts" / "check_public.py"),
                            "--denylist", str(args.denylist.resolve()), "--root", str(out)])
     if scan.returncode:

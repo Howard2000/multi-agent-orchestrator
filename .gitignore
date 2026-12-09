@@ -6,6 +6,7 @@ __pycache__/
 .orch/
 .codex-runs/
 
-# local / project-specific (lives in the private planning repo)
-orch.yaml
-CLAUDE.local.md
+# local / project-specific (lives in the private planning repo); root only, so
+# examples/toy/orch.yaml stays tracked
+/orch.yaml
+/CLAUDE.local.md

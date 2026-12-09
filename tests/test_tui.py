@@ -347,12 +347,15 @@ def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.
             app.screen.query_one("#profile", Select).value = "deep"
             app.screen.query_one(Checkbox).value = True
             await pilot.click("#confirm")
+            # Submits run in a worker and refresh the list afterwards; on a slow CI runner one
+            # frame is not enough, so wait for the outcome (bounded by `until`'s timeout).
+            error = app.screen.query_one("#submit-error", Static)
+            await until(lambda: "topic/spec" in str(error.content))
             await pilot.pause()
-            assert "topic/spec" in str(app.screen.query_one("#submit-error", Static).content)
             base.value = "topic/tui"
             await pilot.click("#confirm")
             await pilot.pause()
-            assert app.task and app.task["profile"] == "deep"
+            await until(lambda: app.task is not None and app.task["profile"] == "deep")
             assert app.backend.store.load("T-7").meta["base_branch"] == "topic/tui"
             await pilot.press("f")
             app.screen.query_one(SelectionList).select("waiting")
@@ -367,9 +370,8 @@ def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.
                 assert app.task["id"] == "T-7" and "read interrupted" in str(app.query_one("#status", Static).content)
             await pilot.press("x")
             await pilot.click("#confirm")
-            await pilot.pause()
-            assert app.backend.store.load("T-7").state == State.ABANDONED
-            assert not app.visible_tasks
+            await until(lambda: app.backend.store.load("T-7").state == State.ABANDONED)
+            await until(lambda: not app.visible_tasks)
             await pilot.press("tab")
             assert app.query_one("#right").display
             await pilot.press("?", "escape")
