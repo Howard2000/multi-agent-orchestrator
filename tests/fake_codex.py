@@ -18,6 +18,10 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     argv = sys.argv[1:]
+    if ((required := os.environ.get("FAKE_CODEX_REQUIRE_ENV"))
+            and os.environ.get(required) != os.environ.get("FAKE_CODEX_REQUIRE_VALUE")):
+        print(f"required environment variable {required} was not set", file=sys.stderr)
+        return 97
     if argv == ["--version"]:
         print("codex-cli 0.167.0\nfake build details")
         return 0

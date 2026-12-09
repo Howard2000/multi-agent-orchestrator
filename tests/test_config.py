@@ -1,10 +1,11 @@
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from orch.config import ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
-from orch.workers import get_worker
+from orch.workers import get_worker, merge_env
 
 
 def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,6 +174,77 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.routing.ladder == []
     assert config.workers == {"codex": config.codex}
     assert config.codex.name == "codex" and config.profile("default").worker == "codex"
+    assert config.codex.env == {}
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude-code", "legacy"])
+def test_worker_environment(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                            kind: str) -> None:
+    monkeypatch.setenv("ORCH_ENV_VALUE", "expanded")
+    environment = {
+        "FROM_ENV": "${ORCH_ENV_VALUE}", "DEFAULTED": "${MISSING_ORCH_ENV:-fallback}",
+        "HOME_PATH": "~/worker", "TILDE_INSIDE": "a~b", "EMPTY": "",
+    }
+    if kind == "legacy":
+        data["codex"]["env"] = environment
+        worker = parse_config(data, tmp_path / "orch.yaml").codex
+    else:
+        del data["codex"]
+        worker_data = ({"type": "codex", "wrapper": "codex"} if kind == "codex"
+                       else {"type": "claude-code", "executable": "claude"})
+        worker_data["env"] = environment
+        data["workers"] = {"worker": worker_data}
+        data["profiles"]["default"]["worker"] = "worker"
+        worker = parse_config(data, tmp_path / "orch.yaml").workers["worker"]
+    assert worker.env == {
+        "FROM_ENV": "expanded", "DEFAULTED": "fallback",
+        "HOME_PATH": os.path.expanduser("~/worker"), "TILDE_INSIDE": "a~b", "EMPTY": "",
+    }
+
+
+@pytest.mark.parametrize("value,key", [
+    ([], None), ("bad", None), ({"NUMBER": 1}, "NUMBER"), ({"BOOL": True}, "BOOL"),
+    ({"NULL": None}, "NULL"), ({"LIST": []}, "LIST"), ({"bad-key": "x"}, "bad-key"),
+    ({"Path": "one", "PATH": "two"}, "PATH"),
+])
+def test_worker_environment_validation(data: dict, tmp_path: Path, value: Any,
+                                       key: str | None) -> None:
+    data["codex"]["env"] = value
+    with pytest.raises(ConfigError) as error:
+        parse_config(data, tmp_path / "invalid.yaml")
+    message = str(error.value)
+    # The fixture uses the legacy top-level codex section, so the field is codex.env.
+    assert "invalid.yaml: codex.env" in message
+    if key:
+        assert key in message
+
+
+def test_worker_environment_error_names_workers_field(data: dict, tmp_path: Path) -> None:
+    worker = data.pop("codex")
+    worker.update({"type": "codex", "env": {"NUMBER": 1}})
+    data["workers"] = {"alt": worker}
+    data["profiles"]["default"]["worker"] = "alt"
+    with pytest.raises(ConfigError, match=r"invalid\.yaml: workers\.alt\.env\.NUMBER must be a string"):
+        parse_config(data, tmp_path / "invalid.yaml")
+
+
+def test_merge_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_MERGE_BASE", "inherited")
+    assert merge_env() is None
+    assert merge_env(None, {}) is None
+    merged = merge_env({"ORCH_MERGE_BASE": "configured", "ORCH_MERGE_CONFIG": "yes"},
+                       {"ORCH_MERGE_BASE": "called"})
+    assert merged is not None
+    assert merged["ORCH_MERGE_BASE"] == "called" and merged["ORCH_MERGE_CONFIG"] == "yes"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows environment names are case-insensitive")
+def test_merge_env_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_CASE_NAME", "inherited")
+    merged = merge_env({"orch_case_name": "configured"}, {"Orch_Case_Name": "called"})
+    assert merged is not None
+    matches = [(key, value) for key, value in merged.items() if key.casefold() == "orch_case_name"]
+    assert matches == [("Orch_Case_Name", "called")]
 
 
 def test_planning_paths(data: dict, tmp_path: Path) -> None:

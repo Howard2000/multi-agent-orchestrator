@@ -13,9 +13,29 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
       - name: Install
         run: uv sync --locked
       - name: Test
-        run: uv run pytest -q
+        run: uv run pytest -q -rfE --junitxml=pytest-report.xml
+      - name: Report failures as annotations
+        # Annotations are readable without signing in, unlike job logs.
+        if: failure()
+        shell: python
+        run: |
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          path = Path("pytest-report.xml")
+          if not path.exists():
+              print("::error title=pytest::no report was written")
+          else:
+              count = 0
+              for case in ET.parse(path).iter("testcase"):
+                  for problem in list(case.findall("failure")) + list(case.findall("error")):
+                      name = f"{case.get('classname')}::{case.get('name')}"
+                      detail = (problem.get("message") or problem.text or "").strip().splitlines()
+                      text = " | ".join(detail[:3]).replace("%", "%25").replace("\r", "").replace("\n", " ")[:900]
+                      print(f"::error title={name}::{text}")
+                      count += 1
+              print(f"{count} failing test(s)")

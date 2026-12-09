@@ -4,7 +4,6 @@ from collections.abc import Callable
 from codecs import getincrementaldecoder
 from dataclasses import dataclass, field
 import json
-import os
 import tempfile
 from pathlib import Path
 import re
@@ -14,7 +13,7 @@ from orch.config import (
     CodexConfig, Profile, _DEFAULT_SANDBOX_ERROR_PATTERNS, _DEFAULT_UNAVAILABLE_PATTERNS,
 )
 from orch.proc import ProcResult, run_streaming
-from orch.workers import WorkerTurn, _version
+from orch.workers import WorkerTurn, _version, merge_env
 
 
 class CodexError(Exception):
@@ -270,7 +269,7 @@ def run_turn(
                 cwd=cwd, stdin_text=prompt, encoding=codex.encoding,
                 timeout_s=timeout_s, on_spawn=on_spawn, on_stdout_line=stdout_line,
                 stderr_path=stderr_path, abort=turn_abort,
-                env={**os.environ, **env} if env is not None else None,
+                env=merge_env(codex.env, env),
             )
         poll_stderr(final=True)
         try:
@@ -317,7 +316,7 @@ class CodexWorker:
                         on_spawn=on_spawn)
 
     def version(self) -> str | None:
-        return _version(str(self.config.wrapper), self.config.encoding)
+        return _version(str(self.config.wrapper), self.config.encoding, self.config.env)
 
     def supports_sandbox_exec(self) -> bool:
         return True
@@ -341,7 +340,7 @@ class CodexWorker:
                             cwd=cwd, stdin_text=None, encoding=self.config.encoding,
                             timeout_s=timeout_s, on_spawn=on_spawn, on_stdout_line=log.write,
                             stderr_path=stderr, abort=abort,
-                            env={**os.environ, **env} if env is not None else None,
+                            env=merge_env(self.config.env, env),
                         )
                     finally:
                         if stderr.exists():

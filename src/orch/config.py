@@ -84,6 +84,7 @@ class CodexConfig:
     sandbox_preflight_cmd: list[str] = field(default_factory=lambda: ["whoami"])
     sandbox_repair_hint: str | None = None
     sandbox_error_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_SANDBOX_ERROR_PATTERNS))
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -93,6 +94,7 @@ class ClaudeCodeConfig:
     common_args: list[str]
     permission_mode: str = "acceptEdits"
     encoding: str = "utf-8"
+    env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -300,6 +302,31 @@ class _Reader:
         except (ValueError, RuntimeError, OSError) as exc:
             self.fail(key, str(exc))
 
+    def environment(self, key: str) -> dict[str, str]:
+        value = self.data.get(key)
+        location = ".".join(filter(None, (self.prefix, key)))
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ConfigError(f"{self.source}: {location} must be a mapping")
+        result: dict[str, str] = {}
+        names: set[str] = set()
+        for name, item in value.items():
+            item_location = f"{location}.{name}"
+            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+                raise ConfigError(f"{self.source}: {item_location} has an invalid environment variable name")
+            folded = name.casefold()
+            if folded in names:
+                raise ConfigError(f"{self.source}: {item_location} duplicates an environment variable name ignoring case")
+            names.add(folded)
+            if not isinstance(item, str):
+                raise ConfigError(f"{self.source}: {item_location} must be a string")
+            item = expand_env(item, source=self.source, field=item_location)
+            if item == "~" or item.startswith(("~/", "~\\")):
+                item = os.path.expanduser(item)
+            result[name] = item
+        return result
+
 
 def load_config(path: str | Path) -> Config:
     source = Path(path).expanduser()
@@ -334,7 +361,8 @@ def parse_config(data: dict, source: Path) -> Config:
         entries.append(("codex", root.section("codex"), True))
     for name, c, legacy in entries:
         kind = "codex" if legacy else c.choice("type", ("codex", "claude-code"))
-        common_keys = {"common_args", "encoding"} | (set() if legacy else {"type"})
+        common_keys = {"common_args", "encoding", "env"} | (set() if legacy else {"type"})
+        environment = c.environment("env")
         if kind == "codex":
             c.reject_unknown(common_keys | {"wrapper", "prompt_via_stdin",
                                            "unavailable_patterns", "unavailable_after",
@@ -354,6 +382,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 sandbox_preflight=c.boolean("sandbox_preflight", True), sandbox_preflight_cmd=command,
                 sandbox_repair_hint=hint,
                 sandbox_error_patterns=c.regexes("sandbox_error_patterns", _DEFAULT_SANDBOX_ERROR_PATTERNS),
+                env=environment,
             )
         else:
             c.reject_unknown(common_keys | {"wrapper", "executable", "permission_mode"})
@@ -369,6 +398,7 @@ def parse_config(data: dict, source: Path) -> Config:
             workers[name] = ClaudeCodeConfig(
                 name, executable, c.strings("common_args"),
                 c.string("permission_mode", "acceptEdits"), c.string("encoding", "utf-8"),
+                environment,
             )
     p = root.section("profiles")
     if not p.data:

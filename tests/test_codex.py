@@ -26,6 +26,9 @@ def test_compatibility_alias() -> None:
 
 def test_worker_version(codex: CodexConfig, tmp_path: Path) -> None:
     worker = CodexWorker(codex)
+    codex.env.update(FAKE_CODEX_REQUIRE_ENV="CODEX_HOME",
+                     FAKE_CODEX_REQUIRE_VALUE=str(tmp_path / "codex-home"),
+                     CODEX_HOME=str(tmp_path / "codex-home"))
     assert worker.name == "codex" and worker.type == "codex"
     assert worker.version() == "codex-cli 0.167.0"
     codex.wrapper = tmp_path / "missing-wrapper"
@@ -98,6 +101,9 @@ def test_user_abort_takes_priority_over_sandbox_error(codex: CodexConfig, tmp_pa
 
 def test_sandbox_exec(codex: CodexConfig, tmp_path: Path) -> None:
     worker = CodexWorker(codex)
+    codex.env.update(FAKE_CODEX_REQUIRE_ENV="CODEX_HOME",
+                     FAKE_CODEX_REQUIRE_VALUE=str(tmp_path / "codex-home"),
+                     CODEX_HOME=str(tmp_path / "codex-home"))
     assert worker.supports_sandbox_exec()
     script = tmp_path / "sandbox command.py"
     script.write_text(
@@ -188,12 +194,27 @@ def test_ok(codex: CodexConfig, tmp_path: Path) -> None:
 
 
 def test_resume(codex: CodexConfig, tmp_path: Path) -> None:
+    codex.env.update(FAKE_CODEX_REQUIRE_ENV="CODEX_HOME",
+                     FAKE_CODEX_REQUIRE_VALUE=str(tmp_path / "codex-home"),
+                     CODEX_HOME=str(tmp_path / "codex-home"))
     sid = str(uuid.uuid4())
     turn = invoke(codex, tmp_path, resume_session=sid)
     assert turn.ok and turn.session_id == sid
     argv = received(tmp_path)["argv"]
     assert argv[:2] == ["exec", "resume"] and argv[-2:] == [sid, "-"]
     assert "--cd" not in argv and "-s" not in argv
+
+
+def test_config_environment_and_call_environment_precedence(
+    codex: CodexConfig, tmp_path: Path,
+) -> None:
+    configured_temp = tmp_path / "configured-temp"
+    called_temp = tmp_path / "called-temp"
+    codex.env.update(FAKE_CODEX_REQUIRE_ENV="CODEX_HOME",
+                     FAKE_CODEX_REQUIRE_VALUE=str(tmp_path / "codex-home"),
+                     CODEX_HOME=str(tmp_path / "codex-home"), TEMP=str(configured_temp))
+    turn = invoke(codex, tmp_path, env={"TEMP": str(called_temp)})
+    assert turn.ok and Path(received(tmp_path)["env"]["TEMP"]) == called_temp
 
 
 def test_fail_and_stale_final(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

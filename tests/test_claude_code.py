@@ -79,6 +79,14 @@ def test_fail_and_env(claude: ClaudeCodeWorker, tmp_path: Path) -> None:
     assert received(tmp_path)["stdin"] == "Hello worker"
 
 
+def test_config_environment(claude: ClaudeCodeWorker, tmp_path: Path) -> None:
+    claude.config.env.update(FAKE_CLAUDE_REQUIRE_ENV="CLAUDE_CONFIG_DIR",
+                             FAKE_CLAUDE_REQUIRE_VALUE=str(tmp_path / "claude-home"),
+                             CLAUDE_CONFIG_DIR=str(tmp_path / "claude-home"))
+    assert invoke(claude, tmp_path).ok
+    assert claude.version() == "2.1.0 (Claude Code)"
+
+
 def test_garbage(claude: ClaudeCodeWorker, tmp_path: Path) -> None:
     turn = invoke(claude, tmp_path, env={"FAKE_CLAUDE_MODE": "garbage"})
     assert turn.ok and not turn.errors and turn.final_message == "Hello worker"

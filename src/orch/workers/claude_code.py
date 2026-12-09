@@ -4,13 +4,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import math
-import os
 from pathlib import Path
 import threading
 
 from orch.config import ClaudeCodeConfig, Profile
 from orch.proc import ProcResult, run_streaming
-from orch.workers import WorkerTurn, _version
+from orch.workers import WorkerTurn, _version, merge_env
 
 
 class ClaudeCodeError(Exception):
@@ -142,7 +141,7 @@ class ClaudeCodeWorker:
                     build_args(self.config, profile, resume_session), cwd=cwd,
                     stdin_text=prompt, encoding=self.config.encoding, timeout_s=timeout_s,
                     on_spawn=on_spawn, on_stdout_line=stdout_line, stderr_path=out_dir / f"r{round}.claude.stderr.txt",
-                    abort=abort, env={**os.environ, **env} if env is not None else None,
+                    abort=abort, env=merge_env(self.config.env, env),
                 )
             final_path.write_text(parser.final_message, encoding="utf-8")
         except (OSError, UnicodeError) as exc:
@@ -162,7 +161,7 @@ class ClaudeCodeWorker:
         )
 
     def version(self) -> str | None:
-        return _version(self.config.executable, self.config.encoding)
+        return _version(self.config.executable, self.config.encoding, self.config.env)
 
     def supports_sandbox_exec(self) -> bool:
         return False

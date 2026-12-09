@@ -106,6 +106,8 @@ codex:
   common_args: [--skip-git-repo-check, --json]
   prompt_via_stdin: true       # 必须：.cmd 二次解析
   encoding: utf-8
+  env:                         # 可选：只注入该 worker 的子进程（run/resume/--version/sandbox），不改全局环境
+    CODEX_HOME: ${ORCH_CODEX_HOME:-~/.codex}   # 值支持 ${NAME} / ${NAME:-default} 与开头的 ~
 
 # 模型档案：任务说明里引用 profile 名，而不是直接写模型
 profiles:

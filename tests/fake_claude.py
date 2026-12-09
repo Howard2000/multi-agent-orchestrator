@@ -17,6 +17,10 @@ def emit(event: dict) -> None:
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
+    if ((required := os.environ.get("FAKE_CLAUDE_REQUIRE_ENV"))
+            and os.environ.get(required) != os.environ.get("FAKE_CLAUDE_REQUIRE_VALUE")):
+        print(f"required environment variable {required} was not set", file=sys.stderr)
+        return 97
     if sys.argv[1:] == ["--version"]:
         print("2.1.0 (Claude Code)\nfake build details")
         return 0

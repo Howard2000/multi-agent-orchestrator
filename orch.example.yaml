@@ -9,6 +9,8 @@ workers:
   codex:
     type: codex
     wrapper: ${ORCH_CODEX_WRAPPER:-codex}  # Set ORCH_CODEX_WRAPPER to use a custom wrapper path.
+    # Extra variables for this worker's processes only.
+    # env: { CODEX_HOME: "${ORCH_CODEX_HOME:-~/.codex}" }
     common_args: [--skip-git-repo-check, --json]
     prompt_via_stdin: true
     encoding: utf-8

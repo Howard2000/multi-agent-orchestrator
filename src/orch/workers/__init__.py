@@ -2,10 +2,11 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import subprocess
 import threading
-from typing import Protocol
+from typing import Mapping, Protocol
 
 from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile
 from orch.proc import ProcResult
@@ -72,10 +73,33 @@ def get_worker(config: Config, profile: Profile) -> Worker:
     raise ConfigError(f"{config.path}: workers.{profile.worker} has an unsupported config")
 
 
-def _version(executable: str, encoding: str) -> str | None:
+def merge_env(*layers: Mapping[str, str] | None) -> dict[str, str] | None:
+    """Overlay worker-specific environment layers onto the inherited environment."""
+    if not any(layer for layer in layers):
+        return None
+    result = dict(os.environ)
+    if os.name != "nt":
+        for layer in layers:
+            if layer:
+                result.update(layer)
+        return result
+    names = {name.casefold(): name for name in result}
+    for layer in layers:
+        if not layer:
+            continue
+        for name, value in layer.items():
+            if previous := names.get(name.casefold()):
+                result.pop(previous, None)
+            result[name] = value
+            names[name.casefold()] = name
+    return result
+
+
+def _version(executable: str, encoding: str, env: Mapping[str, str] | None = None) -> str | None:
     try:
         result = subprocess.run([executable, "--version"], capture_output=True,
-                                encoding=encoding, errors="replace", timeout=5)
+                                encoding=encoding, errors="replace", timeout=5,
+                                env=merge_env(env))
     except (OSError, subprocess.SubprocessError, LookupError):
         return None
     lines = result.stdout.strip().splitlines()
