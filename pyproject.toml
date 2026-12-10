@@ -32,6 +32,10 @@ tui = [
     "ruamel-yaml>=0.18",
     "textual>=8",
 ]
+app = [
+    "pillow>=11",
+    "pystray>=0.19",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.29,<0.12.0"]
@@ -45,6 +49,8 @@ addopts = "--basetemp=.pytest-tmp-claude -p no:cacheprovider"
 
 [dependency-groups]
 dev = [
+    "pillow>=11",
+    "pystray>=0.19",
     "pytest>=9.2.0",
     "ruamel-yaml>=0.18",
     "textual>=8",
