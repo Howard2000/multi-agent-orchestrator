@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from typing import Any
 
 import yaml
@@ -235,7 +236,16 @@ def create_empty_repo(parent: Path, name: str, branch: str = "main") -> Path:
         git(["commit", "-m", "Initial commit"], staging)
         if target.exists():
             target.rmdir()  # Only succeeds while the pre-existing directory is still empty.
-        staging.rename(target)
+        # Windows can briefly hold files in the staged repository open after the commit.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                staging.rename(target)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
     return target
 
 

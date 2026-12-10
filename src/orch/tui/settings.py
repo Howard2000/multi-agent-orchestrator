@@ -223,6 +223,7 @@ class SettingsForm(VerticalScroll):
                     yield from fields(base, [Field("sandbox_preflight", True, "bool"), Field("sandbox_repair_hint")])
         elif section in ("Profiles", "Routing", "Tests"):
             table = DataTable(id="settings-table", cursor_type="row", show_row_labels=False)
+            panel.populate_entries(table)
             yield table
             with Horizontal(classes="buttons"):
                 yield Button("Add", id="entry-add")
@@ -358,26 +359,31 @@ class SettingsView(Vertical):
         self.call_next(self.rebuild_form)
 
     async def rebuild_form(self) -> None:
+        if not self.is_attached:
+            return
         form = self.query_one(SettingsForm)
-        await form.recompose()
         section = self.section
-        if section in ("Profiles", "Routing", "Tests"):
-            table = form.query_one("#settings-table", DataTable)
-            if section == "Profiles":
-                table.add_columns("Name", "Model", "Effort", "Worker")
-                for name, row in self.doc.get(("profiles",), {}).items():
-                    table.add_row(*map(Content, (name, row["model"], row["effort"], row.get("worker", "codex"))), key=name)
-            elif section == "Routing":
-                table.add_columns("Tags", "Profile")
-                for i, row in enumerate(self.doc.get(("routing", "rules"), [])):
-                    table.add_row(Content(", ".join(row.get("tags", []))), Content(row["use"]), key=str(i))
-            else:
-                table.add_columns("Name", "Command")
-                for i, row in enumerate(self.doc.get(("projects", self.scope, "tests"), []) or []):
-                    table.add_row(Content(row["name"]), Content(row["cmd"]), key=str(i))
-        elif section == "Doctor":
+        await form.recompose()
+        if not form.is_attached or section != self.section:
+            return
+        if section == "Doctor":
             self.show_doctor()
         self.validate_form()
+
+    def populate_entries(self, table: DataTable) -> None:
+        table.clear(columns=True)
+        if self.section == "Profiles":
+            table.add_columns("Name", "Model", "Effort", "Worker")
+            for name, row in self.doc.get(("profiles",), {}).items():
+                table.add_row(*map(Content, (name, row["model"], row["effort"], row.get("worker", "codex"))), key=name)
+        elif self.section == "Routing":
+            table.add_columns("Tags", "Profile")
+            for i, row in enumerate(self.doc.get(("routing", "rules"), [])):
+                table.add_row(Content(", ".join(row.get("tags", []))), Content(row["use"]), key=str(i))
+        else:
+            table.add_columns("Name", "Command")
+            for i, row in enumerate(self.doc.get(("projects", self.scope, "tests"), []) or []):
+                table.add_row(Content(row["name"]), Content(row["cmd"]), key=str(i))
 
     def validate_form(self) -> None:
         doc = self.doc
@@ -518,7 +524,8 @@ class SettingsView(Vertical):
                 return
             doc.remove(prefix)
             self.section_paths[base] = self.section
-            self.redraw()
+            self.populate_entries(table)
+            self.validate_form()
             return
 
         def apply(edited: dict[str, Any] | None) -> None:
@@ -546,7 +553,8 @@ class SettingsView(Vertical):
                     default = f.default if f.key not in ("effort", "use") else None
                     doc.set(f.path(target), edited[f.key], default)
             self.section_paths[base] = self.section
-            self.redraw()
+            self.populate_entries(table)
+            self.validate_form()
 
         dirty = {f.key for f in specs if any(f.path(prefix)[:len(p)] == p for p in doc.changed_paths)}
         self.app.push_screen(EntryDialog(("Add" if add else "Edit") + " · " + self.section, specs, values, dirty),

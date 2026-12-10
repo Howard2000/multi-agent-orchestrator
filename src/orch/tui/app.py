@@ -555,7 +555,10 @@ class OrchApp(App[None]):
         pages.set_page(page.removeprefix("page-"), self.view.selected or "", self.details, self.backend, value, refresh)
 
     def advance_spinners(self) -> None:
-        if not self.view.animation or self.screen is not self.main_screen or not self.table.is_attached:
+        if not self.view.animation or not self.table.is_attached:
+            return
+        screens = self.screen_stack
+        if not screens or screens[-1] is not self.main_screen:
             return
         self.frame += 1
         if self.view.mode == "agents":

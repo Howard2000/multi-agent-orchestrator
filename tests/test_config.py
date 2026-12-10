@@ -367,6 +367,8 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     project_data["projects"]["demo"]["standing_rules"] = "rules/demo.md"
     p = parse_config(project_data, source).project("demo")
     assert (p.branch_name, p.merge_method, p.delete_branch_after_merge) == ("orch/{id}", "merge-commit", False)
+    assert p.protected_branches == ["main", "master", "release/*", "hotfix/*"]
+    assert p.integration_prefix == "dev/"
     assert p.repo == tmp_path / "repo"
     assert p.worktree_root == tmp_path / "wt"
     assert p.standing_rules == source.parent / "rules/demo.md"
@@ -375,10 +377,12 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     assert p.worker_temp == "worktree"
     project_data["projects"]["demo"].update(
         repo="repo", worktree_root="wt", standing_rules="~/rules.md",
+        protected_branches=["stable*"], integration_prefix="milestones/",
         build={"cmd": "build"}, tests=[{"name": "smoke", "cmd": "test"}], worker_temp="inherit",
     )
     p = parse_config(project_data, source).project("demo")
     assert p.repo == source.parent / "repo"
+    assert p.protected_branches == ["stable*"] and p.integration_prefix == "milestones/"
     assert p.worker_temp == "inherit"
     assert p.worktree_root == source.parent / "wt"
     assert p.standing_rules == tmp_path / "rules.md"
@@ -405,6 +409,8 @@ def test_invalid_branch_template(project_data: dict, tmp_path: Path, template: s
     ("profiles.default.effort", "extreme"),
     ("projects.demo.sandbox", "unsafe"), ("projects.demo.isolation", "copy"),
     ("projects.demo.merge_method", "fast"), ("projects.demo.delete_branch_after_merge", "yes"),
+    ("projects.demo.integration_prefix", ""), ("projects.demo.integration_prefix", "dev"),
+    ("projects.demo.protected_branches", "main"), ("projects.demo.protected_branches", [1]),
     ("projects.demo.worker_temp", "elsewhere"),
     ("projects.demo.build.error_parser", "gcc"),
     ("projects.demo.build.timeout_min", 0),
