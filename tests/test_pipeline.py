@@ -1,4 +1,5 @@
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from orch import pipeline
 from orch.config import BuildSpec, Config, ConfigError, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
+from orch.quota import block_worker, clear_worker, worker_block
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.worktree import WorktreeError, git
@@ -437,6 +439,95 @@ def test_unavailable_backoff_stops(pipeline_env: PipelineEnv, monkeypatch: pytes
     else:
         assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "task_timeout"
     assert len(pipeline_env.history()) == 1
+
+
+def test_quota_resume_excludes_wait_from_task_timeout(pipeline_env: PipelineEnv,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.limits.quota_default_wait_min = 2
+    env.config.limits.task_timeout_min = 1
+    env.config.limits.unavailable_retries = 0
+    monkeypatch.setenv("FAKE_CODEX_MODE", "quota_once")
+    start = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    elapsed = 0.0
+    delays: list[float] = []
+
+    def now() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(pipeline, "datetime", SimpleNamespace(now=now))
+    until = start + timedelta(minutes=2)
+
+    class AdvanceClock(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal elapsed
+            assert timeout is not None and timeout <= 60
+            assert len(env.history()) == 1
+            block = worker_block(env.config.server.data_dir, "codex", now())
+            assert block is not None and block.until == until and block.task == "T1"
+            assert env.store.load("T1").state == State.CODING
+            delays.append(timeout)
+            elapsed += timeout
+            return False
+
+    record = env.run(RunOptions(abort=AdvanceClock()))
+    assert record.state == State.AWAITING_REVIEW and delays == [60, 60]
+    assert [event["quota"] for event in record.events.read({"codex"})] == [True, False]
+    error, = record.events.read({"error"})
+    assert error["reason"] == "worker_quota" and datetime.fromisoformat(error["until"]) == until
+    wait, resume = record.events.read({"quota"})
+    assert wait["phase"] == "wait" and resume["phase"] == "resume"
+    assert wait["worker"] == resume["worker"] == "codex" and resume["waited_s"] == 120
+    _, second = env.history()
+    assert second["argv"][1] == "resume" and second["argv"][-2] == record.meta["session"]
+    assert second["stdin"] == (
+        "Your previous turn stopped because the model provider's usage quota was exhausted. The quota has "
+        "refreshed; continue the task from where you stopped and inspect the current changes first."
+    )
+    assert not (env.config.server.data_dir / "workers" / "codex.quota.json").exists()
+
+
+@pytest.mark.parametrize("abort_wait", [False, True])
+def test_quota_wait_stops_at_limit_or_abort(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                           abort_wait: bool) -> None:
+    env = pipeline_env
+    env.config.limits.quota_max_wait_h = 1
+    env.config.limits.quota_default_wait_min = 2 if abort_wait else 120
+    monkeypatch.setenv("FAKE_CODEX_MODE", "quota")
+
+    class StopWaiting(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert abort_wait and timeout == 60
+            self.set()
+            return True
+
+    record = env.run(RunOptions(abort=StopWaiting()))
+    assert len(env.history()) == 1
+    assert record.state == (State.ABANDONED if abort_wait else State.FAILED)
+    assert record.events.read({"state"})[-1]["reason"] == ("aborted" if abort_wait else "worker_quota")
+    assert [event["phase"] for event in record.events.read({"quota"})] == (["wait"] if abort_wait else [])
+
+
+def test_existing_quota_wait_before_first_turn(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    data_dir = env.config.server.data_dir
+    until = datetime.now().astimezone() + timedelta(minutes=5)
+    block_worker(data_dir, "codex", until, "rate limited", "other")
+
+    class ClearBlock(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout == 60
+            assert not (env.root / "history.jsonl").exists()
+            assert clear_worker(data_dir, "codex")
+            return False
+
+    record = env.run(RunOptions(abort=ClearBlock()))
+    assert record.state == State.AWAITING_REVIEW and len(env.history()) == 1
+    wait, resume = record.events.read({"quota"})
+    assert wait["phase"] == "wait" and datetime.fromisoformat(wait["until"]) == until
+    assert resume["phase"] == "resume"
+    assert not record.events.read({"error"})
 
 
 def assert_dead(pid: int) -> None:

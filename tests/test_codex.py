@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,44 @@ def test_unavailable_stops_turn(codex: CodexConfig, tmp_path: Path,
     assert turn.unavailable and not turn.ok and not turn.timed_out and not turn.aborted
     assert "Selected model is at capacity" in turn.unavailable_message
     assert not abort.is_set()
+
+
+@pytest.mark.parametrize("mode", ["quota", "quota_failed_event", "quota_then_other"])
+def test_quota_last_error(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", mode)
+    message = "Reconnecting... 1/5 (429 Too Many Requests; try again in 5 min)"
+    monkeypatch.setenv("FAKE_CODEX_QUOTA_MESSAGE", message)
+    before = datetime.now().astimezone()
+    turn = invoke(codex, tmp_path, timeout_s=10)
+    assert not turn.ok and not turn.unavailable and not turn.timed_out and not turn.aborted
+    if mode == "quota_then_other":
+        assert not turn.quota and turn.quota_message is None and turn.quota_reset_at is None
+    else:
+        assert turn.quota and turn.quota_message == message
+        assert before + timedelta(minutes=5) <= turn.quota_reset_at <= datetime.now().astimezone() + timedelta(minutes=5)
+
+
+@pytest.mark.parametrize(("builtins", "message", "matched"), [
+    (True, "rate limit reached", True), (True, "vendor credits used", True),
+    (False, "rate limit reached", False), (False, "vendor credits used", True),
+])
+def test_custom_quota_patterns(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                               builtins: bool, message: str, matched: bool) -> None:
+    codex.quota_patterns = ["VENDOR CREDITS USED"]
+    codex.quota_builtin_patterns = builtins
+    monkeypatch.setenv("FAKE_CODEX_MODE", "quota")
+    monkeypatch.setenv("FAKE_CODEX_QUOTA_MESSAGE", message)
+    assert invoke(codex, tmp_path, timeout_s=10).quota is matched
+
+
+def test_quota_streak_aborts(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_MODE", "quota_streak")
+    monkeypatch.setenv("FAKE_CODEX_QUOTA_COUNT", "3")
+    codex.quota_after = 3
+    codex.unavailable_after = 1
+    turn = invoke(codex, tmp_path, timeout_s=10)
+    assert turn.quota and not turn.ok and not turn.unavailable and not turn.timed_out and not turn.aborted
+    assert len(turn.errors) == 3
 
 
 def test_user_abort_takes_priority(codex: CodexConfig, tmp_path: Path,
@@ -404,6 +443,25 @@ def test_progress_resets_unavailable_streak(progress: dict) -> None:
     assert parser.unavailable_streak == 1
     parser.feed('{"type":"error","message":"unrelated"}')
     assert parser.unavailable_streak == 0
+
+    quota = '{"type":"error","message":"Reconnecting... 1/5 (429)"}'
+    parser.feed(quota)
+    parser.feed(quota)
+    assert parser.quota_streak == 2 and parser.unavailable_streak == 0
+    parser.feed(json.dumps(progress))
+    assert parser.quota_streak == 0
+    parser.feed(quota)
+    assert parser.quota_streak == 1
+    parser.feed('{"type":"error","message":"unrelated"}')
+    assert parser.quota_streak == 0
+
+
+def test_parser_ignores_quota_text_from_commands_and_agent_messages() -> None:
+    parser = EventParser()
+    for item in [{"type": "command_execution", "command": "echo 429", "aggregated_output": "quota exhausted"},
+                 {"type": "agent_message", "text": "quota exhausted"}]:
+        parser.feed(json.dumps({"type": "item.completed", "item": item}))
+    assert parser.quota_streak == 0 and not parser.errors
 
 
 def test_parser_bad_usage_fields() -> None:

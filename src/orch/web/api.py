@@ -16,6 +16,7 @@ from orch import __version__
 from orch.config import Config
 from orch.plan import gantt
 from orch.plan.progress import collect_progress
+from orch.quota import WorkerBlock, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
 from orch.states import TERMINAL, State
 from orch.store import TaskRecord, TaskStore
@@ -54,8 +55,29 @@ def task_record(store: TaskStore, task_id: str) -> TaskRecord:
     return store.load(task_id)
 
 
+def quota_until(config: Config, record: TaskRecord, alive: bool, blocks: dict[str, WorkerBlock],
+                events: list[dict] | None = None) -> str | None:
+    profile = config.profiles.get(record.meta.get("profile"))
+    block = blocks.get(profile.worker) if profile else None
+    if block is None:
+        return None
+    if not alive:
+        return block.until.isoformat() if record.state in WAITING_STATES else None
+    last = next((event for event in reversed(events if events is not None else record.events.read({"quota"}))
+                 if event.get("type") == "quota"), None)
+    if last and last.get("phase") == "wait" and last.get("worker") == block.worker:
+        return block.until.isoformat()
+    return None
+
+
+def quota_status(config: Config) -> list[dict[str, Any]]:
+    return [dict(asdict(block), until=block.until.isoformat())
+            for block in worker_blocks(config.server.data_dir, datetime.now().astimezone())]
+
+
 def list_tasks(config: Config, store: TaskStore) -> list[dict[str, Any]]:
     summaries = []
+    blocks = {block.worker: block for block in worker_blocks(config.server.data_dir, datetime.now().astimezone())}
     records = store.list()
     states = {record.id: record.state for record in records}
     for record in records:
@@ -81,7 +103,7 @@ def list_tasks(config: Config, store: TaskStore) -> list[dict[str, Any]]:
         summary.update(review_rounds=meta.get("review_rounds", 0),
                        tokens_billable=meta.get("tokens_billable", 0),
                        driver_alive=alive, driver_dead=record.state in RUNNING_STATES and not alive,
-                       waiting=waiting, alerts=alerts)
+                       waiting=waiting, alerts=alerts, quota_until=quota_until(config, record, alive, blocks, events))
         if waiting:
             try:
                 dependencies = [] if meta.get("ignore_deps") else record.spec().depends_on
@@ -312,6 +334,7 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
 
 def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
     agents = []
+    blocks = {block.worker: block for block in worker_blocks(config.server.data_dir, datetime.now().astimezone())}
     for record in store.list():
         if not driver_alive(record):
             continue
@@ -321,6 +344,7 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
         agent = {key: meta.get(key) for key in ("project", "title", "profile", "round", "session", "validation_mode")}
         agent.update(task=record.id, state=record.state.value, pid=meta["pid"], started=None,
                      elapsed_s=None, cpu_percent=None, rss_mb=None, children=[],
+                     quota_until=quota_until(config, record, True, blocks),
                      model=profile.model if profile else None, effort=profile.effort if profile else None,
                      tokens_billable=total, tokens_cycle=total - meta.get("budget_base", 0),
                      budget=meta.get("token_budget_per_task", config.limits.token_budget_per_task))
@@ -349,6 +373,7 @@ def slots(config: Config, store: TaskStore) -> dict[str, Any]:
         elif record.state in WAITING_STATES:
             waiting[record.meta["project"]] += 1
     return {"global": {"limit": config.limits.max_parallel_workers, "used": live.total()},
+            "quota": quota_status(config),
             "projects": {name: {"limit": project.max_parallel_tasks, "used": live[name], "waiting": waiting[name]}
                          for name, project in config.projects.items()}}
 

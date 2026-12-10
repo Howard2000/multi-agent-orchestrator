@@ -85,6 +85,9 @@ class CodexConfig:
     sandbox_repair_hint: str | None = None
     sandbox_error_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_SANDBOX_ERROR_PATTERNS))
     env: dict[str, str] = field(default_factory=dict)
+    quota_patterns: list[str] = field(default_factory=list)
+    quota_builtin_patterns: bool = True
+    quota_after: int = 2
 
 
 @dataclass
@@ -122,6 +125,9 @@ class Limits:
     auto_recover_driver: int = 1
     unavailable_retries: int = 2
     unavailable_backoff_s: list[int] = field(default_factory=lambda: [60, 300])
+    quota_default_wait_min: int = 30
+    quota_margin_s: int = 60
+    quota_max_wait_h: int = 24
 
 
 @dataclass
@@ -366,6 +372,7 @@ def parse_config(data: dict, source: Path) -> Config:
         if kind == "codex":
             c.reject_unknown(common_keys | {"wrapper", "prompt_via_stdin",
                                            "unavailable_patterns", "unavailable_after",
+                                           "quota_patterns", "quota_builtin_patterns", "quota_after",
                                            "sandbox_preflight", "sandbox_preflight_cmd",
                                            "sandbox_repair_hint", "sandbox_error_patterns"})
             command = c.strings("sandbox_preflight_cmd") if "sandbox_preflight_cmd" in c.data else ["whoami"]
@@ -379,6 +386,9 @@ def parse_config(data: dict, source: Path) -> Config:
                 c.boolean("prompt_via_stdin", True), c.string("encoding", "utf-8"), name,
                 unavailable_patterns=c.regexes("unavailable_patterns", _DEFAULT_UNAVAILABLE_PATTERNS),
                 unavailable_after=c.integer("unavailable_after", 6),
+                quota_patterns=c.regexes("quota_patterns", ()),
+                quota_builtin_patterns=c.boolean("quota_builtin_patterns", True),
+                quota_after=c.integer("quota_after", 2),
                 sandbox_preflight=c.boolean("sandbox_preflight", True), sandbox_preflight_cmd=command,
                 sandbox_repair_hint=hint,
                 sandbox_error_patterns=c.regexes("sandbox_error_patterns", _DEFAULT_SANDBOX_ERROR_PATTERNS),
@@ -439,7 +449,8 @@ def parse_config(data: dict, source: Path) -> Config:
     if not backoff or any(type(seconds) is not int or seconds < 0 for seconds in backoff):
         lim.fail(backoff_key, "must be a nonempty list of nonnegative integers")
     limits = Limits(
-        **{key: lim.integer(key, value, allow_zero=key in {"auto_recover_driver", "unavailable_retries"})
+        **{key: lim.integer(key, value,
+                            allow_zero=key in {"auto_recover_driver", "unavailable_retries", "quota_margin_s"})
            for key, value in defaults.items() if key != backoff_key},
         unavailable_backoff_s=list(backoff),
     )

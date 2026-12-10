@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import pytest
 
 from orch import pipeline
 from orch.cli import main
+from orch.quota import block_worker
 from orch.states import State
 from orch.taskspec import parse_task
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
@@ -22,6 +24,27 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     output = capsys.readouterr().out
     assert "run" in output and "abort" in output
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
+
+
+def test_quota_listing_clear_and_status(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.transition(State.QUEUED)
+    assert invoke(env, "quota") == 0
+    assert capsys.readouterr().out == "No worker quota blocks.\n"
+
+    until = datetime.now().astimezone() + timedelta(hours=1)
+    block_worker(env.config.server.data_dir, "codex", until, "Rate limit reached", "T0")
+    assert invoke(env, "quota") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "WORKER\tUNTIL\tTASK\tMESSAGE", f"codex\t{until.isoformat()}\tT0\tRate limit reached",
+    ]
+    assert invoke(env, "status") == 0
+    assert capsys.readouterr().out.splitlines()[-1].endswith("\tQUOTA")
+    assert invoke(env, "quota", "--clear", "codex") == 0
+    assert capsys.readouterr().out == "Cleared quota block for codex.\n"
+    assert invoke(env, "status") == 0
+    assert capsys.readouterr().out.splitlines()[-1].endswith("\tWAITING")
 
 
 def test_run_status_report_diff_abort(pipeline_env: PipelineEnv,

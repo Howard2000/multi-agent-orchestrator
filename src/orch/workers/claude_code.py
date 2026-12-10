@@ -148,6 +148,7 @@ class ClaudeCodeWorker:
             raise ClaudeCodeError(f"{out_dir} (round {round}): {exc}") from exc
         if not parser.result_seen and not result.timed_out and not result.aborted:
             parser.errors.append("Claude Code exited without a result event")
+        # Quota detection currently uses the Codex error stream.
         return WorkerTurn(
             session_id=parser.session_id, exit_code=result.exit_code,
             final_message=parser.final_message, tokens_in=parser.tokens_in,

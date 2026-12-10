@@ -116,6 +116,25 @@ def main() -> int:
             emit({"type": "error", "message": "Reconnecting... 1/5 (Selected model is at capacity...)"})
         time.sleep(60)
         return 1
+    quota_state = args.o.parent / "quota-session"
+    if mode in {"quota", "quota_streak", "quota_once", "quota_then_other", "quota_failed_event"}:
+        if mode == "quota_once" and quota_state.exists():
+            assert resume and quota_state.read_text(encoding="utf-8") == session
+        else:
+            if mode == "quota_once":
+                quota_state.write_text(session, encoding="utf-8")
+            message = os.environ.get("FAKE_CODEX_QUOTA_MESSAGE", "Reconnecting... 1/5 (429 Too Many Requests)")
+            if mode == "quota_failed_event":
+                emit({"type": "turn.failed", "error": {"message": message}})
+                return 0
+            count = int(os.environ.get("FAKE_CODEX_QUOTA_COUNT", "2" if mode == "quota_streak" else "1"))
+            for _ in range(count):
+                emit({"type": "error", "message": message})
+            if mode == "quota_streak":
+                time.sleep(60)
+            if mode == "quota_then_other":
+                emit({"type": "error", "message": "file not found"})
+            return 1
     if mode == "fail":
         emit({"type": "turn.failed", "error": {"message": "Fake turn failed"}})
         return 1

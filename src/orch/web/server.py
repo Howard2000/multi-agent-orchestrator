@@ -251,7 +251,8 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 self.respond(200, {"pid": os.getpid(), "version": __version__, "started": started,
                                    "uptime_s": time.monotonic() - start_clock,
                                    "url": _url(host, server.server_port),
-                                   "schedule_interval": schedule_interval, **stats})
+                                   "schedule_interval": schedule_interval, "quota": api.quota_status(config),
+                                   **stats})
                 return
             if path.startswith("/api/v1/"):
                 path = "/api/" + path.removeprefix("/api/v1/")

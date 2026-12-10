@@ -1,5 +1,7 @@
 """Live driver table, process details, and scheduler slot display."""
 
+from datetime import datetime
+
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
@@ -18,7 +20,14 @@ def _full(slots: Row) -> bool:
     return slots["limit"] is not None and slots["used"] >= slots["limit"]
 
 
+def _quota_reason(until: str) -> str:
+    local = datetime.fromisoformat(until).astimezone()
+    return f"worker quota until {local:%H:%M}"
+
+
 def _waiting_reason(task: Row, slots: Row) -> str:
+    if until := task.get("quota_until"):
+        return _quota_reason(until)
     dependencies = task.get("blocked_by", [])
     if dependencies is None:
         return "dependencies unavailable"
@@ -132,9 +141,11 @@ class AgentsView(Vertical):
             worker = agent.get("worker")
             cycle, budget = agent["tokens_cycle"], agent["budget"]
             model = f"{agent['model']} / {agent['effort']}" if agent.get("model") else "—"
+            until = agent.get("quota_until")
+            phase = _quota_reason(until) if until else agent["state"]
             cells.append([
                 Content.styled(symbol, style), Content(agent["task"]), Content(agent["project"]),
-                Content(agent["state"]), Content(f"r{agent['round']}"), Content(model),
+                Content(phase), Content(f"r{agent['round']}"), Content(model),
                 Content((agent.get("session") or "—")[:8]), Content(human_duration((worker or agent)["elapsed_s"])),
                 Content.styled(f"{cycle}/{budget}", "red" if cycle > budget else ""), Content(_rss(worker or {})),
             ])
