@@ -76,6 +76,8 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► bui
 
 **驱动死亡与恢复（R-01）**：meta 记录驱动 `pid` + `pid_created`（防 PID 复用）、Worker 一产生 session 即落盘、驱动启动的子进程记入 `children`。`reconcile` 在每次调度前运行（驱动退出、submit、`orch serve` 定时、`orch wait`）：运行态但驱动已死 → 按身份校验杀掉残留子进程 → `failed (driver_died)`；每周期最多自动 reopen `limits.auto_recover_driver` 次（默认 1，走原地复核，记 `recovery` 事件），再死则停在 `failed` 等人处理。
 
+**额度窗口暂停与续跑（O-001）**：Worker 的错误事件命中额度规则（内置：`usage limit`、`insufficient_quota`、`rate limit`、`too many requests`、`429`、`额度/配额/限额/限流/余额不足` 等；`workers.<name>.quota_patterns` 追加，`quota_builtin_patterns: false` 关闭内置）时，该轮算作额度轮而非失败/不可用：从报错中尽量解析刷新时间（`try again at 3:05 PM`、`in 2h 30m`、`Retry-After`、ISO/epoch、`3小时后` 等），解析不到则等 `limits.quota_default_wait_min`。编排器写 `<data_dir>/workers/<worker>.quota.json` 屏蔽该 worker（调度器不再给它派新任务），驱动原地等待（状态保持 `coding`/`fixing`，记 `quota` wait/resume 事件，等待不计入 `task_timeout_min`），刷新后 resume 同一会话继续；累计等待超过 `quota_max_wait_h` 才 `failed (worker_quota)`。`orch quota` 查看、`--clear <worker>` 手动解除。
+
 ---
 
 ## 3. 隔离与安全
@@ -108,6 +110,9 @@ codex:
   encoding: utf-8
   env:                         # 可选：只注入该 worker 的子进程（run/resume/--version/sandbox），不改全局环境
     CODEX_HOME: ${ORCH_CODEX_HOME:-~/.codex}   # 值支持 ${NAME} / ${NAME:-default} 与开头的 ~
+  quota_patterns: []           # 可选：额度错误正则，追加到内置规则（§2）
+  quota_builtin_patterns: true
+  quota_after: 2               # 连续多少条额度错误（中间无进展）即结束本轮
 
 # 模型档案：任务说明里引用 profile 名，而不是直接写模型
 profiles:
@@ -138,6 +143,9 @@ limits:
   turn_timeout_min: 30
   task_timeout_min: 180
   token_budget_per_task: 400000   # 从 --json 事件累计
+  quota_default_wait_min: 30      # 额度报错里解析不出刷新时间时的等待
+  quota_margin_s: 60              # 解析出的刷新时间再加的余量
+  quota_max_wait_h: 24            # 单次驱动累计额度等待上限，超过 → failed (worker_quota)
 
 projects:
   cpp-app:
@@ -206,7 +214,7 @@ acceptance:
 {"ts":"...","task":"T-0007","type":"review","by":"claude","verdict":"changes_requested","comments":3}
 ```
 
-事件类型：`state`, `codex`（每轮汇总）, `codex_event`（来自 `--json` 的细粒度事件，可采样）, `build`, `test`, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）。
+事件类型：`state`, `codex`（每轮汇总）, `codex_event`（来自 `--json` 的细粒度事件，可采样）, `build`, `test`, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）。
 
 ---
 
