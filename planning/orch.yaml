@@ -1,0 +1,36 @@
+# orch planning its own development (dogfooding). Machine-neutral: relative paths and ~ only.
+#   uv run orch --config planning/orch.yaml progress orch
+#   uv run orch --config planning/orch.yaml gantt orch --format mermaid --write
+#   uv run orch --config planning/orch.yaml tui          (press g for the gantt)
+version: 1
+
+server:
+  data_dir: ~/.orch-self          # separate from the data of projects you work on
+
+workers:
+  codex:
+    type: codex
+    wrapper: ${ORCH_CODEX_WRAPPER:-codex}
+    common_args: [--skip-git-repo-check, --json]
+
+profiles:
+  default: { model: gpt-6.2-sol, effort: high }
+  deep: { model: gpt-6.2-astra, effort: high }
+
+routing:
+  rules:
+    - { tags: [core, concurrency, git], use: deep }
+  default: default
+
+projects:
+  orch:
+    repo: ..                      # this repository
+    base_branch: main
+    worktree_root: ~/.orch-wt/orch
+    planning_dir: .               # planning/plans, planning/tasks, planning/progress
+    validation: orchestrator
+    max_changed_files: 30
+    tests:
+      - name: pytest
+        cmd: uv run pytest -q
+        timeout_sec: 2400

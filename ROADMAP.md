@@ -1,0 +1,30 @@
+# Roadmap
+
+orch plans its own development with orch. The plan lives in [`planning/plans/orch.yaml`](planning/plans/orch.yaml); the gantt chart (planned vs actual) is rendered in [`planning/plans/orch.md`](planning/plans/orch.md), and locally with
+
+```powershell
+uv run orch --config planning/orch.yaml progress orch
+uv run orch --config planning/orch.yaml tui        # press g for the gantt view
+```
+
+Dates are targets, not promises.
+
+## Next: 0.2.0
+
+| Milestone | What | Why |
+|---|---|---|
+| **Quota resume** | When the worker's usage window is exhausted, pause the task (not fail it), stop starting new ones on that worker, and resume the same session when the window refreshes. | Long runs should survive quota limits without a human. |
+| **Tray and notifications** | Tray icon with the "needs me" count; Windows notifications for review, approval, failures and dead drivers; open the TUI from the tray. | You should not have to watch a terminal. |
+| **Autopilot** | `orch autopilot start <project> --goal <milestone>`: orch drives a headless Claude Code planner that writes specs and reviews diffs, merges reviewed tasks **only into an integration branch** created for the milestone, runs the full build and tests after every merge (reverting and pausing on failure), and stops on budgets, repeated failures, audit violations or conflicts. A human reviews the milestone and merges the integration branch into `main`. | Unattended progress towards a goal, with `main` still changed only by a human. |
+
+## Later
+
+- **Statistics and evaluation (M4)**: rejection rate, tokens and wall time per merged task by profile and tag; recurring review rejections fed back into standing rules.
+- **TUI polish**: richer status animations, agent trend charts, server heartbeat, a compact Settings form, and a project map that doubles as a guided tour of the settings.
+- **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
+
+## Not planned yet
+
+- Linux and macOS support (untested today).
+- Pushing branches and opening pull requests automatically (merging stays local and human).
+- Workers other than Codex beyond the experimental Claude Code adapter.

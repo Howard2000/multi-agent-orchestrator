@@ -42,7 +42,8 @@ M1–M3、R-01…R-06、M5-01…M5-04c 已完成；进度与下一批见 DESIGN.
 - **编译/测试由编排器在沙箱外执行**：Codex 沙箱内 MSBuild 的 FileTracker 报 `E_ACCESSDENIED`。build/test 命令只来自配置白名单，不由 Agent 生成。
 - 部分环境有透明加密：msys/Git Bash 读源码得到密文（本仓库里 Codex 新写的文件也是如此，读写一律用 Read 工具/Python/PowerShell/git.exe）。编排器的文件读写用 Python/PowerShell/git.exe，不要依赖 msys 工具处理目标仓库源码。
 - 默认不使用 `danger-full-access`（Claude Code auto mode 也会拦截创建此类 agent 的脚本）。
-- 从不自动合入；`merged` 只能由人触发。
+- 从不自动合入；`merged` 只能由人触发。唯一例外（计划中的 autopilot，DESIGN §13）：编排器可把审查通过的任务合入 autopilot 自己创建并登记的集成分支；合入主分支仍只由人执行。
+- 路线图：`ROADMAP.md` 与 `planning/plans/orch.yaml`（`uv run orch --config planning/orch.yaml progress orch`）；完成或调整计划时同步更新这两个文件。
 
 ## 核心架构要点
 - 状态机（§2）：draft→queued→preparing→coding→building→testing→auto_review→awaiting_review→review_passed→awaiting_human→（approved：已批准未合入）→merged；build/test 失败进入 `fixing`，编排器把去重后的前 N 条错误（file:line + msg）自动 `codex exec resume` 回灌，不消耗 Claude token，上限 `max_fix_rounds`；超时/超预算/审计违规→failed（保留 worktree）。

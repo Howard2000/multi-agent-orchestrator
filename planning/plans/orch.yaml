@@ -1,0 +1,28 @@
+project: orch
+milestones:
+  - { id: MS-quota, title: "Resume automatically after the worker's quota window", due: 2026-12-12 }
+  - { id: MS-notify, title: "Tray and notifications (M5-05)", due: 2026-12-14 }
+  - { id: MS-autopilot, title: "Autopilot: unattended work towards a milestone", due: 2026-12-24 }
+  - { id: MS-0.2, title: "Release 0.2.0", due: 2026-12-28 }
+  - { id: MS-stats, title: "Statistics and evaluation (M4)", due: 2027-01-06 }
+  - { id: MS-ux, title: "TUI polish and project map", due: 2027-01-11 }
+  - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
+tasks:
+  # Pause instead of failing when the worker's usage window is exhausted; resume the same
+  # session when it refreshes. Needs one real error sample from the provider.
+  - { id: O-001, milestone: MS-quota, title: "Quota-window pause and automatic resume", start: 2026-12-11, days: 2 }
+  - { id: O-002, milestone: MS-notify, title: "Tray icon, Windows notifications, open the TUI from the tray", start: 2026-12-11, days: 3 }
+  # Autopilot: orch drives a headless Claude Code planner, merges reviewed tasks into an
+  # integration branch only, verifies after every merge; a human merges the milestone into main.
+  - { id: O-003, milestone: MS-autopilot, title: "Planner adapter: headless Claude Code writes specs and reviews (JSON contract)", start: 2026-12-14, days: 4 }
+  - { id: O-004, milestone: MS-autopilot, title: "Integration-branch policy: automatic merge only into a registered integration branch, post-merge verification and revert", start: 2026-12-14, days: 3 }
+  - { id: O-005, milestone: MS-autopilot, title: "Autopilot loop: milestone goal, task selection, budgets and stop conditions, events, CLI", start: 2026-12-18, days: 4, depends_on: [O-001, O-003, O-004] }
+  - { id: O-006, milestone: MS-autopilot, title: "TUI autopilot panel and milestone acceptance view (human merge into main)", start: 2026-12-22, days: 3, depends_on: [O-005] }
+  - { id: O-007, milestone: MS-0.2, title: "Release 0.2.0: docs, changelog, release notes", start: 2026-12-26, days: 1, depends_on: [O-002, O-006] }
+  - { id: O-008, milestone: MS-stats, title: "orch stats: rejection rate, tokens and wall time per merged task by profile and tag", start: 2026-12-29, days: 3 }
+  - { id: O-009, milestone: MS-stats, title: "Classify review rejections and feed recurring ones into standing rules", start: 2027-01-01, days: 3, depends_on: [O-008] }
+  - { id: O-010, milestone: MS-ux, title: "Status animations: 8-dot or 3x3 phases, queue breathing, approval blink, recovery spinner", start: 2026-12-29, days: 2 }
+  - { id: O-011, milestone: MS-ux, title: "Agents mini trend charts and server heartbeat", start: 2027-01-04, days: 2, depends_on: [O-010] }
+  - { id: O-012, milestone: MS-ux, title: "Compact Settings form; Codex session file path in the Overview", start: 2027-01-04, days: 1 }
+  - { id: O-013, milestone: MS-ux, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour", start: 2027-01-06, days: 4 }
+  - { id: O-014, milestone: MS-mcp, title: "MCP server exposing L1 operations; wait stays on the CLI", start: 2027-01-12, days: 2 }

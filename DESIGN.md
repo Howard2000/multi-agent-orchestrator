@@ -310,7 +310,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-01）**：M1、M2、M3 完成；M3.5 脱敏完成，干净历史发布未做；R-01…R-06 完成（另有"合并到检出在其他 worktree 的 base"修复）；M5-01…M5-04c 完成（server、L1 写接口、TUI 含 Tasks/Gantt/Agents/Settings 与新项目向导），M5-05 托盘与通知待做；M4 未开始。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。下一批：Worker 额度窗口用尽后自动续跑、M5-05、M4 统计，之后按需做 MCP（仅 L1）与开源发布。
+**进度（2026-12-10）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发）；R-01…R-06 完成；M5-01…M5-04c 完成，M5-05 托盘与通知待做；M4、M6 未开始。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：下一批是额度续跑、托盘通知、M6 Autopilot（§13），之后 M4 统计、界面打磨、MCP。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -321,6 +321,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 | R 可靠性 | R-06 新状态 `approved`（已批准、未合入；依赖方仍等待 `merged`），单独的人工合并步骤（CLI `merge` 子命令 / TUI `m`，与 approve 同为 L2：hook 与 deny 规则拦截、无 HTTP 路由），每次合并记 `merge` 事件，server 调度时自动识别手工合并（`merged_via: detected`）并迁移旧的 `merged`+`merged: false` 记录；TUI 批准对话框在合并目标就绪时默认勾选合并。R-05 任务级 base 分支（frontmatter / `submit --base`，提交时记录并锁定，合入按记录的分支）、项目级 `merge_method`（merge-commit/squash/rebase/ff-only）、`branch_name` 模板、`delete_branch_after_merge`；推送/PR/多目标合并暂不做（合入由人在本地完成）；R-01 驱动死亡检测/清理/自动恢复；R-02 禁止按名杀进程（提示词 + 审计留痕）、模型容量类错误提前结束并退避/升级；R-03 开工前零 token 沙箱预检（`<wrapper> sandbox -- whoami`）与回合内沙箱失效识别；R-04 doctor 沙箱内逐文件可写性探测（capability SID 缺失，见 §0） | 杀掉驱动、模型满载、沙箱凭据失效三种场景都不需要人手工改 meta，且不空耗一整轮 |
 | M4 评测 | 统计视图（按 profile × tag：审查打回率、每合入任务 token/墙钟、自编译次数）、打回意见归类回填 standing rules、routing 升级；同任务多 profile 并行 A/B 降为可选（成本高、样本小） | 得出各模型/强度的对比表，回填 `profiles/routing` |
 | M5 orchestrator server | 见 §7.1。① server 骨架：单实例、`server.json`、`--headless`、定时调度+reconcile ② 操作层 + `/api/v1` L1 写接口 ③ TUI（监控、操作、配置、approve）④ 托盘 + 通知 + TUI 窗口、登录自启 | server 不在时编排照常；常驻时驱动死亡秒级发现；日常操作与配置不离开托盘/TUI |
+| M6 Autopilot | 见 §13：规划者适配器（无界面 Claude Code）、集成分支策略（只自动合入登记的集成分支、合入后验证与撤销）、autopilot 循环与停止条件、TUI 面板与里程碑验收；路线图 `planning/plans/orch.yaml` O-003…O-006 | 选定一个里程碑后无人值守完成；主分支只经人合入 |
 | 之后按需 | 丰富 Web `orch-web`（同仓库独立包，预构建静态文件：可编辑甘特、项目接入向导、审查视图、统计图表） | — |
 
 ---
@@ -370,6 +371,20 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
   - `json` —— 看板（§7 项目甘特）与外部工具使用的同一份数据。
 - `orch plan import <file>`：从 generic `csv` 导入计划（jira 方言导入后续按需），生成或更新 `plans/<project>.yaml`，对缺失的任务生成 `draft` 骨架 `tasks/<id>.md`（正文由 Planner 补全）；只导入计划字段，不覆盖实际状态。
 
-**约束**：甘特/进度只是事件与计划的只读投影，编排器不据此自动调度或改计划；导出格式的解析/生成放在独立模块 `orch/plan/`，核心状态机不依赖它。
+**约束**：甘特/进度只是事件与计划的只读投影，编排器不据此改计划；唯一按计划自动推进的是显式启动的 autopilot（§13），它只读计划、不改计划。导出格式的解析/生成放在独立模块 `orch/plan/`，核心状态机不依赖它。
 
 延后：MS Project XML（mspdi）导入导出，有实际需求时再做。
+
+---
+
+## 13. Autopilot：以里程碑为目标的无人值守（计划，2026-12-10 定）
+
+目标：人选定一个里程碑后离开；orch 依计划逐个完成其中的任务，把审查通过的改动合入**为该里程碑创建的集成分支**，人最后验收整个里程碑并合入主分支。路线图见 `ROADMAP.md`、`planning/plans/orch.yaml`（O-003…O-006）。
+
+**流程**：`orch autopilot start <project> --goal <milestone>` → 从 `base_branch` 拉出集成分支 `dev/<milestone>`（登记在任务数据里）→ 循环：选下一个 ready 任务（依赖已合入集成分支）→ 无任务说明则由规划者编写（`base_branch` = 集成分支）→ 提交，照常走 Worker / 编译测试 / 审计 → 规划者审查（打回有上限）→ 通过后**编排器**合入集成分支 → 在集成分支上跑完整 build/test，失败则撤销这次合并、任务记 failed 并按策略暂停 → 下一个。里程碑完成或触发停止条件即通知人；人查看里程碑汇总（各任务改动、审查记录、测试，集成分支相对主分支的完整 diff）后**亲自**把集成分支合入主分支。
+
+**规划者**：orch 按需调用无界面的 Claude Code（`claude -p`，一次一件事：写某任务的说明 / 审查某任务），输入为任务上下文，输出为结构化 JSON（说明正文或审查结论 + 意见）；不依赖交互会话，上下文不累积。规划者在 autopilot 中仍不能 approve/merge——合入集成分支是编排器依策略执行的确定性动作。
+
+**合入原则的细化**：原则"从不自动合入"细化为——**自动合入只允许进入 autopilot 创建并登记的集成分支**；该分支不得是任何项目的 `base_branch`/受保护分支；合入主分支（或任何其他分支）仍只由人执行（L2，CLI/TUI）。
+
+**安全阀**：里程碑 token 预算（Worker + 规划者分别计）、连续失败上限、任务数上限、审计违规即停、合并冲突即停、合入后验证失败即撤销并暂停、额度窗口用尽则暂停并在刷新后继续（O-001）、人随时可在 CLI/TUI 停止。每一步记事件（新事件类型 `autopilot`），TUI 显示目标、进度、花费、停止原因；托盘通知（M5-05）。
