@@ -1,0 +1,275 @@
+"""Tray presentation, notification state, and runtime without a Windows tray."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+import threading
+from typing import Any
+
+import pytest
+
+from orch import tray
+from orch.config import parse_config
+from orch.tray import Notification, NotificationTracker, TraySummary, icon_color, summarize, tooltip
+
+
+def task(task_id: str, state: str, **fields: Any) -> dict[str, Any]:
+    return {"id": task_id, "state": state, "project": "demo", "title": "A task", "round": 1, **fields}
+
+
+@pytest.mark.parametrize(("states", "title", "color"), [
+    ([], "orch: idle", "grey"),
+    (["coding"], "orch: 1 running", "green"),
+    (["queued"], "orch: 1 queued", "grey"),
+    (["awaiting_review"], "orch: 1 need you", "yellow"),
+    (["failed"], "orch: 1 failed", "red"),
+    (["awaiting_review", "awaiting_human", "failed", "coding", "building", "testing", "queued"],
+     "orch: 2 need you, 1 failed, 3 running, 1 queued", "red"),
+])
+def test_summary(states: list[str], title: str, color: str) -> None:
+    summary = summarize([task(str(i), state) for i, state in enumerate(states)])
+    assert tooltip(summary) == title
+    assert icon_color(summary) == color
+
+
+def test_attention_order_and_limit() -> None:
+    tasks = [
+        task("B", "awaiting_review"), task("F", "draft", alerts=["budget"]), task("D", "awaiting_human"),
+        task("C", "failed"), task("A", "coding", driver_dead=True), task("E", "awaiting_review"),
+        *(task(f"Z-{i:02}", "draft", alerts=["audit"]) for i in range(10)),
+    ]
+    summary = summarize(tasks)
+    assert (summary.needs_me, summary.failed, summary.running, summary.waiting) == (14, 2, 0, 0)
+    assert [row["id"] for row in summary.tasks] == [
+        "A", "C", "D", "B", "E", "F", "Z-00", "Z-01", "Z-02", "Z-03",
+    ]
+    long_title = tooltip(replace(summary, needs_me=10**130))
+    assert len(long_title) == 127 and long_title.endswith("…")
+
+
+@pytest.mark.parametrize(("state", "color", "ink"), [
+    ("draft", (128, 128, 128), None), ("coding", (46, 160, 85), None),
+    ("awaiting_human", (250, 201, 56), (0, 0, 0)), ("failed", (190, 40, 45), (255, 255, 255)),
+])
+def test_render_icon(state: str, color: tuple[int, int, int], ink: tuple[int, int, int] | None) -> None:
+    pytest.importorskip("PIL")
+    image = tray.render_icon(summarize([task("O-001", state)]))
+    assert image.size == (64, 64) and image.mode == "RGBA"
+    assert image.getpixel((0, 0))[3] == 0
+    if ink is None:
+        assert image.getpixel((32, 32)) == (*color, 255)
+    else:
+        assert image.getpixel((32, 10)) == (*color, 255)
+        assert (*ink, 255) in list(image.crop((16, 16, 48, 48)).getdata())
+
+
+def test_review_notifications_seed_repeat_and_reappear(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    existing, review = task("O-001", "awaiting_review"), task("O-002", "awaiting_review")
+    tracker = NotificationTracker(path, ["awaiting_review"])
+    assert tracker.update([existing], []) == []
+    state = json.loads(path.read_text(encoding="utf-8"))
+    assert state["muted"] is False and set(state["seen"]) == {"O-001:awaiting_review:1"}
+
+    tracker = NotificationTracker(path, ["awaiting_review"])
+    assert tracker.update([existing, review], []) == [
+        Notification("O-002 awaiting review", "demo: A task", "O-002:awaiting_review:1"),
+    ]
+    assert tracker.update([existing, review], []) == []
+    review["round"] += 1
+    key = "O-002:awaiting_review:2"
+    assert [notice.key for notice in tracker.update([existing, review], [])] == [key]
+    assert tracker.update([existing, {**review, "state": "changes_requested"}], []) == []
+    assert [notice.key for notice in tracker.update([existing, review], [])] == [key]
+
+
+def test_notifications_summary_and_persisted_mute(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    kinds = ["awaiting_human"]
+    tracker = NotificationTracker(path, kinds)
+    assert tracker.update([], []) == []
+    rows = [task(f"O-00{i}", "awaiting_human") for i in range(1, 7)]
+    notifications = tracker.update(rows[:5], [])
+    assert len(notifications) == 1
+    assert notifications[0].title == "orch: 5 tasks need you"
+    assert notifications[0].message == "O-001, O-002, O-003, O-004, O-005"
+    tracker.muted = True
+    tracker = NotificationTracker(path, kinds)
+    assert tracker.muted is True
+    assert tracker.update(rows, []) == []
+    tracker.muted = False
+    tracker = NotificationTracker(path, kinds)
+    assert tracker.muted is False and tracker.update(rows, []) == []
+
+
+def test_notifications_quota_failed_driver_and_kind_filter(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    tracker = NotificationTracker(path, ["failed", "driver_dead", "quota"])
+    assert tracker.update([], []) == []
+    until = "2026-12-10T15:05:00+08:00"
+    quota = {"worker": "codex", "until": until, "message": "Rate limited", "task": "O-004"}
+    tasks = [task("O-001", "failed", alerts=["failed:build"]), task("O-002", "coding", driver_dead=True),
+             task("O-003", "awaiting_human")]
+    assert tracker.update(tasks, [quota]) == [
+        Notification("O-001 failed (build)", "demo: A task", "O-001:failed:1"),
+        Notification("O-002 driver died", "demo: A task", "O-002:driver_dead"),
+        Notification("codex quota exhausted until 15:05", "Rate limited", f"quota:codex:{until}"),
+    ]
+    assert tracker.update(tasks, [quota]) == []
+    later = {**quota, "until": "2026-12-10T15:10:00+08:00"}
+    assert [notice.key for notice in tracker.update(tasks, [later])] == [f"quota:codex:{later['until']}"]
+    disabled = NotificationTracker(path, [])
+    assert disabled.update(tasks, [quota]) == []
+    assert json.loads(path.read_text(encoding="utf-8"))["seen"] == {}
+
+
+@pytest.mark.parametrize("contents", ["{?", "[]", '{"seen": null, "muted": "yes"}'])
+def test_corrupt_notification_state(tmp_path: Path, contents: str) -> None:
+    path = tmp_path / "notify-state.json"
+    path.write_text(contents, encoding="utf-8")
+    tracker = NotificationTracker(path, ["awaiting_human"])
+    assert tracker.muted is False
+    assert [notice.key for notice in tracker.update([task("O-001", "awaiting_human")], [])] == [
+        "O-001:awaiting_human",
+    ]
+
+
+def test_tui_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_path = tmp_path / "orch config.yaml"
+    monkeypatch.setattr(tray, "console_python", lambda: "console-python")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
+
+    def find_terminal(name: str) -> str:
+        assert name == "wt.exe"
+        return "C:/WindowsApps/wt.exe"
+
+    python = ["console-python", "-m", "orch.cli", "--config", str(config_path), "tui"]
+    assert tray.tui_command(config_path, "demo", which=find_terminal) == (
+        ["wt.exe", "-w", "orch", "new-tab", "--title", "orch", *python, "--project", "demo"], 0)
+    assert tray.tui_command(config_path, None, which=lambda _: None) == (python, 16)
+    monkeypatch.delattr(subprocess, "CREATE_NEW_CONSOLE")
+    assert tray.tui_command(config_path, "demo", which=lambda _: None) == (
+        [*python, "--project", "demo"], 0)
+
+
+def test_open_tui_launch_failure_is_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                          capsys: pytest.CaptureFixture[str]) -> None:
+    command = ["wt.exe"]
+    monkeypatch.setattr(tray, "tui_command", lambda *_: (command, 0))
+
+    def fail(args: list[str], **options: Any) -> None:
+        assert args == command
+        assert options["creationflags"] == 0 and options["close_fds"]
+        assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
+        raise OSError("terminal unavailable")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    tray.open_tui(tmp_path / "orch.yaml")
+    assert "orch tray: cannot open TUI: terminal unavailable" in capsys.readouterr().err
+
+
+class FakeIcon:
+    def __init__(self, name: str, *, icon: Any, title: str, menu: tuple) -> None:
+        self.name = name
+        self.icon = icon
+        self.title = title
+        self.menu = menu
+        self.initial_menu = menu
+        self.stopped = threading.Event()
+        self.notified = threading.Event()
+        self.notifications: list[tuple[str, str]] = []
+        self.menu_updates = 0
+        self.run_thread: threading.Thread | None = None
+
+    def run(self, setup: Any) -> None:
+        self.run_thread = threading.current_thread()
+        setup(self)
+        assert self.stopped.wait(2)
+
+    def stop(self) -> None:
+        self.stopped.set()
+
+    def notify(self, message: str, title: str) -> None:
+        self.notifications.append((message, title))
+        self.notified.set()
+
+    def update_menu(self) -> None:
+        self.menu_updates += 1
+
+
+def test_run_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    config = parse_config({
+        "version": 1, "server": {"data_dir": "data"}, "codex": {"wrapper": "fake"},
+        "profiles": {"default": {"model": "fake", "effort": "low"}},
+    }, tmp_path / "orch.yaml")
+    fake_store = object()
+    monkeypatch.setattr(tray, "TaskStore", lambda _: fake_store)
+    monkeypatch.setattr(tray, "render_icon", icon_color)
+    monkeypatch.setattr(tray.api, "quota_status", lambda _: [])
+    opened_tui: list[tuple[Path, str | None]] = []
+    opened_dashboards: list[str] = []
+    monkeypatch.setattr(tray, "open_tui", lambda path, project=None: opened_tui.append((path, project)))
+    monkeypatch.setattr(tray.webbrowser, "open", opened_dashboards.append)
+    refresh_count = 0
+    title = "Attention " * 5
+
+    def list_tasks(active_config: Any, store: Any) -> list[dict[str, Any]]:
+        nonlocal refresh_count
+        assert active_config is config and store is fake_store
+        refresh_count += 1
+        if refresh_count == 1:
+            raise OSError("temporary read error")
+        if refresh_count == 2:
+            return []
+        return [task("O-001", "awaiting_human", title=title)]
+
+    monkeypatch.setattr(tray.api, "list_tasks", list_tasks)
+    icons = []
+    created = threading.Event()
+
+    def factory(name: str, **kwargs: Any) -> FakeIcon:
+        icon = FakeIcon(name, **kwargs)
+        icons.append(icon)
+        created.set()
+        return icon
+
+    stop, requested = threading.Event(), threading.Event()
+    url = "http://127.0.0.1:8765/"
+    thread = threading.Thread(target=tray.run_tray, args=(config,), kwargs={
+        "stop": stop, "url": url, "request_stop": requested.set, "interval": 0.001, "icon_factory": factory,
+    }, daemon=True)
+    thread.start()
+    try:
+        assert created.wait(1)
+        icon = icons[0]
+        assert icon.notified.wait(1)
+        assert icon.title == "orch: 1 need you" and icon.icon == "yellow"
+        assert icon.menu_updates >= 2
+        assert icon.notifications == [(f"demo: {title}", "O-001 awaiting human")]
+        assert icon.initial_menu[2].text == "Needs you (0)"
+        empty = icon.initial_menu[2].action[0]
+        assert empty.text == "Nothing needs you" and empty.enabled is False
+        tui, dashboard, needs_you, notifications, stop_server = icon.menu
+        assert [item.text for item in icon.menu] == [
+            "Open TUI", "Open dashboard", "Needs you (1)", "Notifications", "Stop server",
+        ]
+        assert tui.default
+        tui.action()
+        dashboard.action()
+        entry = needs_you.action[0]
+        assert entry.text == f"O-001  awaiting_human  {title[:40]}"
+        entry.action()
+        assert opened_tui == [(config.path, None), (config.path, "demo")]
+        assert opened_dashboards == [url]
+        assert notifications.checked()
+        notifications.action()
+        assert not notifications.checked()
+        stop_server.action()
+        assert requested.is_set()
+    finally:
+        stop.set()
+        thread.join(1)
+    assert not thread.is_alive()
+    assert icon.stopped.is_set() and icon.run_thread is not None and not icon.run_thread.is_alive()
+    assert "orch tray: refresh failed: temporary read error" in capsys.readouterr().err

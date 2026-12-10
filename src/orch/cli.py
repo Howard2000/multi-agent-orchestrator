@@ -320,7 +320,7 @@ def _spawn_server(command: Sequence[str], log: BinaryIO) -> subprocess.Popen[byt
         return subprocess.Popen(command, **options)
 
 
-def _start_server(config: Config, host: str, port: int, interval: float) -> int:
+def _start_server(config: Config, host: str, port: int, interval: float, *, headless: bool = False) -> int:
     data_dir = config.server.data_dir
     if state := read_state(data_dir):
         print(f"orch server already running: {state.url} (pid {state.pid})")
@@ -328,8 +328,10 @@ def _start_server(config: Config, host: str, port: int, interval: float) -> int:
     log_path = data_dir / "logs" / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     command = [console_python(), "-m", "orch.cli", "--config", str(config.path.resolve()),
-               "server", "run", "--headless", "--host", host, "--port", str(port),
+               "server", "run", "--host", host, "--port", str(port),
                "--schedule-interval", str(interval)]
+    if headless:
+        command.append("--headless")
     with log_path.open("ab") as log:
         try:
             child = _spawn_server(command, log)
@@ -439,14 +441,26 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
     port = config.server.port if args.port is None else args.port
     interval = args.schedule_interval
     if command == "start":
-        return _start_server(config, host, port, interval)
+        return _start_server(config, host, port, interval, headless=args.headless)
     if alias:
         server.serve(config, host=host, port=port, open_browser=args.open,
                      schedule_interval=0 if args.no_schedule else interval)
         return 0
-    if not args.headless:
-        print("UI modes are not available yet; running headless", file=sys.stderr)
-    return server.run_server(config, host=host, port=port, schedule_interval=interval, open_browser=args.open)
+    tray = config.server.tray and not args.headless
+    if tray:
+        from orch.tray import check_dependencies
+
+        try:
+            check_dependencies()
+        except ImportError:
+            print('orch server: tray needs the optional dependency: pip install "orch[app]"; running headless',
+                  file=sys.stderr)
+            tray = False
+        except Exception as exc:
+            print(f"orch server: cannot initialize tray: {exc}; running headless", file=sys.stderr)
+            tray = False
+    return server.run_server(config, host=host, port=port, schedule_interval=interval,
+                             open_browser=args.open, tray=tray)
 
 
 def _doctor_table(report: DoctorReport) -> None:

@@ -16,7 +16,7 @@ from typing import Any, TypeVar
 import psutil
 import pytest
 
-from orch import cli
+from orch import cli, tray
 from orch.config import Config, load_config
 from orch.server_state import ServerState, read_state, write_state
 from orch.states import State
@@ -155,7 +155,7 @@ def test_detached_cli(config: Config) -> None:
 
     assert command("status").returncode == 3
     try:
-        start = command("start", "--port", "0", "--schedule-interval", "0.1")
+        start = command("start", "--headless", "--port", "0", "--schedule-interval", "0.1")
         assert start.returncode == 0, start.stderr
         state = read_state(config.server.data_dir)
         assert state and f"orch server started: {state.url} (pid {state.pid})" in start.stdout
@@ -185,6 +185,7 @@ def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatc
         return httpd
 
     monkeypatch.setattr(server, "make_server", capture)
+    monkeypatch.setitem(sys.modules, "pystray", None)
     thread = threading.Thread(target=cli.main, args=(["server", "run", "--config", str(config.path),
                                                        "--port", "0", "--schedule-interval", "0"],))
     thread.start()
@@ -194,14 +195,80 @@ def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatc
     finally:
         thread.join(5)
     assert not thread.is_alive() and read_state(config.server.data_dir) is None
-    assert capsys.readouterr().err.strip() == "UI modes are not available yet; running headless"
+    assert capsys.readouterr().err.strip() == (
+        'orch server: tray needs the optional dependency: pip install "orch[app]"; running headless')
+
+
+def test_foreground_tray_can_request_server_shutdown(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fake_tray(active_config: Config, *, stop: threading.Event, url: str,
+                  request_stop: Callable[[], None]) -> None:
+        state = read_state(config.server.data_dir)
+        calls.append((active_config.path, state.url if state else None, url))
+        request_stop()
+        calls.append((stop.wait(3), read_state(config.server.data_dir) is not None))
+
+    monkeypatch.setattr(tray, "check_dependencies", lambda: None)
+    monkeypatch.setattr(server, "run_tray", fake_tray)
+    args = ["--config", str(config.path), "server", "run", "--port", "0", "--schedule-interval", "0"]
+    thread = threading.Thread(target=cli.main, args=(args,), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(calls) == 2
+    assert calls[0][0] == config.path and calls[0][1] == calls[0][2]
+    assert calls[1] == (True, True)
+    assert read_state(config.server.data_dir) is None
+    assert not (config.server.data_dir / "server.stop").exists()
+
+
+@pytest.mark.parametrize(("command", "flag", "configured"), [
+    (["server", "run"], ["--headless"], True),
+    (["server", "run"], [], False),
+    (["serve"], [], True),
+])
+def test_headless_does_not_probe_tray(config: Config, monkeypatch: pytest.MonkeyPatch, command: list[str],
+                                     flag: list[str], configured: bool) -> None:
+    config.server.tray = configured
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+
+    def unexpected_probe() -> None:
+        pytest.fail("headless commands should not check for tray dependencies")
+
+    def run(config: Config, *, tray: bool = False, **kwargs: Any) -> int:
+        assert tray is False
+        return 0
+
+    monkeypatch.setattr(tray, "check_dependencies", unexpected_probe)
+    monkeypatch.setattr(server, "run_server", run)
+    assert cli.main(["--config", str(config.path), *command, *flag]) == 0
+
+
+@pytest.mark.parametrize("headless", [False, True])
+def test_start_passes_headless_only_when_requested(config: Config, monkeypatch: pytest.MonkeyPatch,
+                                                   headless: bool) -> None:
+    commands = []
+
+    def spawn(command: list[str], log: Any) -> Any:
+        commands.append(command)
+        write_state(config.server.data_dir, state_for(os.getpid()))
+        return psutil.Process(os.getpid())
+
+    monkeypatch.setattr(cli, "_spawn_server", spawn)
+    args = ["--config", str(config.path), "server", "start", "--port", "0"]
+    if headless:
+        args.append("--headless")
+    assert cli.main(args) == 0
+    assert len(commands) == 1 and ("--headless" in commands[0]) is headless
 
 
 def test_start_failure_log_tail(config: Config, capsys: pytest.CaptureFixture[str]) -> None:
     log = config.server.data_dir / "logs" / "server.log"
     log.parent.mkdir(parents=True)
     log.write_text("".join(f"previous line {n}\n" for n in range(30)), encoding="utf-8")
-    assert cli.main(["server", "start", "--config", str(config.path), "--host", "invalid", "--port", "0"]) == 2
+    assert cli.main(["server", "start", "--headless", "--config", str(config.path),
+                     "--host", "invalid", "--port", "0"]) == 2
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 21 and lines[1] == "previous line 11"
     assert "server.host" in lines[-1]

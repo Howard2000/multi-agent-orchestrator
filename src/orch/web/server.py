@@ -29,6 +29,7 @@ from orch.plan.model import PlanError
 from orch.proc import process_created
 from orch.server_state import ServerError, ServerState, read_state, remove_state, write_state
 from orch.store import StoreError, TaskStore
+from orch.tray import run_tray
 from orch.taskspec import TaskSpecError
 from orch.web import api, sse
 from orch.worktree import WorktreeError
@@ -369,7 +370,8 @@ def _instance_lock(data_dir: Path) -> Iterator[ServerState | None]:
 
 
 def run_server(config: Config, *, host: str, port: int, open_browser: bool = False,
-               schedule_interval: float = 5.0, launch: Launch | None = None) -> int:
+               schedule_interval: float = 5.0, launch: Launch | None = None,
+               tray: bool = False) -> int:
     data_dir = config.server.data_dir
     with _instance_lock(data_dir) as existing:
         if existing:
@@ -394,12 +396,19 @@ def run_server(config: Config, *, host: str, port: int, open_browser: bool = Fal
         token = secrets.token_urlsafe(32)
         server = make_server(config, host=host, port=port, schedule_interval=schedule_interval,
                              launch=launch, started=started, token=token)
+        tray_thread: threading.Thread | None = None
         try:
             state = ServerState(pid, created, host, server.server_port, _url(host, server.server_port),
                                 token, started, __version__,
                                 str(config.path.resolve()), schedule_interval)
             server.service_actions = poll_stop
             write_state(data_dir, state)
+            if tray:
+                thread = threading.Thread(target=run_tray, name="orch-tray", args=(config,),
+                                          kwargs={"stop": server.stop, "url": state.url,
+                                                  "request_stop": stop_file.touch})
+                thread.start()
+                tray_thread = thread
             print(state.url, flush=True)
             if open_browser:
                 webbrowser.open(state.url)
@@ -407,9 +416,15 @@ def run_server(config: Config, *, host: str, port: int, open_browser: bool = Fal
         except (KeyboardInterrupt, _StopRequested):
             pass
         finally:
-            server.server_close()
-            stop_file.unlink(missing_ok=True)
-            remove_state(data_dir)
+            if tray_thread is not None:
+                server.stop.set()
+            try:
+                server.server_close()
+            finally:
+                if tray_thread is not None:
+                    tray_thread.join()
+                stop_file.unlink(missing_ok=True)
+                remove_state(data_dir)
     return 0
 
 
