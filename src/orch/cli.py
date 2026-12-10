@@ -4,7 +4,7 @@ import argparse
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import http.client
 import json
 import math
@@ -34,6 +34,7 @@ from orch.plan.importer import import_csv
 from orch.plan.model import PlanError
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
+from orch.quota import clear_worker, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
 from orch.server_state import ServerError, read_state
 from orch.states import State, TERMINAL
@@ -636,6 +637,8 @@ def main(argv: list[str] | None = None) -> int:
     submit.add_argument("--base", metavar="BRANCH")
     submit.add_argument("--json", action="store_true")
     submit.add_argument("--ignore-deps", action="store_true")
+    quota = commands.add_parser("quota", help="List or clear worker quota blocks")
+    quota.add_argument("--clear", metavar="WORKER")
     scheduling = commands.add_parser("schedule", help="Start waiting tasks in available worker slots")
     scheduling.add_argument("--json", action="store_true")
     wait = commands.add_parser("wait", help="Wait for a task state")
@@ -794,6 +797,27 @@ def main(argv: list[str] | None = None) -> int:
             for warning in progress.warnings:
                 print(f"Warning: {warning}", file=sys.stderr)
             return 0
+        if args.command == "quota":
+            if args.clear is not None:
+                try:
+                    cleared = clear_worker(config.server.data_dir, args.clear)
+                except OSError as exc:
+                    print(f"Could not clear quota block for {args.clear}: {exc}", file=sys.stderr)
+                    return 1
+                if cleared:
+                    print(f"Cleared quota block for {args.clear}.")
+                else:
+                    print(f"No quota block for {args.clear}.")
+                return 0
+            blocks = worker_blocks(config.server.data_dir, datetime.now().astimezone())
+            if blocks:
+                print("WORKER\tUNTIL\tTASK\tMESSAGE")
+                for block in blocks:
+                    message = " ".join(block.message.split())
+                    print(f"{block.worker}\t{block.until.isoformat()}\t{block.task}\t{message}")
+            else:
+                print("No worker quota blocks.")
+            return 0
         store = (_ConsoleStore if args.command == "run" else TaskStore)(config.server.data_dir)
         if args.command in {"progress", "handoff"}:
             progress = collect_progress(config, args.project)
@@ -902,14 +926,21 @@ def main(argv: list[str] | None = None) -> int:
                 if args.json:
                     print(_json([record.meta for record in records]))
                 else:
+                    from orch.web.api import quota_until
+
+                    now = datetime.now().astimezone()
+                    blocks_by_worker = {block.worker: block for block in worker_blocks(config.server.data_dir, now)}
                     print("ID\tSTATE\tPROFILE\tROUND\tUPDATED\tWAITING")
                     for record in records:
-                        waiting = record.state in WAITING_STATES and not driver_alive(record)
-                        dead = record.state in RUNNING_STATES and not driver_alive(record)
+                        alive = driver_alive(record)
+                        waiting = record.state in WAITING_STATES and not alive
+                        dead = record.state in RUNNING_STATES and not alive
+                        quota_wait = quota_until(config, record, alive, blocks_by_worker)
                         cleanup = record.state in {State.APPROVED, State.MERGED} and record.meta.get("cleanup_pending")
+                        status = ("CLEANUP" if cleanup else "QUOTA" if quota_wait else "WAITING" if waiting
+                                  else "DEAD" if dead else "-")
                         print("\t".join(str(record.meta[key]) for key in
-                                        ("id", "state", "profile", "round", "updated"))
-                              + ("\tCLEANUP" if cleanup else "\tWAITING" if waiting else "\tDEAD" if dead else "\t-"))
+                                        ("id", "state", "profile", "round", "updated")) + f"\t{status}")
             return 0
         if args.command == "approve":
             return _approve(config, store, args.id, args)

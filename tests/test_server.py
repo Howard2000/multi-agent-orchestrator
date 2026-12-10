@@ -131,7 +131,7 @@ def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.Monke
         assert status == {"pid": state.pid, "version": state.version, "started": state.started,
                           "uptime_s": status["uptime_s"], "url": state.url, "schedule_interval": 0.05,
                           "last_tick": status["last_tick"], "last_tick_duration_s": status["last_tick_duration_s"],
-                          "last_tick_error": None, "launched_total": 1}
+                          "last_tick_error": None, "launched_total": 1, "quota": []}
         assert status["last_tick"] and status["last_tick_duration_s"] >= 0 and status["uptime_s"] >= 0
 
         def fail(*args: Any, **kwargs: Any) -> list[str]:

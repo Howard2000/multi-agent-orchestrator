@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 
-EVENT_TYPES = frozenset({"state", "codex", "codex_event", "build", "test", "audit", "review", "human", "merge", "error", "handoff", "lock", "recovery"})
+EVENT_TYPES = frozenset({"state", "codex", "codex_event", "build", "test", "audit", "review", "human", "merge", "error", "handoff", "lock", "recovery", "quota"})
 
 
 def now_iso() -> str:

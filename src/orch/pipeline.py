@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 import os
 from pathlib import Path, PureWindowsPath
 import threading
@@ -17,6 +18,7 @@ from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import fix_prompt, initial_prompt, review_prompt
+from orch.quota import block_worker, clear_worker, worker_block
 from orch.runner import TestResult, expand, format_issues, log_tail, run_build, run_test, split_command
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -27,6 +29,10 @@ from orch.worktree import (
 )
 
 
+_RESUME_QUOTA_PROMPT = (
+    "Your previous turn stopped because the model provider's usage quota was exhausted. The quota has "
+    "refreshed; continue the task from where you stopped and inspect the current changes first."
+)
 _RESUME_UNAVAILABLE_PROMPT = (
     "Your previous turn was interrupted by a model service error. Continue the task from where you "
     "stopped; inspect the current changes first."
@@ -132,6 +138,7 @@ def drive_task(config: Config, record: TaskRecord,
     if pid and pid != os.getpid() and psutil.pid_exists(pid):
         raise StoreError(f"{record.id}: driver pid {pid} is still alive")
     started = time.monotonic()
+    quota_waited = 0.0
     rework = record.state == State.CHANGES_REQUESTED
     resume_mode = record.meta.get("resume_mode") if record.state == State.QUEUED else None
     verify_only = resume_mode == "verify"
@@ -207,13 +214,46 @@ def drive_task(config: Config, record: TaskRecord,
         return True
 
     def task_time_remaining() -> float:
-        return config.limits.task_timeout_min * 60 - (time.monotonic() - started)
+        return config.limits.task_timeout_min * 60 - (time.monotonic() - started - quota_waited)
 
     def expired() -> bool:
         if task_time_remaining() > 0:
             return False
         transition(State.FAILED, reason="task_timeout")
         return True
+
+    def wait_for_quota(worker_name: str) -> bool:
+        nonlocal quota_waited
+        wait_started = time.monotonic()
+        waiting = False
+        try:
+            while not cancelled():
+                now = datetime.now().astimezone()
+                block = worker_block(config.server.data_dir, worker_name, now)
+                if block is None:
+                    if waiting:
+                        record.events.append("quota", round=round, phase="resume", worker=worker_name,
+                                             waited_s=time.monotonic() - wait_started)
+                    return True
+                delay = (block.until - now).total_seconds()
+                if quota_waited + (time.monotonic() - wait_started if waiting else 0) + delay > (
+                    config.limits.quota_max_wait_h * 3600
+                ):
+                    record.events.append("error", round=round, reason="worker_quota",
+                                         message=f"Quota wait exceeds the task limit: {block.message}",
+                                         until=block.until.isoformat())
+                    transition(State.FAILED, reason="worker_quota")
+                    return False
+                if not waiting:
+                    waiting = True
+                    wait_started = time.monotonic()
+                    record.events.append("quota", round=round, phase="wait", worker=worker_name,
+                                         until=block.until.isoformat(), message=block.message)
+                abort.wait(min(60, delay))
+            return False
+        finally:
+            if waiting:
+                quota_waited += time.monotonic() - wait_started
 
     self_validation_runs = 0
     validation_executables: set[str] = set()
@@ -256,7 +296,7 @@ def drive_task(config: Config, record: TaskRecord,
             tokens_cached_in=turn.tokens_cached_in, tokens_out=turn.tokens_out,
             tokens_reasoning_out=turn.tokens_reasoning_out, duration_s=turn.duration_s,
             exit=turn.exit_code, ok=turn.ok, timed_out=turn.timed_out, errors=turn.errors,
-            unavailable=turn.unavailable, worker=worker.name, cost_usd=turn.cost_usd,
+            unavailable=turn.unavailable, quota=turn.quota, worker=worker.name, cost_usd=turn.cost_usd,
             sandbox_broken=getattr(turn, "sandbox_broken", False),
             validation_mode=validation_mode, self_validation_runs=self_validation_runs,
         )
@@ -368,27 +408,45 @@ def drive_task(config: Config, record: TaskRecord,
                 before = Snapshot(wt.base_commit, {})
             else:
                 turn_prompt = prompt
-                for attempt in range(1, config.limits.unavailable_retries + 2):
+                unavailable_attempt = 0
+                while True:
+                    if not wait_for_quota(worker.name) or cancelled() or expired():
+                        return record
                     turn = run_worker_turn(turn_prompt, wt.path)
+                    if not turn.quota:
+                        clear_worker(config.server.data_dir, worker.name, expired_at=datetime.now().astimezone())
                     if cancelled():
                         return record
                     if getattr(turn, "sandbox_broken", False):
                         fail_sandbox(turn.sandbox_error or (turn.errors[-1] if turn.errors else ""))
                         return record
+                    if turn.quota:
+                        message = turn.quota_message or (turn.errors[-1] if turn.errors else "Worker quota exhausted")
+                        until = (
+                            turn.quota_reset_at + timedelta(seconds=config.limits.quota_margin_s)
+                            if turn.quota_reset_at is not None
+                            else datetime.now().astimezone() + timedelta(minutes=config.limits.quota_default_wait_min)
+                        )
+                        until = block_worker(config.server.data_dir, worker.name, until, message, record.id)
+                        record.events.append("error", round=round, reason="worker_quota",
+                                             message=message, until=until.isoformat())
+                        turn_prompt = _RESUME_QUOTA_PROMPT if record.meta.get("session") else prompt
+                        continue
                     if not turn.unavailable:
                         break
+                    unavailable_attempt += 1
                     message = turn.unavailable_message or (
                         turn.errors[-1] if turn.errors else "Model service unavailable"
                     )
                     record.events.append("error", round=round, reason="worker_unavailable",
-                                         message=message, attempt=attempt)
+                                         message=message, attempt=unavailable_attempt)
                     if cancelled():
                         return record
-                    if attempt > config.limits.unavailable_retries:
+                    if unavailable_attempt > config.limits.unavailable_retries:
                         transition(State.FAILED, reason="worker_unavailable")
                         return record
                     backoffs = config.limits.unavailable_backoff_s
-                    delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
+                    delay = backoffs[min(unavailable_attempt - 1, len(backoffs) - 1)]
                     abort.wait(max(0, min(delay, task_time_remaining())))
                     if cancelled() or expired():
                         return record

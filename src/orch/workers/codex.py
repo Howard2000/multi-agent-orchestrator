@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from codecs import getincrementaldecoder
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import tempfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from orch.config import (
     CodexConfig, Profile, _DEFAULT_SANDBOX_ERROR_PATTERNS, _DEFAULT_UNAVAILABLE_PATTERNS,
 )
 from orch.proc import ProcResult, run_streaming
+from orch.quota import BUILTIN_QUOTA_PATTERNS, match_quota, parse_reset
 from orch.workers import WorkerTurn, _version, merge_env
 
 
@@ -64,6 +66,11 @@ class EventParser:
         re.compile(pattern, re.IGNORECASE) for pattern in _DEFAULT_SANDBOX_ERROR_PATTERNS
     ))
     sandbox_error: str | None = None
+    quota_patterns: tuple[re.Pattern[str], ...] = field(default_factory=lambda: tuple(
+        re.compile(pattern, re.IGNORECASE) for pattern in BUILTIN_QUOTA_PATTERNS
+    ))
+    quota_streak: int = 0
+    last_quota_message: str | None = None
 
     def detect_sandbox_error(self, message: str) -> bool:
         if self.sandbox_error is not None:
@@ -85,11 +92,17 @@ class EventParser:
         if not sandbox_error and not failure and "unrecognized configuration setting" in message.casefold():
             return None
         self.errors.append(message)
-        if any(pattern.search(message) for pattern in self.unavailable_patterns):
-            self.unavailable_streak += 1
-            self.last_unavailable_message = message
-        else:
+        if match_quota(message, self.quota_patterns):
+            self.quota_streak += 1
+            self.last_quota_message = message
             self.unavailable_streak = 0
+        else:
+            self.quota_streak = 0
+            if any(pattern.search(message) for pattern in self.unavailable_patterns):
+                self.unavailable_streak += 1
+                self.last_unavailable_message = message
+            else:
+                self.unavailable_streak = 0
         return {"kind": "error", "msg": message}
 
     def feed(self, line: str) -> dict | None:
@@ -97,6 +110,7 @@ class EventParser:
         event = self._parse(line)
         if event is not None and event["kind"] in {"command", "file_change", "message", "usage"}:
             self.unavailable_streak = 0
+            self.quota_streak = 0
         return event
 
     def _parse(self, line: str) -> dict | None:
@@ -214,7 +228,10 @@ def run_turn(
     out_dir = out_dir.resolve()
     final_path = out_dir / f"r{round}.final.md"
     stderr_path = out_dir / f"r{round}.codex.stderr.txt"
+    builtins = BUILTIN_QUOTA_PATTERNS if codex.quota_builtin_patterns else ()
     parser = EventParser(
+        quota_patterns=tuple(re.compile(pattern, re.IGNORECASE)
+                             for pattern in (*builtins, *codex.quota_patterns)),
         unavailable_patterns=tuple(re.compile(pattern, re.IGNORECASE)
                                    for pattern in codex.unavailable_patterns),
         sandbox_error_patterns=tuple(re.compile(pattern, re.IGNORECASE)
@@ -249,17 +266,23 @@ def run_turn(
         return False
 
     turn_abort = _TurnAbort(abort, poll_stderr)
+    quota_abort_message: str | None = None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         # Retrying a round must not return a previous invocation's final message.
         final_path.unlink(missing_ok=True)
         with (out_dir / f"r{round}.codex.jsonl").open("w", encoding="utf-8", newline="") as log:
             def stdout_line(line: str) -> None:
+                nonlocal quota_abort_message
                 log.write(line)
                 log.flush()
                 event = parser.feed(line)
-                if parser.sandbox_error is not None or parser.unavailable_streak >= codex.unavailable_after:
-                    turn_abort.set()
+                if not turn_abort.stopped_internally():
+                    if parser.sandbox_error is not None or parser.unavailable_streak >= codex.unavailable_after:
+                        turn_abort.set()
+                    elif parser.quota_streak >= codex.quota_after:
+                        quota_abort_message = parser.last_quota_message
+                        turn_abort.set()
                 if event is not None and on_event is not None:
                     on_event(event)
 
@@ -280,7 +303,14 @@ def run_turn(
         raise CodexError(f"{out_dir} (round {round}): {exc}") from exc
     aborted = turn_abort.user_aborted or (abort is not None and abort.is_set())
     sandbox_broken = parser.sandbox_error is not None and not aborted
-    unavailable = turn_abort.stopped_internally() and not sandbox_broken and not aborted and not result.timed_out
+    quota_message = None
+    if not sandbox_broken and not aborted and not result.timed_out:
+        quota_message = quota_abort_message
+        if quota_message is None and (result.exit_code != 0 or parser.turn_failed) and parser.quota_streak:
+            quota_message = parser.last_quota_message
+    quota = quota_message is not None
+    unavailable = (turn_abort.stopped_internally() and not quota and not sandbox_broken
+                   and not aborted and not result.timed_out)
     return CodexTurn(
         session_id=parser.session_id, exit_code=result.exit_code,
         final_message=final_message, tokens_in=parser.tokens_in,
@@ -291,8 +321,10 @@ def run_turn(
         unavailable_message=parser.last_unavailable_message if unavailable else None,
         sandbox_broken=sandbox_broken,
         sandbox_error=parser.sandbox_error if sandbox_broken else None,
+        quota=quota, quota_message=quota_message,
+        quota_reset_at=parse_reset(quota_message, datetime.now().astimezone()) if quota_message else None,
         ok=(result.exit_code == 0 and not result.timed_out and not aborted
-            and not unavailable and not sandbox_broken and not parser.turn_failed),
+            and not quota and not unavailable and not sandbox_broken and not parser.turn_failed),
     )
 
 

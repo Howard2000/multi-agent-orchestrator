@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 import io
 import json
@@ -20,6 +20,7 @@ import pytest
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
 from orch.proc import command_digest
+from orch.quota import block_worker
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
@@ -78,6 +79,32 @@ def test_config_and_summaries(config: Config, monkeypatch: pytest.MonkeyPatch) -
     assert result["data_dir"] == str(config.server.data_dir)
     assert result["limits"]["token_budget_per_task"] == 100
     assert "workers" not in result
+
+
+def test_quota_until_for_queued_and_live_waiting_tasks(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    config.profiles["default"] = Profile("default", "fake", "low")
+    store = TaskStore(config.server.data_dir)
+    queued = create_task(store, "queued")
+    queued.transition(State.QUEUED)
+    live = create_task(store, "live")
+    live.update(state="coding")
+    dead = create_task(store, "dead")
+    dead.update(state="coding")
+    until = datetime.now().astimezone() + timedelta(hours=1)
+    block_worker(config.server.data_dir, "codex", until, "rate limit reached", live.id)
+    for record in (live, dead):
+        record.events.append("quota", round=1, phase="wait", worker="codex")
+    monkeypatch.setattr(api, "driver_alive", lambda record: record.id == live.id)
+
+    def deadlines() -> dict:
+        return {row["id"]: row["quota_until"] for row in api.list_tasks(config, store)}
+
+    assert deadlines() == {"queued": until.isoformat(), "live": until.isoformat(), "dead": None}
+    assert api.slots(config, store)["quota"] == [
+        {"worker": "codex", "until": until.isoformat(), "message": "rate limit reached", "task": live.id},
+    ]
+    live.events.append("quota", round=1, phase="resume", worker="codex")
+    assert deadlines()["live"] is None
 
 
 def test_detail_events_and_files(config: Config) -> None:
@@ -324,7 +351,7 @@ def test_slots(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
                                     ("dead", "demo", "coding"), ("draft", "other", "draft")]:
         store.create(TaskSpec(task_id, project, task_id, [], None, [], [], "Body", None), "default").update(state=state)
     monkeypatch.setattr(api, "driver_alive", lambda record: record.id.startswith("live"))
-    assert api.slots(config, store) == {"global": {"limit": 2, "used": 2}, "projects": {
+    assert api.slots(config, store) == {"global": {"limit": 2, "used": 2}, "quota": [], "projects": {
         "demo": {"limit": 1, "used": 1, "waiting": 1}, "other": {"limit": None, "used": 1, "waiting": 1}}}
 
 
@@ -375,6 +402,9 @@ def test_agents_slots_and_sessions_routes(config: Config) -> None:
     record = create_task(store)
     record.transition(State.QUEUED)
     record.events.append("codex", round=1, session="session-id", profile="default")
+    config.profiles["default"] = Profile("default", "fake", "low")
+    until = datetime.now().astimezone() + timedelta(hours=1)
+    block_worker(config.server.data_dir, "codex", until, "rate limited", record.id)
     with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
         thread = Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
@@ -386,6 +416,12 @@ def test_agents_slots_and_sessions_routes(config: Config) -> None:
                     conn.request("GET", prefix + route)
                     response = conn.getresponse()
                     assert response.status == 200 and json.loads(response.read()) == expected
+            conn.request("GET", "/api/tasks")
+            response = conn.getresponse()
+            assert response.status == 200 and json.loads(response.read())[0]["quota_until"] == until.isoformat()
+            conn.request("GET", "/api/v1/server")
+            response = conn.getresponse()
+            assert response.status == 200 and json.loads(response.read())["quota"] == api.quota_status(config)
             conn.request("GET", "/api/v1/tasks/missing/sessions")
             response = conn.getresponse()
             assert response.status == 404

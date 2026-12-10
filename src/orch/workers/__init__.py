@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 import os
 from pathlib import Path
 import subprocess
@@ -32,6 +33,9 @@ class WorkerTurn:
     unavailable_message: str | None = None
     sandbox_broken: bool = False
     sandbox_error: str | None = None
+    quota: bool = False
+    quota_message: str | None = None
+    quota_reset_at: datetime | None = None
 
 
 class Worker(Protocol):

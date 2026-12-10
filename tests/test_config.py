@@ -156,6 +156,8 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.codex.encoding == "utf-8"
     assert config.codex.unavailable_patterns == ["at capacity", r"Reconnecting\.\.\. \d+/\d+"]
     assert config.codex.unavailable_after == 6
+    assert config.codex.quota_patterns == []
+    assert config.codex.quota_builtin_patterns and config.codex.quota_after == 2
     assert config.codex.sandbox_preflight is True
     assert config.codex.sandbox_preflight_cmd == ["whoami"]
     assert config.codex.sandbox_repair_hint is None
@@ -168,6 +170,9 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.limits.auto_recover_driver == 1
     assert config.limits.unavailable_retries == 2
     assert config.limits.unavailable_backoff_s == [60, 300]
+    assert config.limits.quota_default_wait_min == 30
+    assert config.limits.quota_margin_s == 60
+    assert config.limits.quota_max_wait_h == 24
     assert config.routing.rules == []
     assert config.routing.default == "default"
     assert config.routing.escalate_after_fix_rounds == 2
@@ -412,7 +417,7 @@ def test_validation(project_data: dict, tmp_path: Path, field: str, value: Any) 
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
 def test_positive_integer_limits(data: dict, tmp_path: Path, field: str, value: Any) -> None:
     data["limits"] = {field: value}
-    if field in {"auto_recover_driver", "unavailable_retries"} and value == 0:
+    if field in {"auto_recover_driver", "unavailable_retries", "quota_margin_s"} and value == 0:
         assert getattr(parse_config(data, tmp_path / "orch.yaml").limits, field) == 0
         return
     with pytest.raises(ConfigError, match=field):
@@ -429,6 +434,31 @@ def test_unavailable_config(data: dict, tmp_path: Path) -> None:
     assert isinstance(worker, CodexConfig)
     assert worker.unavailable_patterns == ["overloaded"] and worker.unavailable_after == 3
     assert config.limits.unavailable_retries == 1 and config.limits.unavailable_backoff_s == [0, 1]
+
+
+def test_quota_config(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {"custom": {"type": "codex", **data.pop("codex"),
+                                  "quota_patterns": ["budget used"], "quota_after": 5,
+                                  "quota_builtin_patterns": False}}
+    data["profiles"]["default"]["worker"] = "custom"
+    data["limits"] = {"quota_default_wait_min": 7, "quota_margin_s": 0, "quota_max_wait_h": 3}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    worker = config.workers["custom"]
+    assert isinstance(worker, CodexConfig)
+    assert worker.quota_patterns == ["budget used"] and worker.quota_after == 5 and not worker.quota_builtin_patterns
+    assert config.limits.quota_default_wait_min == 7
+    assert config.limits.quota_margin_s == 0 and config.limits.quota_max_wait_h == 3
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("quota_patterns", ["("]), ("quota_patterns", "invalid list"),
+    ("quota_after", 0), ("quota_after", True), ("quota_builtin_patterns", "false"),
+])
+def test_invalid_quota_config(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["workers"] = {"custom": {"type": "codex", **data.pop("codex"), field: value}}
+    data["profiles"]["default"]["worker"] = "custom"
+    with pytest.raises(ConfigError, match=rf"workers\.custom\.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
 
 
 def test_sandbox_config(data: dict, tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ import psutil
 from orch.config import Config
 from orch.proc import command_digest
 from orch.locks import FileLock, LockError
+from orch.quota import worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
@@ -92,6 +93,9 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
         for record in runnable(store, ignore_pid=ignore_pid):
             if len(launched) >= free:
                 break
+            profile = config.profiles.get(record.meta.get("profile"))
+            if profile and worker_block(config.server.data_dir, profile.worker, datetime.now().astimezone()):
+                continue
             project_name = record.meta["project"]
             project = config.projects.get(project_name)
             if (project is not None and project.max_parallel_tasks is not None

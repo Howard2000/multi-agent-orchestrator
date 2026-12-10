@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 from orch import cli, scheduler
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.quota import block_worker, clear_worker
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task_text
@@ -79,6 +81,22 @@ def test_limit_and_freed_slot(config: Config, store: TaskStore, drivers: FakeDri
     assert scheduler.schedule(config, store, drivers.launch) == []
     drivers.live.remove(first.meta["pid"])
     assert scheduler.schedule(config, store, drivers.launch) == ["C"]
+
+
+def test_quota_blocks_only_its_worker(config: Config, store: TaskStore, drivers: FakeDrivers) -> None:
+    config.profiles["other"] = Profile("other", "fake", "low", worker="other")
+    blocked = queued(store, "A")
+    independent = queued(store, "B")
+    independent.update(profile="other")
+    now = datetime.now().astimezone()
+    data_dir = config.server.data_dir
+    block_worker(data_dir, "codex", now + timedelta(hours=1), "rate limited", "earlier")
+    assert scheduler.schedule(config, store, drivers.launch) == ["B"]
+    assert store.load(blocked.id).state == State.QUEUED and not store.load(blocked.id).meta.get("pid")
+
+    assert clear_worker(data_dir, "codex")
+    block_worker(data_dir, "codex", now - timedelta(seconds=1), "expired", "earlier")
+    assert scheduler.schedule(config, store, drivers.launch) == ["A"]
 
 
 def test_waiting_fifo_latest_entry_and_fallback(store: TaskStore) -> None:

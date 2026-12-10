@@ -5,6 +5,7 @@ import asyncio
 import builtins
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ pytest.importorskip("textual")
 
 from orch import cli, ops
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.quota import block_worker, clear_worker
 from orch.server_state import ServerState, remove_state, write_state
 from orch.states import State
 from orch.store import TaskStore
@@ -656,6 +658,15 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             config.limits.max_parallel_workers = 1
             app.refresh_data()
             await until(lambda: "C · global limit" in str(detail.content))
+            reset = datetime.now().astimezone() + timedelta(hours=1)
+            reason = f"worker quota until {reset:%H:%M}"
+            block_worker(config.server.data_dir, "codex", reset, "rate limited", "A")
+            rows[0]["quota_until"] = reset.isoformat()
+            app.refresh_data()
+            await until(lambda: f"C · {reason}" in str(detail.content))
+            assert str(table.get_row("A")[3]) == reason
+            assert clear_worker(config.server.data_dir, "codex")
+            del rows[0]["quota_until"]
             config.limits.max_parallel_workers = 2
 
             app.query_one("#filter", Input).value = "hidden by filter"

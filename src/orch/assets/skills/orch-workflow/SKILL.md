@@ -44,6 +44,7 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
    - 写清楚、写具体：首轮说明越准，返工越少。返工会重发整个会话上下文，比首轮贵数倍。
 2. **提交**：`orch submit {{TASKS_DIR}}/<id>.md`
 3. **后台等待**：用 `run_in_background` 执行 `orch wait <id>`，等完成通知，**不要轮询**。编译/测试可能很久。
+   - worker 额度耗尽时，任务可能在 `coding`/`fixing` 暂停至额度刷新。用 `orch quota` 查看；`orch wait` 会继续等待，请勿因此中止或重开任务。
 4. **审查**：`orch report <id>`（轮次、编译/测试、审计、Codex 报告）和 `orch diff <id>`（已排除编译产物）。自己读 diff 判断逻辑是否正确；测试通过不等于功能正确。
    - 有问题：把意见**一次写全**到一个 md 文件，`orch review <id> --request-changes <文件>`，然后回到第 3 步。
    - 没问题：先把**决策与原因**写到一个 md 文件（为什么这样改、考虑过并放弃的方案、遗留问题/后续任务），再 `orch review <id> --pass --notes <文件>`（→ `awaiting_human`），向用户汇报改了什么、为什么、还有什么风险。这份记录会进入合入时生成的交接文件，是后来者理解这次改动的主要依据，不要省略。
