@@ -3,7 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目现状
-M1–M3、R-01…R-06、M5-01…M5-04c 已完成；进度与下一批见 DESIGN.md §10 开头。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
+M1–M3、R-01…R-06、M5-01…M5-05、O-001 已完成；进度与下一批见 DESIGN.md §10 开头。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
 
 ## 命令
 系统无全局 python，一律经 `uv`（Python 3.14，`src/` 布局，包名 `orch`）：

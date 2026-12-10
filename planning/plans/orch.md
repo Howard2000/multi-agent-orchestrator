@@ -8,10 +8,12 @@ gantt
     axisFormat %m-%d
     section Resume automatically after the worker's quota window
     Resume automatically after the worker's quota window due :milestone, m_MS_quota, 2026-12-12, 0d
-    O-001 Quota-window pause and automatic resume :p_O_001, 2026-12-11, 2d
+    O-001 Quota-window pause and automatic resume (built-in and config :done, p_O_001, 2026-12-11, 2d
+    O-001 actual :done, a_O_001, 2026-12-10, 1d
     section Tray and notifications (M5-05)
     Tray and notifications (M5-05) due :milestone, m_MS_notify, 2026-12-14, 0d
-    O-002 Tray icon, Windows notifications, open the TUI from the tray :p_O_002, 2026-12-11, 3d
+    O-002 Tray icon, Windows notifications, open the TUI from the tray :done, p_O_002, 2026-12-11, 3d
+    O-002 actual :done, a_O_002, 2026-12-10, 1d
     section Autopilot unattended work towards a milestone
     Autopilot unattended work towards a milestone due :milestone, m_MS_autopilot, 2026-12-24, 0d
     O-003 Planner adapter headless Claude Code writes specs and review :p_O_003, 2026-12-14, 4d

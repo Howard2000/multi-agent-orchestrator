@@ -13,8 +13,8 @@ Dates are targets, not promises.
 
 | Milestone | What | Why |
 |---|---|---|
-| **Quota resume** | When the worker's usage window is exhausted, pause the task (not fail it), stop starting new ones on that worker, and resume the same session when the window refreshes. | Long runs should survive quota limits without a human. |
-| **Tray and notifications** | Tray icon with the "needs me" count; Windows notifications for review, approval, failures and dead drivers; open the TUI from the tray. | You should not have to watch a terminal. |
+| **Quota resume** (done) | When the worker's usage window is exhausted, pause the task (not fail it), stop starting new ones on that worker, and resume the same session when the window refreshes. | Long runs should survive quota limits without a human. |
+| **Tray and notifications** (done) | Tray icon with the "needs me" count; Windows notifications for review, approval, failures and dead drivers; open the TUI from the tray. | You should not have to watch a terminal. |
 | **Autopilot** | `orch autopilot start <project> --goal <milestone>`: orch drives a headless Claude Code planner that writes specs and reviews diffs, merges reviewed tasks **only into an integration branch** created for the milestone, runs the full build and tests after every merge (reverting and pausing on failure), and stops on budgets, repeated failures, audit violations or conflicts. A human reviews the milestone and merges the integration branch into `main`. | Unattended progress towards a goal, with `main` still changed only by a human. |
 
 ## Later
