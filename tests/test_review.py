@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from orch import cli
+from orch import cli, ops
 from orch.config import Config
 from orch.store import TaskRecord
 from orch.pipeline import build_report, drive_task, start_task
@@ -67,6 +67,24 @@ def test_review_rework_and_pass(pipeline_env: PipelineEnv, monkeypatch: pytest.M
     assert "Review: pass" in (record.dir / "report.md").read_text(encoding="utf-8")
     assert invoke(env, "review", "T1", "--pass") == 2
     assert "awaiting_human" in capsys.readouterr().err
+
+
+def test_review_operation_checks_and_records_text(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.run()
+    before = dict(record.meta)
+    with pytest.raises(StoreError, match="review comments must be non-empty"):
+        ops.review(env.config, env.store, record.id, verdict="changes_requested", comments=" ", by="api")
+    assert env.store.load(record.id).meta == before
+    assert not record.events.read({"review"})
+    result = ops.review(env.config, env.store, record.id, verdict="changes_requested",
+                        comments="Correct the edge case.", notes="The implementation needs one revision.",
+                        by="api")
+    assert result.state == State.CHANGES_REQUESTED
+    updated = env.store.load(record.id)
+    assert updated.meta["review_rounds"] == 1
+    assert (record.dir / "reviews/r1.md").read_text(encoding="utf-8") == "Correct the edge case."
+    assert updated.events.read({"review"})[-1]["by"] == "api"
 
 
 def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:

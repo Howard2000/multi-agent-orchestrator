@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from orch.config import ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
+from orch.config import PlannerConfig
 from orch.workers import get_worker, merge_env
 
 
@@ -182,6 +183,47 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.workers == {"codex": config.codex}
     assert config.codex.name == "codex" and config.profile("default").worker == "codex"
     assert config.codex.env == {}
+
+
+def test_planner_defaults(data: dict, tmp_path: Path) -> None:
+    planner = parse_config(data, tmp_path / "orch.yaml").planner
+    assert planner == PlannerConfig()
+    assert planner.executable == "claude"
+    assert planner.allowed_tools == ["Read", "Grep", "Glob"]
+    assert (planner.timeout_min, planner.max_turns, planner.max_diff_kb) == (20, 30, 200)
+    assert planner.model is planner.instructions is None
+    assert planner.common_args == [] and planner.env == {}
+
+
+def test_planner_paths_and_env(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PLANNER_EXECUTABLE", "bin/claude.cmd")
+    data["planner"] = {"executable": "${PLANNER_EXECUTABLE}", "model": "sonnet",
+                       "instructions": "rules/planner.md", "allowed_tools": ["Read"],
+                       "env": {"EXAMPLE": "${PLANNER_EXECUTABLE}"}}
+    planner = parse_config(data, tmp_path / "orch.yaml").planner
+    assert Path(planner.executable) == tmp_path / "bin" / "claude.cmd"
+    assert planner.instructions == tmp_path / "rules" / "planner.md"
+    assert planner.model == "sonnet" and planner.allowed_tools == ["Read"]
+    assert planner.env == {"EXAMPLE": "bin/claude.cmd"}
+
+
+@pytest.mark.parametrize("tool", ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit",
+                                  "WebFetch", "WebSearch", "Bash(git *)"])
+def test_planner_forbidden_tools(data: dict, tmp_path: Path, tool: str) -> None:
+    data["planner"] = {"allowed_tools": ["Read", tool]}
+    with pytest.raises(ConfigError, match=r"planner\.allowed_tools.*forbidden"):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("timeout_min", 0), ("timeout_min", True), ("max_turns", -1), ("max_diff_kb", 2.5),
+    ("instructions", []), ("executable", 42), ("model", False), ("env", []),
+    ("common_args", "verbose"), ("allowed_tools", [4]),
+])
+def test_planner_validation(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["planner"] = {field: value}
+    with pytest.raises(ConfigError, match=rf"planner\.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
 
 
 def test_server_tray_settings(data: dict, tmp_path: Path) -> None:

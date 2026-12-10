@@ -14,6 +14,40 @@ def emit(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
+PLANNER_SESSION = "fake-planner-session"
+
+
+def planner_result(mode: str, resume: str | None) -> int:
+    if mode == "slow":
+        time.sleep(60)
+    if mode == "nonzero":
+        return 19
+    if resume is not None:
+        assert resume == PLANNER_SESSION, resume
+    answer = {"title": "Drafted task", "tags": ["planner"], "files_hint": ["answer.txt"],
+              "acceptance": ["Add a test"], "body": "## Background\nUpdate the answer.",
+              "id": "IGNORED", "project": "IGNORED", "base_branch": "ignored",
+              "milestone": "ignored", "depends_on": ["IGNORED"]}
+    if mode == "review-pass":
+        answer = {"verdict": "pass", "comments": "", "notes": "The change covers the requirement."}
+    if mode == "review-changes":
+        answer = {"verdict": "changes_requested", "comments": "Handle the edge case.", "notes": ""}
+    if mode == "empty-title":
+        answer["title"] = ""
+    result = json.dumps(answer)
+    if mode == "invalid-schema":
+        result = '{"title": "missing required fields"}'
+    if mode == "invalid" or (mode == "retry" and resume is None):
+        result = '{"title": }'
+    if mode == "error":
+        result = "Fake planner error"
+    emit({"type": "result", "subtype": "error_during_execution" if mode == "error" else "success",
+          "is_error": mode == "error", "result": result, "session_id": PLANNER_SESSION,
+          "total_cost_usd": 0.0123, "usage": {"input_tokens": 101, "cache_read_input_tokens": 11,
+                                             "cache_creation_input_tokens": 7, "output_tokens": 13}})
+    return 0
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -26,13 +60,18 @@ def main() -> int:
         return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", action="store_true", required=True)
-    parser.add_argument("--output-format", choices=["stream-json"], required=True)
-    parser.add_argument("--verbose", action="store_true", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--permission-mode", required=True)
+    parser.add_argument("--output-format", choices=["json", "stream-json"], required=True)
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--model")
+    parser.add_argument("--permission-mode")
+    parser.add_argument("--max-turns", type=int)
+    parser.add_argument("--allowedTools", nargs="*")
+    parser.add_argument("--disallowedTools", nargs="+")
     parser.add_argument("--resume")
     parser.add_argument("--no-session-persistence", action="store_true")
     args = parser.parse_args()
+    if args.output_format == "stream-json" and not (args.verbose and args.model and args.permission_mode):
+        parser.error("stream-json requires --verbose, --model and --permission-mode")
     prompt = sys.stdin.buffer.read().decode("utf-8")
     log = {"argv": sys.argv[1:], "stdin": prompt, "cwd": str(Path.cwd()), "pid": os.getpid()}
 
@@ -42,6 +81,12 @@ def main() -> int:
 
     save_log()
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+    if args.output_format == "json":
+        if destination := os.environ.get("FAKE_CLAUDE_HISTORY"):
+            with Path(destination).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(log, ensure_ascii=False) + "\n")
+        print("fake planner stderr", file=sys.stderr, flush=True)
+        return planner_result(mode, args.resume)
     session = args.resume or str(uuid.uuid4())
     emit({"type": "system", "subtype": "init", "session_id": session})
     print("fake Claude stderr", file=sys.stderr, flush=True)
