@@ -10,3 +10,6 @@ __pycache__/
 # examples/toy/orch.yaml stays tracked
 /orch.yaml
 /CLAUDE.local.md
+
+# Handoff records contain local paths; keep them local
+/planning/progress/
