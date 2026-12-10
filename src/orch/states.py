@@ -37,7 +37,8 @@ _TARGETS: dict[State, frozenset[State]] = {
     State.CHANGES_REQUESTED: frozenset({State.CODING}),
     State.REVIEW_PASSED: frozenset({State.AWAITING_HUMAN}),
     State.AWAITING_HUMAN: frozenset({State.APPROVED, State.MERGED, State.CHANGES_REQUESTED}),
-    State.APPROVED: frozenset({State.MERGED, State.ABANDONED}),
+    # Automatic integration can conflict or fail verification after the approval commit.
+    State.APPROVED: frozenset({State.MERGED, State.ABANDONED, State.FAILED}),
     State.FAILED: frozenset({State.QUEUED}),  # reopen verifies before another worker turn
 }
 

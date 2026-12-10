@@ -175,6 +175,9 @@ class BuildSpec:
     warning_baseline: str | None = None
 
 
+DEFAULT_PROTECTED_BRANCHES = ("main", "master", "release/*", "hotfix/*")
+
+
 @dataclass
 class Project:
     name: str
@@ -200,6 +203,8 @@ class Project:
     branch_name: str = DEFAULT_BRANCH_NAME
     merge_method: str = "merge-commit"
     delete_branch_after_merge: bool = False
+    protected_branches: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_BRANCHES))
+    integration_prefix: str = "dev/"
 
     def task_branch(self, task_id: str, base: str) -> str:
         return self.branch_name.format(id=task_id, project=self.name, base=base)
@@ -519,7 +524,15 @@ def parse_config(data: dict, source: Path) -> Config:
                              "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests",
                              "worker_temp", "validation", "artifact_paths", "planning_dir",
                              "max_parallel_tasks", "exclusive_tests", "branch_name", "merge_method",
-                             "delete_branch_after_merge"})
+                             "delete_branch_after_merge", "protected_branches", "integration_prefix"})
+        prefix = item.string("integration_prefix", "dev/")
+        if not prefix.endswith("/"):
+            item.fail("integration_prefix", "must end with /")
+        protected = list(DEFAULT_PROTECTED_BRANCHES)
+        if "protected_branches" in item.data:
+            if item.data["protected_branches"] is None:
+                item.fail("protected_branches", "must be a list")
+            protected = item.strings("protected_branches")
         build = None
         if item.data.get("build") is not None:
             b = item.section("build")
@@ -551,6 +564,7 @@ def parse_config(data: dict, source: Path) -> Config:
             item.string("branch_name", DEFAULT_BRANCH_NAME),
             item.choice("merge_method", MERGE_METHODS, "merge-commit"),
             item.boolean("delete_branch_after_merge", False),
+            protected, prefix,
         )
         project = projects[name]
         if re.search(r"[{}]", re.sub(r"\{(?:id|project|base)\}", "", project.branch_name)):

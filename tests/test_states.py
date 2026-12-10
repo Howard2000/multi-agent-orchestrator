@@ -16,7 +16,7 @@ EXPECTED = {
     "changes_requested": "coding",
     "review_passed": "awaiting_human",
     "awaiting_human": "approved merged changes_requested",
-    "approved": "merged abandoned",
+    "approved": "merged abandoned failed",
     "failed": "queued",
     "merged": "",
     "abandoned": "",

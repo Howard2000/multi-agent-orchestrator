@@ -435,6 +435,19 @@ class ApprovalServices:
     sandbox: Callable = sandbox_delete
 
 
+def _rebase_approval(record: TaskRecord, wt: Worktree, base: str, sha: str, patch: Path,
+                     export_patch: Callable, root: Path | None = None) -> str:
+    with _rebase_checkout(wt, record.id, root) as checkout:
+        rebased = rebase_task(checkout, base)
+        if rebased != sha:
+            sha = rebased
+            record.update(commit=sha)
+            patch.unlink(missing_ok=True)
+        if not patch.exists():
+            export_patch(checkout, sha, patch)
+    return sha
+
+
 def _merge_approval(record: TaskRecord, wt: Worktree, base: str, method: str, message: str,
                    sha: str, patch: Path, export_patch: Callable, skipped: list[str],
                    *, rebase_root: Path | None = None) -> str:
@@ -453,14 +466,7 @@ def _merge_approval(record: TaskRecord, wt: Worktree, base: str, method: str, me
     target = check_merge_target(wt.repo, base)
     record.update(merge_dir=str(target))
     if method == "rebase":
-        with _rebase_checkout(wt, record.id, rebase_root) as checkout:
-            rebased = rebase_task(checkout, base)
-            if rebased != sha:
-                sha = rebased
-                record.update(commit=sha)
-                patch.unlink(missing_ok=True)
-            if not patch.exists():
-                export_patch(checkout, sha, patch)
+        sha = _rebase_approval(record, wt, base, sha, patch, export_patch, rebase_root)
     result = merge_into_base(wt.repo, wt.branch, base, message=message,
                              method="ff-only" if method == "rebase" else method)
     record.update(merge_commit=result, merged=True, merged_via=method)
@@ -527,108 +533,117 @@ def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = Fal
             message: str | None = None, by: str, services: ApprovalServices = ApprovalServices()) -> Approved:
     with _changing_queue(config):
         record = _approval_record(store, task_id, mark_merged=mark_merged)
-        project = config.project(record.meta["project"])
-        base = record.meta.get("base_branch", project.base_branch)
-        base_ref = f"refs/heads/{base}"
-        method = project.merge_method
-        commit_message = message or f"{record.id}: {record.meta['title']}"
-        wt = _approval_worktree(project, record)
-        ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
-        diffstat = _diffstat(record, project, wt, ref)
-        exclude = set(record.meta.get("validation_outputs", []))
-        artifacts = record.meta.get("artifact_paths", project.artifact_paths)
-        has_checkout = (wt.path / ".git").exists()
-        sha = record.meta.get("commit")
-        skipped: list[str] = []
-        patch = record.dir / "approved.patch"
-        try:
-            if merge and method == "rebase" and not has_checkout:
-                raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
-            if mark_merged:
-                sha = git(["rev-parse", "--verify", "--end-of-options",
-                           f"{commit or sha or wt.branch}^{{commit}}"], wt.repo).strip()
-                result = git(["rev-parse", base_ref], wt.repo).strip()
-                if not _ancestor(wt.repo, sha, result):
-                    raise WorktreeError(f"{sha}: not an ancestor of {base}")
-                try:
-                    target = str(merge_dir(wt.repo, base))
-                except WorktreeError:
-                    target = None
-                record.update(commit=sha, merged=True, manual=True, merged_via="manual",
-                              merge_commit=result, merge_dir=target, base_branch=base)
-                record.transition(State.MERGED, commit=sha, merged=True, manual=True)
-            else:
-                branch_ref = f"refs/heads/{wt.branch}"
-                if has_checkout and git(["branch", "--show-current"], wt.path).strip() != wt.branch:
-                    raise WorktreeError(f"{wt.path}: expected task branch {wt.branch!r} checked out")
-                if sha and _ancestor(wt.repo, sha, branch_ref):
-                    tip = git(["rev-parse", branch_ref], wt.repo).strip()
-                    if tip != sha:
-                        raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
-                    if has_checkout:
-                        paths = set(changed_files(replace(wt, base_commit=sha)))
-                        paths.update(p for p in git(
-                            ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
-                        ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
-                        extra = [p for p in paths
-                                 if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
-                        if extra:
-                            raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
-                    skipped.append("commit")
-                else:
-                    wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
-                    sha = commit_all(wt, commit_message,
-                                     exclude=exclude, exclude_globs=artifacts)
-                    record.update(commit=sha)
-                if patch.exists():
-                    skipped.append("patch")
-                else:
-                    services.export_patch(wt, sha, patch)
-                record.update(patch=str(patch))
-                if merge:
-                    sha = _merge_approval(record, wt, base, method, commit_message, sha, patch,
-                                          services.export_patch, skipped)
-        except (WorktreeError, StoreError, OSError) as exc:
-            record.events.append("error", reason="approval_failed", message=str(exc))
-            retained = record.meta.get("commit")
-            detail = f"; commit {retained} retained" if retained else ""
-            raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
-        delete_branch = ((merge or mark_merged) and project.delete_branch_after_merge
-                         and wt.branch != base and wt.path.resolve() != wt.repo.resolve())
-        record.update(branch_deleted=False, branch_delete_pending=delete_branch)
-        if not keep_worktree:
-            _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)
-        if not mark_merged:
-            record.update(merged=merge, base_branch=base)
-            record.transition(State.MERGED if merge else State.APPROVED, commit=sha, merged=merge)
-        if merge or mark_merged:
-            record.events.append("merge", by=by, method=record.meta["merged_via"],
-                                 merge_dir=record.meta["merge_dir"], commit=record.meta["merge_commit"],
-                                 base=base, source="manual" if mark_merged else "approve")
-        _finish_branch_cleanup(project, record)
-        deleted = record.meta["branch_deleted"]
+        return _approve_locked(config, record, merge=merge, mark_merged=mark_merged, commit=commit,
+                               keep_worktree=keep_worktree, message=message, by=by, services=services)
+
+
+def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
+                    mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
+                    message: str | None = None, by: str, services: ApprovalServices = ApprovalServices(),
+                    human: bool = True) -> Approved:
+    """Apply approval while the caller holds the queue lock."""
+    project = config.project(record.meta["project"])
+    base = record.meta.get("base_branch", project.base_branch)
+    base_ref = f"refs/heads/{base}"
+    method = project.merge_method
+    commit_message = message or f"{record.id}: {record.meta['title']}"
+    wt = _approval_worktree(project, record)
+    ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
+    diffstat = _diffstat(record, project, wt, ref)
+    exclude = set(record.meta.get("validation_outputs", []))
+    artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+    has_checkout = (wt.path / ".git").exists()
+    sha = record.meta.get("commit")
+    skipped: list[str] = []
+    patch = record.dir / "approved.patch"
+    try:
+        if merge and method == "rebase" and not has_checkout:
+            raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
         if mark_merged:
-            record.events.append("human", action="mark_merged", by=by, commit=sha,
-                                 merge_method=method, branch_deleted=deleted)
-        else:
-            record.events.append("human", action="approve", by=by, commit=sha, merged=merge,
-                                 merge_method=method, branch_deleted=deleted,
-                                 merge_dir=record.meta.get("merge_dir") if merge else None,
-                                 patch=str(patch), skipped=skipped,
-                                 cleanup_pending=record.meta.get("cleanup_pending", False))
-        try:
-            services.note(config, record, diffstat=diffstat)
-        except Exception as exc:
-            message = f"{record.id}: handoff note failed: {exc}"
-            print(f"Warning: {message}", file=sys.stderr)
+            sha = git(["rev-parse", "--verify", "--end-of-options",
+                       f"{commit or sha or wt.branch}^{{commit}}"], wt.repo).strip()
+            result = git(["rev-parse", base_ref], wt.repo).strip()
+            if not _ancestor(wt.repo, sha, result):
+                raise WorktreeError(f"{sha}: not an ancestor of {base}")
             try:
-                record.events.append("error", message=message)
-            except Exception as event_exc:
-                print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+                target = str(merge_dir(wt.repo, base))
+            except WorktreeError:
+                target = None
+            record.update(commit=sha, merged=True, manual=True, merged_via="manual",
+                          merge_commit=result, merge_dir=target, base_branch=base)
+            record.transition(State.MERGED, commit=sha, merged=True, manual=True)
+        else:
+            branch_ref = f"refs/heads/{wt.branch}"
+            if has_checkout and git(["branch", "--show-current"], wt.path).strip() != wt.branch:
+                raise WorktreeError(f"{wt.path}: expected task branch {wt.branch!r} checked out")
+            if sha and _ancestor(wt.repo, sha, branch_ref):
+                tip = git(["rev-parse", branch_ref], wt.repo).strip()
+                if tip != sha:
+                    raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+                if has_checkout:
+                    paths = set(changed_files(replace(wt, base_commit=sha)))
+                    paths.update(p for p in git(
+                        ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
+                    ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
+                    extra = [p for p in paths
+                             if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
+                    if extra:
+                        raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+                skipped.append("commit")
+            else:
+                wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
+                sha = commit_all(wt, commit_message,
+                                 exclude=exclude, exclude_globs=artifacts)
+                record.update(commit=sha)
+            if patch.exists():
+                skipped.append("patch")
+            else:
+                services.export_patch(wt, sha, patch)
+            record.update(patch=str(patch))
+            if merge:
+                sha = _merge_approval(record, wt, base, method, commit_message, sha, patch,
+                                      services.export_patch, skipped)
+    except (WorktreeError, StoreError, OSError) as exc:
+        record.events.append("error", reason="approval_failed", message=str(exc))
+        retained = record.meta.get("commit")
+        detail = f"; commit {retained} retained" if retained else ""
+        raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
+    delete_branch = ((merge or mark_merged) and project.delete_branch_after_merge
+                     and wt.branch != base and wt.path.resolve() != wt.repo.resolve())
+    record.update(branch_deleted=False, branch_delete_pending=delete_branch)
+    if not keep_worktree:
+        _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)
+    if not mark_merged:
+        record.update(merged=merge, base_branch=base)
+        record.transition(State.MERGED if merge else State.APPROVED, commit=sha, merged=merge)
+    if merge or mark_merged:
+        record.events.append("merge", by=by, method=record.meta["merged_via"],
+                             merge_dir=record.meta["merge_dir"], commit=record.meta["merge_commit"],
+                             base=base, source="manual" if mark_merged else "approve")
+    _finish_branch_cleanup(project, record)
+    deleted = record.meta["branch_deleted"]
+    if mark_merged:
+        record.events.append("human", action="mark_merged", by=by, commit=sha,
+                             merge_method=method, branch_deleted=deleted)
+    elif human:
+        record.events.append("human", action="approve", by=by, commit=sha, merged=merge,
+                             merge_method=method, branch_deleted=deleted,
+                             merge_dir=record.meta.get("merge_dir") if merge else None,
+                             patch=str(patch), skipped=skipped,
+                             cleanup_pending=record.meta.get("cleanup_pending", False))
+    try:
+        services.note(config, record, diffstat=diffstat)
+    except Exception as exc:
+        message = f"{record.id}: handoff note failed: {exc}"
+        print(f"Warning: {message}", file=sys.stderr)
         try:
-            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
-        except OSError as exc:
-            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
-        return Approved(task_id, sha, None if mark_merged else str(patch), merge or mark_merged,
-                        record.meta.get("merge_commit"), mark_merged, skipped, method, deleted,
-                        record.meta.get("merge_dir") if merge else None)
+            record.events.append("error", message=message)
+        except Exception as event_exc:
+            print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+    try:
+        (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+    except OSError as exc:
+        raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+    return Approved(record.id, sha, None if mark_merged else str(patch), merge or mark_merged,
+                    record.meta.get("merge_commit"), mark_merged, skipped, method, deleted,
+                    record.meta.get("merge_dir") if merge else None)
