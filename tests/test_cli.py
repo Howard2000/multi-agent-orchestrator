@@ -8,13 +8,14 @@ from typing import Any
 import pytest
 import yaml
 
-from orch import cli, pipeline
+from orch import autopilot, cli, pipeline
 from orch.cli import main
 from orch.config import Config
 from orch.quota import block_worker
 from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
+from test_autopilot import Scenario
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
 from test_planner import history, make_plan, planner_env
 
@@ -26,6 +27,7 @@ def invoke(env: PipelineEnv, *args: str) -> int:
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert main([]) == 0
     output = capsys.readouterr().out
+    assert "autopilot" in output and "_autopilot" not in output
     assert "run" in output and "abort" in output
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
 
@@ -333,3 +335,75 @@ def test_background_driver_and_children_have_no_visible_console(tmp_path: Path) 
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      **background_options()).wait(timeout=60)
     assert json.loads(result.read_text()) == {"driver": False, "child": False}
+
+
+def test_autopilot_cli(pipeline_env: PipelineEnv,
+                       capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    make_plan(env)
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "missing", "--foreground") == 2
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
+    assert "blocked:T1" in capsys.readouterr().out
+    assert invoke(env, "autopilot", "status", "demo", "--json") == 0
+    run, = json.loads(capsys.readouterr().out)
+    assert run["status"] == "stopped" and run["stop_reason"] == "blocked:T1"
+    assert run["review_commands"] == ["git log --oneline main..dev/m1", "git diff --stat main...dev/m1"]
+    assert invoke(env, "autopilot", "status") == 0
+    table = capsys.readouterr().out
+    assert all(term in table for term in ["demo/M1", "dev/m1", "usage", "budgets", "blocked:T1",
+                                          "git diff --stat main...dev/m1"])
+
+    path = env.config.server.data_dir / "autopilot" / "demo" / "m1" / "state.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()))
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
+    assert "already running" in capsys.readouterr().err
+    assert invoke(env, "autopilot", "stop", "demo") == 0
+    assert path.with_name("STOP").is_file()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["status"] == "stopping"
+    data.update(status="running", pid=0)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    capsys.readouterr()
+    assert invoke(env, "autopilot", "status", "--json") == 0
+    dead, = json.loads(capsys.readouterr().out)
+    assert dead["status"] == "dead" and dead["dead"]
+    assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
+    assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "branch_ready"
+    assert not path.with_name("STOP").exists()
+
+
+def test_autopilot_background_arguments(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    make_plan(env)
+    spawned = []
+
+    def fake_spawn(args: list[str], **options: Any) -> SimpleNamespace:
+        spawned.append(args)
+        assert options["stdout"].name.endswith("autopilot.log")
+        assert options["stderr"] is options["stdout"]
+        assert all(options[k] == v for k, v in cli.background_options().items())
+        return SimpleNamespace(pid=os.getpid())
+
+    # Replace only the loop launcher. Git still uses the real subprocess module.
+    monkeypatch.setattr(autopilot, "subprocess", SimpleNamespace(Popen=fake_spawn, DEVNULL=-3))
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 0
+    assert spawned[0][-3:] == ["_autopilot", "demo", "M1"]
+    text = capsys.readouterr().out
+    assert f"pid={os.getpid()}" in text and "branch=dev/m1" in text
+    assert invoke(env, "_autopilot", "demo", "M1") == 1
+    assert autopilot.list_runs(env.config)[0]["stop_reason"] == "blocked:T1"
+
+
+def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    s = Scenario(pipeline_env)
+    monkeypatch.setattr(cli, "_launch_driver", lambda config, record: s.launch(record))
+    monkeypatch.setattr(autopilot.planner, "write_spec", s.planner.write_spec)
+    monkeypatch.setattr(autopilot.planner, "review_task", s.planner.review_task)
+    monkeypatch.setattr(autopilot.integration, "merge_task", s.integration.merge_task)
+    assert invoke(s.env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 0
+    assert "completed" in capsys.readouterr().out
+    assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED

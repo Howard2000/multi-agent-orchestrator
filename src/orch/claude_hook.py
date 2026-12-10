@@ -1,4 +1,4 @@
-"""PreToolUse hook for the human-only approve and merge subcommands.
+"""PreToolUse hook for commands that authorize merges.
 
 `orch approve` (merging a task) is human-only. The deny rules in settings.json match the
 literal command text, so variants such as `uv run --project=... orch approve`,
@@ -13,7 +13,7 @@ import sys
 # Match global options, including a quoted config path, before the subcommand.
 PATTERN = re.compile(
     r"""\borch(?:\.cli|\.exe)?\b["']?(?:\s+--?[\w-]+(?:[= ](?:"[^"]*"|'[^']*'|\S+))?)*"""
-    r"""\s+["']?(?P<action>approve|merge)\b""",
+    r"""\s+["']?(?:(?P<action>approve|merge)\b|autopilot["']?\s+["']?(?P<autopilot>start|resume)\b)""",
     re.IGNORECASE,
 )
 
@@ -27,7 +27,7 @@ def main() -> int:
     if not isinstance(command, str):
         command = json.dumps(command)
     if match := PATTERN.search(command):
-        action = match.group("action").lower()
+        action = (match.group("action") or f"autopilot {match.group('autopilot')}").lower()
         print(f"Blocked: `orch {action}` is human-only. Ask the user to run it themselves.", file=sys.stderr)
         return 2
     return 0

@@ -273,3 +273,19 @@ def test_run_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytes
     assert not thread.is_alive()
     assert icon.stopped.is_set() and icon.run_thread is not None and not icon.run_thread.is_alive()
     assert "orch tray: refresh failed: temporary read error" in capsys.readouterr().err
+
+
+def test_autopilot_notifications(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    tracker = NotificationTracker(path, ["autopilot"])
+    tracker.update([], [])
+    run = dict(project="demo", milestone="M1", status="running", updated="t1", stop_reason=None)
+    assert tracker.update([], [], [run]) == []
+    run.update(status="stopped", updated="t2", stop_reason="blocked:A")
+    assert tracker.update([], [], [run]) == [
+        Notification("Autopilot M1 stopped (blocked:A)", "demo", "autopilot:demo:M1:stopped:t2")]
+    assert NotificationTracker(path, ["autopilot"]).update([], [], [run]) == []
+    run.update(status="completed", updated="t3", stop_reason="completed")
+    assert tracker.update([], [], [run]) == [
+        Notification("Autopilot M1 completed", "demo", "autopilot:demo:M1:completed:t3")]
+    assert NotificationTracker(path, []).update([], [], [run]) == []

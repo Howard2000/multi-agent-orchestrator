@@ -12,7 +12,7 @@ from typing import Any
 
 import psutil
 
-from orch import __version__
+from orch import __version__, autopilot
 from orch.config import Config
 from orch.plan import gantt
 from orch.plan.progress import collect_progress
@@ -362,6 +362,10 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
         agent.update(worker=_worker(record), last_activity=_last_activity(record))
         agents.append(agent)
     return agents
+
+
+def autopilot_runs(config: Config) -> list[dict[str, Any]]:
+    return autopilot.list_runs(config, include_events=True)
 
 
 def slots(config: Config, store: TaskStore) -> dict[str, Any]:

@@ -261,6 +261,8 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
             parts = path.strip("/").split("/")
             if path == "/api/config":
                 self.respond(200, api.get_config(config))
+            elif path == "/api/autopilot":
+                self.respond(200, api.autopilot_runs(config))
             elif path == "/api/tasks":
                 self.respond(200, api.list_tasks(config, store))
             elif path == "/api/agents":
