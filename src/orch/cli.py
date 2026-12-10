@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, ops
+from orch import __version__, ops, planner
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
@@ -31,7 +31,7 @@ from orch.pipeline import RunOptions, drive_task, run_task
 from orch.plan.handoff import render_briefing, write_task_note
 from orch.plan.gantt import gantt_rows, to_csv, to_json, to_mermaid
 from orch.plan.importer import import_csv
-from orch.plan.model import PlanError
+from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
 from orch.quota import clear_worker, worker_blocks
@@ -95,15 +95,22 @@ def _task_diff(config: Config, record: TaskRecord, *, stat: bool = False) -> str
                 artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
 
 
-def _submitted(result: ops.Submitted, as_json: bool) -> None:
+def _submission_fields(result: ops.Submitted) -> dict:
     fields = {"id": result.id, "state": result.state, "pid": result.pid}
     if result.waiting:
         fields.update(waiting=True, busy=result.busy, limit=result.limit)
-        detail = f"waiting for a worker slot, {result.busy}/{result.limit} busy"
     else:
         fields["log"] = result.log
-        detail = f"pid {result.pid}"
-    print(_json(fields) if as_json else f"{result.id}: {result.state} ({detail})")
+    return fields
+
+
+def _submitted(result: ops.Submitted, as_json: bool) -> None:
+    if as_json:
+        print(_json(_submission_fields(result)))
+    else:
+        detail = (f"waiting for a worker slot, {result.busy}/{result.limit} busy"
+                  if result.waiting else f"pid {result.pid}")
+        print(f"{result.id}: {result.state} ({detail})")
 
 
 def _wait(config: Config, store: TaskStore, task_id: str, until: str, timeout: float | None,
@@ -160,69 +167,84 @@ def _wait(config: Config, store: TaskStore, task_id: str, until: str, timeout: f
         return code
 
 
-def _review(config: Config, record: TaskRecord, args: argparse.Namespace) -> int:
-    if record.state != State.AWAITING_REVIEW:
-        raise StoreError(f"{record.id}: cannot review state {record.state.value}")
-    # awaiting_review is visible before the driver's report/final cleanup finishes.
-    # Wait for that writer to release the record before recording the verdict.
-    deadline = time.monotonic() + 10
-    while record.meta.get("pid") and psutil.pid_exists(record.meta["pid"]):
-        if time.monotonic() >= deadline:
-            raise StoreError(f"{record.id}: driver pid {record.meta['pid']} is still finishing")
-        time.sleep(0.05)
-        record = TaskStore(config.server.data_dir).load(record.id)
-    if record.state != State.AWAITING_REVIEW:
-        raise StoreError(f"{record.id}: cannot review state {record.state.value}")
-    notes = None
-    if args.notes is not None:
+def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Namespace) -> int:
+    def read_review_text(path: Path | None, label: str) -> str | None:
+        if path is None:
+            return None
         try:
-            notes = args.notes.read_text(encoding="utf-8-sig")
+            text = path.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeError) as exc:
-            raise StoreError(f"{args.notes}: {exc}") from exc
-        if not notes.strip():
-            raise StoreError(f"{args.notes}: planner notes must be non-empty")
+            raise StoreError(f"{path}: {exc}") from exc
+        if not text.strip():
+            raise StoreError(f"{path}: {label} must be non-empty")
+        return text
 
-    def save_notes() -> dict[str, int]:
-        if notes is None:
-            return {}
-        destination = record.dir / "planner_notes.md"
-        try:
-            destination.write_text(notes, encoding="utf-8")
-        except OSError as exc:
-            raise StoreError(f"{destination}: {exc}") from exc
-        return {"notes_chars": len(notes)}
+    result = ops.review(
+        config, store, task_id, verdict="pass" if args.pass_review else "changes_requested",
+        notes=read_review_text(args.notes, "planner notes"),
+        comments=read_review_text(args.request_changes, "review comments"), by=args.by,
+        launch=lambda candidate: _launch_driver(config, candidate),
+    )
+    if isinstance(result, ops.Submitted):
+        _submitted(result, args.json)
+    else:
+        print(_json({"id": result.id, "state": result.state.value}) if args.json else
+              f"{result.id}: {result.state.value}")
+    return 0
 
-    if args.pass_review:
-        record.events.append("review", round=record.round, by=args.by, verdict="pass", **save_notes())
-        record.transition(State.REVIEW_PASSED)
-        record.transition(State.AWAITING_HUMAN)
-        try:
-            (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
-        except OSError as exc:
-            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
-        print(_json({"id": record.id, "state": record.state.value}) if args.json else
-              f"{record.id}: {record.state.value}")
+
+def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
+    if args.planner_command == "review":
+        review = planner.review_task(config, store, args.id)
+        applied = None
+        if args.apply:
+            applied = planner.apply_review(config, store, args.id, review,
+                                           launch=lambda candidate: _launch_driver(config, candidate))
+        if args.json:
+            output = asdict(review)
+            if isinstance(applied, ops.Submitted):
+                output["applied"] = _submission_fields(applied)
+            elif applied is not None:
+                output["applied"] = {"id": applied.id, "state": applied.state.value}
+            print(_json(output))
+        else:
+            print(review.verdict)
+            if review.comments:
+                print(f"Comments:\n{review.comments}")
+            if review.notes:
+                print(f"Notes:\n{review.notes}")
+            print(f"Usage: {_json(asdict(review.usage))}")
+            if isinstance(applied, ops.Submitted):
+                _submitted(applied, False)
+            elif applied is not None:
+                print(f"{applied.id}: {applied.state.value}")
         return 0
-    cycle = record.meta.get("review_rounds", 0) + 1
-    if cycle > config.limits.max_review_rounds:
-        raise StoreError(f"{record.id}: max_review_rounds ({config.limits.max_review_rounds}) would be exceeded")
-    try:
-        comments = args.request_changes.read_text(encoding="utf-8-sig")
-        if not comments.strip():
-            raise StoreError(f"{args.request_changes}: review comments must be non-empty")
-        destination = record.dir / "reviews" / f"r{cycle}.md"
-        destination.parent.mkdir(exist_ok=True)
-        destination.write_text(comments, encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise StoreError(f"{args.request_changes}: {exc}") from exc
-    notes_fields = save_notes()
-    record.update(review_rounds=cycle, review_comments_path=str(destination))
-    record.events.append("review", round=record.round, by=args.by, verdict="changes_requested",
-                         comments_path=str(destination), comments_chars=len(comments), **notes_fields)
-    record.transition(State.CHANGES_REQUESTED, comments_path=str(destination))
-    result = ops.schedule_submission(config, TaskStore(config.server.data_dir), record,
-                                     launch=lambda candidate: _launch_driver(config, candidate))
-    _submitted(result, args.json)
+
+    destination = planner.spec_path(config, args.project, args.id)
+    project = config.project(args.project)
+    plan = load_plan(project.plan_path)
+    entry = next((entry for entry in plan.items if entry.id == args.id), None)
+    title = args.title if args.title is not None else entry.title if entry else None
+    if not title or not title.strip():
+        raise planner.PlannerError(f"{args.id}: specify --title or add a title in {project.plan_path}")
+    if args.write and not args.force and destination.exists():
+        raise planner.PlannerError(f"{destination}: already exists (use --force to overwrite)")
+    milestone = args.milestone if args.milestone is not None else entry.milestone if entry else None
+    depends_on = (args.depends_on if args.depends_on is not None else entry.depends_on if entry else [])
+    draft = planner.write_spec(config, args.project, args.id, title=title, milestone=milestone,
+                               depends_on=depends_on, base_branch=args.base, goal=args.goal)
+    if args.write:
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("w" if args.force else "x", encoding="utf-8") as stream:
+                stream.write(draft.text)
+        except FileExistsError as exc:
+            raise planner.PlannerError(f"{destination}: already exists (use --force to overwrite)") from exc
+        except OSError as exc:
+            raise planner.PlannerError(f"{destination}: {exc}") from exc
+        print(destination)
+    else:
+        print(draft.text, end="")
     return 0
 
 
@@ -669,6 +691,22 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
     review.add_argument("--notes", type=Path)
+    planner_parser = commands.add_parser("planner", help="Draft a spec or review a task")
+    planner_jobs = planner_parser.add_subparsers(dest="planner_command", required=True)
+    planner_spec = planner_jobs.add_parser("spec", help="Draft one task specification")
+    planner_spec.add_argument("project")
+    planner_spec.add_argument("id", metavar="task-id")
+    planner_spec.add_argument("--title")
+    planner_spec.add_argument("--milestone")
+    planner_spec.add_argument("--depends-on", action="extend", nargs="+", metavar="ID")
+    planner_spec.add_argument("--base")
+    planner_spec.add_argument("--goal")
+    planner_spec.add_argument("--write", action="store_true")
+    planner_spec.add_argument("--force", action="store_true")
+    planner_review = planner_jobs.add_parser("review", help="Review one task")
+    planner_review.add_argument("id")
+    planner_review.add_argument("--apply", action="store_true")
+    planner_review.add_argument("--json", action="store_true")
     approve = commands.add_parser("approve", help="Human approval: commit and optionally merge")
     approve.add_argument("id")
     approve.add_argument("--merge", action="store_true")
@@ -833,6 +871,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("No worker quota blocks.")
             return 0
         store = (_ConsoleStore if args.command == "run" else TaskStore)(config.server.data_dir)
+        if args.command == "planner":
+            return _planner_command(config, store, args)
         if args.command in {"progress", "handoff"}:
             progress = collect_progress(config, args.project)
             if args.command == "handoff":
@@ -963,9 +1003,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "clean":
             with ops._changing_queue(config):
                 return _clean(config, store.load(args.id), args)
-        record = store.load(args.id)
         if args.command == "review":
-            return _review(config, record, args)
+            return _review(config, store, args.id, args)
+        record = store.load(args.id)
         if args.command == "report":
             print(ops.task_report(record), end="")
             if notes := record.events.read({"handoff"}):
@@ -976,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 1
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError) as exc:
+            PlanError, SchedulerError, ops.OpsError, planner.PlannerError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

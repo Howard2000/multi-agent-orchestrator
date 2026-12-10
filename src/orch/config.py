@@ -12,6 +12,8 @@ EFFORTS = ("low", "medium", "high", "xhigh")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 MERGE_METHODS = ("merge-commit", "squash", "rebase", "ff-only")
 DEFAULT_BRANCH_NAME = "orch/{id}"
+PLANNER_DISALLOWED_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit",
+                            "WebFetch", "WebSearch")
 
 
 def planning_tasks_dir(planning_dir: Path, project: str) -> Path:
@@ -102,6 +104,19 @@ class ClaudeCodeConfig:
     common_args: list[str]
     permission_mode: str = "acceptEdits"
     encoding: str = "utf-8"
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    executable: str = "claude"
+    model: str | None = None
+    common_args: list[str] = field(default_factory=list)
+    allowed_tools: list[str] = field(default_factory=lambda: ["Read", "Grep", "Glob"])
+    timeout_min: int = 20
+    max_turns: int = 30
+    max_diff_kb: int = 200
+    instructions: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
 
 
@@ -212,6 +227,7 @@ class Config:
     routing: Routing
     limits: Limits
     projects: dict[str, Project]
+    planner: PlannerConfig = field(default_factory=PlannerConfig)
 
     @property
     def codex(self) -> CodexConfig | ClaudeCodeConfig:
@@ -352,7 +368,8 @@ def parse_config(data: dict, source: Path) -> Config:
     """Resolve Path fields from source; default routing prefers 'default', then first profile."""
     source = Path(source).expanduser()
     root = _Reader(data, source)
-    root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set", "routing", "limits", "projects"})
+    root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set",
+                         "routing", "limits", "projects", "planner"})
     if type(data.get("version")) is not int or data["version"] != 1:
         root.fail("version", "must be 1")
 
@@ -364,6 +381,34 @@ def parse_config(data: dict, source: Path) -> Config:
             s.fail("notify", f"contains an unknown notification kind {kind!r}")
     server = ServerConfig(s.string("host", "127.0.0.1"), s.integer("port", 8765),
                           s.path("data_dir", "~/.orch"), tray=s.boolean("tray", True), notify=notify)
+    planner_reader = root.section("planner")
+    defaults = PlannerConfig()
+    planner_reader.reject_unknown(set(vars(defaults)))
+    for key in ("common_args", "allowed_tools"):
+        if key in planner_reader.data and not isinstance(planner_reader.data[key], list):
+            planner_reader.fail(key, "must be a list")
+    if "env" in planner_reader.data and not isinstance(planner_reader.data["env"], dict):
+        planner_reader.fail("env", "must be a mapping")
+    tools = (planner_reader.strings("allowed_tools") if "allowed_tools" in planner_reader.data
+             else defaults.allowed_tools)
+    for tool in tools:
+        name = re.split(r"[(\s]", tool.strip(), maxsplit=1)[0].casefold()
+        if not name or tool.lstrip().startswith("-"):
+            planner_reader.fail("allowed_tools", f"invalid tool name {tool!r}")
+        if name in {tool.casefold() for tool in PLANNER_DISALLOWED_TOOLS}:
+            planner_reader.fail("allowed_tools", f"contains forbidden tool {tool!r}")
+    planner = PlannerConfig(
+        executable=str(planner_reader.path("executable", defaults.executable, wrapper=True)),
+        model=(planner_reader.string("model") if planner_reader.data.get("model") is not None else None),
+        common_args=planner_reader.strings("common_args"),
+        allowed_tools=tools,
+        timeout_min=planner_reader.integer("timeout_min", defaults.timeout_min),
+        max_turns=planner_reader.integer("max_turns", defaults.max_turns),
+        max_diff_kb=planner_reader.integer("max_diff_kb", defaults.max_diff_kb),
+        instructions=(planner_reader.path("instructions")
+                      if planner_reader.data.get("instructions") is not None else None),
+        env=planner_reader.environment("env"),
+    )
     w = root.section("workers")
     if "codex" in data and "codex" in w.data:
         root.fail("workers.codex", "cannot be combined with the legacy codex section")
@@ -517,7 +562,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 or any(not part or part.startswith(".") or part.endswith(".lock")
                        for part in branch.split("/"))):
             item.fail("branch_name", f"renders an invalid Git branch name: {branch!r}")
-    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects)
+    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects, planner)
 
 
 def resolve_profile(config: Config, tags: list[str], explicit: str | None = None) -> Profile:

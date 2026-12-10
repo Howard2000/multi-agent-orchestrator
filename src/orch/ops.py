@@ -210,6 +210,68 @@ def abort(config: Config, store: TaskStore, task_id: str, *, by: str) -> Aborted
         return Aborted(record.id, record.state.value, requested)
 
 
+def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
+           comments: str | None = None, notes: str | None = None, by: str,
+           launch: Launch | None = None) -> TaskRecord | Submitted:
+    """Record a review and optionally schedule a requested revision immediately."""
+    record = _load(store, task_id)
+    if record.state != State.AWAITING_REVIEW:
+        raise StoreError(f"{record.id}: cannot review state {record.state.value}")
+    # The driver publishes awaiting_review before writing the report and releasing ownership.
+    deadline = time.monotonic() + 10
+    while record.meta.get("pid") and psutil.pid_exists(record.meta["pid"]):
+        if time.monotonic() >= deadline:
+            raise StoreError(f"{record.id}: driver pid {record.meta['pid']} is still finishing")
+        time.sleep(0.05)
+        record = store.load(task_id)
+
+    with _changing_queue(config):
+        record = store.load(task_id)
+        if record.state != State.AWAITING_REVIEW:
+            raise StoreError(f"{record.id}: cannot review state {record.state.value}")
+        if verdict not in {"pass", "changes_requested"}:
+            raise StoreError(f"{record.id}: invalid review verdict {verdict!r}")
+        notes_fields = {}
+        if notes is not None:
+            if not notes.strip():
+                raise StoreError(f"{record.id}: planner notes must be non-empty")
+            notes_fields["notes_chars"] = len(notes)
+
+        def save_text(destination: Path, text: str) -> None:
+            try:
+                destination.parent.mkdir(exist_ok=True)
+                destination.write_text(text, encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise StoreError(f"{destination}: {exc}") from exc
+
+        if verdict == "pass":
+            if notes is not None:
+                save_text(record.dir / "planner_notes.md", notes)
+            record.events.append("review", round=record.round, by=by, verdict=verdict, **notes_fields)
+            record.transition(State.REVIEW_PASSED)
+            record.transition(State.AWAITING_HUMAN)
+            save_text(record.dir / "report.md", task_report(record))
+            return record
+
+        cycle = record.meta.get("review_rounds", 0) + 1
+        if cycle > config.limits.max_review_rounds:
+            raise StoreError(f"{record.id}: max_review_rounds ({config.limits.max_review_rounds}) would be exceeded")
+        if comments is None or not comments.strip():
+            raise StoreError(f"{record.id}: review comments must be non-empty")
+        destination = record.dir / "reviews" / f"r{cycle}.md"
+        save_text(destination, comments)
+        if notes is not None:
+            save_text(record.dir / "planner_notes.md", notes)
+        record.update(review_rounds=cycle, review_comments_path=str(destination))
+        record.events.append("review", round=record.round, by=by, verdict=verdict,
+                             comments_path=str(destination), comments_chars=len(comments), **notes_fields)
+        record.transition(State.CHANGES_REQUESTED, comments_path=str(destination))
+
+    if launch is not None:
+        return schedule_submission(config, store, record, launch=launch)
+    return record
+
+
 def task_report(record: TaskRecord) -> str:
     report = build_report(record)
     if record.state in {State.APPROVED, State.MERGED} and record.meta.get("cleanup_pending"):

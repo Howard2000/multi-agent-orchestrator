@@ -6,13 +6,17 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
-from orch import pipeline
+from orch import cli, pipeline
 from orch.cli import main
+from orch.config import Config
 from orch.quota import block_worker
 from orch.states import State
+from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
+from test_planner import history, make_plan, planner_env
 
 
 def invoke(env: PipelineEnv, *args: str) -> int:
@@ -24,6 +28,99 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     output = capsys.readouterr().out
     assert "run" in output and "abort" in output
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
+
+
+def test_planner_spec_cli(planner_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = planner_env
+    make_plan(env)
+    destination = env.config.project("demo").tasks_dir / "T2.md"
+    assert invoke(env, "planner", "spec", "demo", "T2", "--base", "dev/M1") == 0
+    printed = capsys.readouterr().out
+    assert "milestone: M1" in printed and "base_branch: dev/M1" in printed
+    assert not destination.exists()
+
+    assert invoke(env, "planner", "spec", "demo", "T2", "--write") == 0
+    assert capsys.readouterr().out.strip() == str(destination)
+    spec = parse_task(destination)
+    assert spec.milestone == "M1" and spec.depends_on == ["T1"]
+    assert '"title": "Plan title"' in history(env)[-1]["stdin"]
+    assert invoke(env, "planner", "spec", "demo", "T2", "--write") == 2
+    assert "already exists" in capsys.readouterr().err
+    assert len(history(env)) == 2
+
+    assert invoke(env, "planner", "spec", "demo", "T2", "--write", "--force",
+                  "--title", "Overridden title", "--milestone", "M2",
+                  "--depends-on", "T3", "T4", "--base", "dev/M2") == 0
+    capsys.readouterr()
+    assert "Overridden title" in history(env)[-1]["stdin"]
+    spec = parse_task(destination)
+    assert (spec.milestone, spec.depends_on, spec.base_branch) == ("M2", ["T3", "T4"], "dev/M2")
+    assert invoke(env, "planner", "spec", "demo", "T9") == 2
+    assert "--title" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_planner_review_cli_apply(planner_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                  as_json: bool) -> None:
+    env = planner_env
+    config = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    config["planner"]["env"]["FAKE_CLAUDE_MODE"] = "review-pass"
+    env.config.path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    record = env.run()
+    assert invoke(env, "planner", "review", record.id, "--json") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verdict"] == "pass" and result["usage"]["tokens_in"] == 108
+    assert "applied" not in result
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
+
+    flags = ["--json"] if as_json else []
+    assert invoke(env, "planner", "review", record.id, "--apply", *flags) == 0
+    out = capsys.readouterr().out
+    notes = "The change covers the requirement."
+    if as_json:
+        result = json.loads(out)
+        assert set(result) == {"verdict", "comments", "notes", "usage", "applied"}
+        assert result["notes"] == notes
+        assert result["applied"] == {"id": record.id, "state": "awaiting_human"}
+    else:
+        assert out.startswith(f"pass\nNotes:\n{notes}\nUsage:")
+        assert out.splitlines()[-1] == f"{record.id}: awaiting_human"
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    review, = record.events.read({"review"})
+    assert review["by"] == "planner"
+    assert (record.dir / "planner_notes.md").read_text(encoding="utf-8") == notes
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_planner_review_cli_apply_launches_rework(planner_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                                 capsys: pytest.CaptureFixture[str], as_json: bool) -> None:
+    env = planner_env
+    config = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    config["planner"]["env"]["FAKE_CLAUDE_MODE"] = "review-changes"
+    env.config.path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    record = env.run()
+    launched: list[str] = []
+
+    def launch(config: Config, candidate: TaskRecord) -> int:
+        assert candidate.state == State.CHANGES_REQUESTED
+        launched.append(candidate.id)
+        return 123
+
+    monkeypatch.setattr(cli, "_launch_driver", launch)
+    flags = ["--json"] if as_json else []
+    assert invoke(env, "planner", "review", record.id, "--apply", *flags) == 0
+    assert launched == [record.id]
+    out = capsys.readouterr().out
+    if as_json:
+        result = json.loads(out)
+        assert set(result) == {"verdict", "comments", "notes", "usage", "applied"}
+        assert result["verdict"] == "changes_requested"
+        assert result["comments"] == "Handle the edge case."
+        assert result["applied"] == {"id": record.id, "state": "changes_requested", "pid": 123,
+                                     "log": str(record.dir / "driver.log")}
+    else:
+        assert out.startswith("changes_requested\nComments:\nHandle the edge case.\nUsage:")
+        assert out.splitlines()[-1] == f"{record.id}: changes_requested (pid 123)"
 
 
 def test_quota_listing_clear_and_status(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
