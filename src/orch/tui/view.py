@@ -8,8 +8,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
+from orch.attention import light_group, needs_me
 from orch.config import Config
-from orch.scheduler import RUNNING_STATES, WAITING_STATES
 from orch.states import State
 from orch.tui.data import Row
 
@@ -31,31 +31,6 @@ LIGHTS = {
     "waiting": ("◐", "blue"), "draft": ("○", "grey50"), "merged": ("✓", "dim green"),
     "approved": ("◇", "cyan"), "abandoned": ("–", "dim grey50"),
 }
-
-
-def needs_me(task: Row) -> bool:
-    # A finished task's historical alerts (e.g. it once went over budget) need no action.
-    if task["state"] in {State.APPROVED, State.MERGED, State.ABANDONED}:
-        return False
-    return (task["state"] in {State.AWAITING_HUMAN, State.AWAITING_REVIEW}
-            or bool(task.get("driver_dead") or task.get("over_budget") or task.get("audit_warnings"))
-            or bool({"audit", "budget", "over_budget", "audit_warning", "driver_dead",
-                     "needs_human"}.intersection(task.get("alerts", []))))
-
-
-def light_group(task: Row) -> str:
-    state = task["state"]
-    if state == State.FAILED or (state in RUNNING_STATES and (
-            task.get("driver_dead") or task.get("driver_alive") is False
-            or "driver_dead" in task.get("alerts", []))):
-        return "failed"
-    if needs_me(task):
-        return "needs me"
-    if state in RUNNING_STATES:
-        return "running"
-    if state in WAITING_STATES or state == State.REVIEW_PASSED:
-        return "waiting"
-    return state
 
 
 def spinner_frame(frame: int, animation: bool = True, state: str | None = None) -> str:

@@ -58,11 +58,16 @@ class Profile:
     worker: str = "codex"
 
 
+_NOTIFICATION_KINDS = ("awaiting_review", "awaiting_human", "failed", "driver_dead", "quota")
+
+
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     data_dir: Path = field(default_factory=lambda: Path("~/.orch").expanduser())
+    tray: bool = True
+    notify: list[str] = field(default_factory=lambda: list(_NOTIFICATION_KINDS))
 
 
 _DEFAULT_UNAVAILABLE_PATTERNS = ("at capacity", r"Reconnecting\.\.\. \d+/\d+")
@@ -352,9 +357,13 @@ def parse_config(data: dict, source: Path) -> Config:
         root.fail("version", "must be 1")
 
     s = root.section("server")
-    s.reject_unknown({"host", "port", "data_dir"})
+    s.reject_unknown({"host", "port", "data_dir", "tray", "notify"})
+    notify = s.strings("notify") if "notify" in s.data else list(_NOTIFICATION_KINDS)
+    for kind in notify:
+        if kind not in _NOTIFICATION_KINDS:
+            s.fail("notify", f"contains an unknown notification kind {kind!r}")
     server = ServerConfig(s.string("host", "127.0.0.1"), s.integer("port", 8765),
-                          s.path("data_dir", "~/.orch"))
+                          s.path("data_dir", "~/.orch"), tray=s.boolean("tray", True), notify=notify)
     w = root.section("workers")
     if "codex" in data and "codex" in w.data:
         root.fail("workers.codex", "cannot be combined with the legacy codex section")

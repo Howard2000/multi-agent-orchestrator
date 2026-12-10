@@ -150,6 +150,8 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.server.host == "127.0.0.1"
     assert config.server.port == 8765
     assert config.server.data_dir == tmp_path / ".orch"
+    assert config.server.tray is True
+    assert config.server.notify == ["awaiting_review", "awaiting_human", "failed", "driver_dead", "quota"]
     assert config.codex.wrapper == tmp_path / "bin/codex.cmd"
     assert config.codex.common_args == []
     assert config.codex.prompt_via_stdin
@@ -180,6 +182,22 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.workers == {"codex": config.codex}
     assert config.codex.name == "codex" and config.profile("default").worker == "codex"
     assert config.codex.env == {}
+
+
+def test_server_tray_settings(data: dict, tmp_path: Path) -> None:
+    data["server"] = {"tray": False, "notify": []}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    assert config.server.tray is False
+    assert config.server.notify == []
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("notify", ["quota", "unknown"]), ("notify", "quota"), ("notify", [1]), ("tray", "false"),
+])
+def test_server_tray_validation(data: dict, tmp_path: Path, field: str, value: Any) -> None:
+    data["server"] = {field: value}
+    with pytest.raises(ConfigError, match=rf"server\.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
 
 
 @pytest.mark.parametrize("kind", ["codex", "claude-code", "legacy"])
