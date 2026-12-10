@@ -36,13 +36,22 @@ def test_quoted_merge() -> None:
     "cat specs/M3-02-approve.md",
     "git merge orch/T-1",
     "orch status merge",
+    "uv run orch --config config.yaml autopilot status demo --json",
+    "python -m orch.cli autopilot stop demo",
+    "orch _autopilot demo M1",
+    "orch autopilot status start",
 ])
 def test_allowed(command):
     assert not hook.PATTERN.search(command)
 
 
-@pytest.mark.parametrize("command, expected", [("orch approve T-1", 2), ("orch merge T-1", 2), ("orch status", 0)])
-def test_packaged_hook_subprocess(command: str, expected: int) -> None:
+@pytest.mark.parametrize("command, blocked", [
+    ("orch approve T-1", "approve"), ("orch merge T-1", "merge"), ("orch status", None),
+    ('uv run --project x orch --config "a b" autopilot start p --goal M', "autopilot start"),
+    ("python -m orch.cli autopilot resume p --goal M", "autopilot resume"),
+    ('"D:/orch tool/orch.exe" --config=a "Autopilot"  "START" p', "autopilot start"),
+])
+def test_packaged_hook_subprocess(command: str, blocked: str | None) -> None:
     import json
     import subprocess
     import sys
@@ -52,7 +61,7 @@ def test_packaged_hook_subprocess(command: str, expected: int) -> None:
         input=json.dumps({"tool_input": {"command": command}}),
         capture_output=True, text=True, encoding="utf-8", check=False,
     )
-    assert result.returncode == expected
-    assert ("human-only" in result.stderr) == (expected == 2)
-    if expected == 2:
-        assert f"`orch {command.split()[1]}` is human-only" in result.stderr
+    assert result.returncode == (2 if blocked else 0)
+    assert ("human-only" in result.stderr) == bool(blocked)
+    if blocked:
+        assert f"`orch {blocked}` is human-only" in result.stderr

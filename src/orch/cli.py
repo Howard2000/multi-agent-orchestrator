@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, ops, planner
+from orch import __version__, autopilot, integration, ops, planner
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
@@ -190,6 +190,45 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
     else:
         print(_json({"id": result.id, "state": result.state.value}) if args.json else
               f"{result.id}: {result.state.value}")
+    return 0
+
+
+def _autopilot_command(config: Config, args: argparse.Namespace) -> int:
+    action = args.autopilot_command
+    if action == "stop":
+        directory = autopilot.stop(config, args.project)
+        print(f"Stop requested for {directory}")
+        return 0
+    if action == "status":
+        runs = autopilot.list_runs(config, args.project)
+        for run in runs:
+            if run["dead"]:
+                run["status"] = "dead"
+            if run["status"] in {"stopped", "completed"}:
+                base = run.get("base_branch") or config.project(run["project"]).base_branch
+                branch = run["branch"]
+                run["review_commands"] = [f"git log --oneline {base}..{branch}",
+                                          f"git diff --stat {base}...{branch}"]
+        if args.json:
+            print(_json(runs))
+        elif not runs:
+            print("No autopilot runs.")
+        else:
+            for run in runs:
+                print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}")
+                print(f"  current task: {run['current_task'] or '-'}  stop reason: {run['stop_reason'] or '-'}")
+                for group in ("counters", "usage", "budgets"):
+                    print(f"  {group}: " + ", ".join(f"{k}={v}" for k, v in run[group].items()))
+                for command in run.get("review_commands", []):
+                    print(f"  {command}")
+        return 0
+    if args.foreground:
+        state = autopilot.run(config, args.project, args.goal, mode=action,
+                              launch=lambda record: _launch_driver(config, record))
+        print(f"{state.project}/{state.milestone}  {state.branch}  {state.status}  {state.stop_reason}")
+        return 0 if state.status == "completed" else 1
+    directory, state = autopilot.launch_background(config, args.project, args.goal, resume=action == "resume")
+    print(f"{directory}  branch={state.branch}  pid={state.pid}")
     return 0
 
 
@@ -691,6 +730,17 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
     review.add_argument("--notes", type=Path)
+    auto_parser = commands.add_parser("autopilot", help="Work through a milestone on its integration branch")
+    auto_commands = auto_parser.add_subparsers(dest="autopilot_command", required=True)
+    for action in ("start", "resume"):
+        command = auto_commands.add_parser(action)
+        command.add_argument("project")
+        command.add_argument("--goal", required=True, metavar="MILESTONE")
+        command.add_argument("--foreground", action="store_true")
+    auto_commands.add_parser("stop").add_argument("project")
+    auto_status = auto_commands.add_parser("status")
+    auto_status.add_argument("project", nargs="?")
+    auto_status.add_argument("--json", action="store_true")
     planner_parser = commands.add_parser("planner", help="Draft a spec or review a task")
     planner_jobs = planner_parser.add_subparsers(dest="planner_command", required=True)
     planner_spec = planner_jobs.add_parser("spec", help="Draft one task specification")
@@ -726,6 +776,9 @@ def main(argv: list[str] | None = None) -> int:
     clean.add_argument("--delete-branch", action="store_true")
     # No help entry, and omit the internal command from the choices metavar.
     commands.metavar = "{" + ",".join(commands.choices) + "}"
+    internal_auto = commands.add_parser("_autopilot")
+    internal_auto.add_argument("project")
+    internal_auto.add_argument("milestone")
     commands.add_parser("_drive").add_argument("id")
     args = parser.parse_args(argv)
     if args.command == "approve":
@@ -871,6 +924,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("No worker quota blocks.")
             return 0
         store = (_ConsoleStore if args.command == "run" else TaskStore)(config.server.data_dir)
+        if args.command in {"autopilot", "_autopilot"}:
+            try:
+                if args.command == "autopilot":
+                    return _autopilot_command(config, args)
+                state = autopilot.run(config, args.project, args.milestone, mode="handoff")
+                return 0 if state.status == "completed" else 1
+            except OSError as exc:
+                raise autopilot.AutopilotError(str(exc)) from exc
         if args.command == "planner":
             return _planner_command(config, store, args)
         if args.command in {"progress", "handoff"}:
@@ -1016,7 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 1
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError, planner.PlannerError) as exc:
+            PlanError, SchedulerError, ops.OpsError, planner.PlannerError, autopilot.AutopilotError,
+            integration.IntegrationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

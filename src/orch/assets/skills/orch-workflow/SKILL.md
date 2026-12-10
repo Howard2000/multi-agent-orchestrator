@@ -48,7 +48,7 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
 4. **审查**：`orch report <id>`（轮次、编译/测试、审计、Codex 报告）和 `orch diff <id>`（已排除编译产物）。自己读 diff 判断逻辑是否正确；测试通过不等于功能正确。
    - 有问题：把意见**一次写全**到一个 md 文件，`orch review <id> --request-changes <文件>`，然后回到第 3 步。
    - 没问题：先把**决策与原因**写到一个 md 文件（为什么这样改、考虑过并放弃的方案、遗留问题/后续任务），再 `orch review <id> --pass --notes <文件>`（→ `awaiting_human`），向用户汇报改了什么、为什么、还有什么风险。这份记录会进入合入时生成的交接文件，是后来者理解这次改动的主要依据，不要省略。
-5. **批准与合入只能由用户本人执行。** 你不能也不要尝试运行这两个子命令。汇报时告诉用户下一步：
+5. **批准与合入只能由用户本人执行。** 你不能也不要尝试运行这两个子命令。`orch autopilot start` 和 `orch autopilot resume` 也只能由用户本人执行，Claude 可以运行 `orch autopilot status` 和 `orch autopilot stop`。汇报时告诉用户下一步：
    - 在终端运行 `orch` 的 approve 子命令（加 `--merge` 一步合入），或在 `orch tui` 里选中任务按 `a`（合并目标就绪时默认勾选合并）。
    - 合并在 base 分支**当前检出的目录**里进行：base 检出在另一个 git worktree 时就在那里合；`orch report <id>` 的 "Merge target" 一行写明目录。目录不在 base 分支上或有未提交改动时会拒绝，请用户先处理。
    - 你写的命令和 commit 信息里不要出现 "orch" 紧跟 "approve" 或 "merge" 的字样——会被钩子拦截；需要提到时换个说法（如"批准子命令""合并子命令"）。

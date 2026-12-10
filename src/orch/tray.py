@@ -139,8 +139,8 @@ class NotificationTracker:
             self._save(self._seen, muted)
             self._muted = muted
 
-    def _current(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]]
-                 ) -> Iterable[tuple[Notification, str]]:
+    def _current(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]],
+                 autopilot_runs: Iterable[dict[str, Any]]) -> Iterable[tuple[Notification, str]]:
         for task in tasks:
             kind = task["state"]
             task_id = task["id"]
@@ -157,6 +157,16 @@ class NotificationTracker:
                 yield Notification(title, message, key), task_id
             if "driver_dead" in self.kinds and task.get("driver_dead"):
                 yield Notification(f"{task_id} driver died", message, f"{task_id}:driver_dead"), task_id
+        if "autopilot" in self.kinds:
+            for run in autopilot_runs:
+                status = run["status"]
+                if status in {"completed", "stopped"}:
+                    milestone = run["milestone"]
+                    title = f"Autopilot {milestone} {status}"
+                    if status == "stopped":
+                        title += f" ({run['stop_reason']})"
+                    key = f"autopilot:{run['project']}:{milestone}:{status}:{run['updated']}"
+                    yield Notification(title, run["project"], key), milestone
         if "quota" in self.kinds:
             for block in quota_blocks:
                 worker, until = block["worker"], block["until"]
@@ -164,8 +174,9 @@ class NotificationTracker:
                 yield (Notification(f"{worker} quota exhausted until {clock}", block["message"],
                                     f"quota:{worker}:{until}"), block.get("task") or worker)
 
-    def update(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]]) -> list[Notification]:
-        current = {notice.key: (notice, label) for notice, label in self._current(tasks, quota_blocks)}
+    def update(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]],
+               autopilot_runs: Iterable[dict[str, Any]] = ()) -> list[Notification]:
+        current = {notice.key: (notice, label) for notice, label in self._current(tasks, quota_blocks, autopilot_runs)}
         with self._lock:
             now = datetime.now(timezone.utc).isoformat()
             seen = {key: self._seen.get(key, now) for key in current}
@@ -307,7 +318,7 @@ def run_tray(config: Config, *, stop: threading.Event, url: str,
                 icon.title = tooltip(summary)
                 icon.menu = menu(summary)
                 icon.update_menu()
-                for notice in tracker.update(tasks, quotas):
+                for notice in tracker.update(tasks, quotas, api.autopilot_runs(config)):
                     icon.notify(notice.message, notice.title)
             except Exception as exc:
                 print(f"orch tray: refresh failed: {exc}", file=sys.stderr)

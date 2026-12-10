@@ -152,7 +152,7 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.server.port == 8765
     assert config.server.data_dir == tmp_path / ".orch"
     assert config.server.tray is True
-    assert config.server.notify == ["awaiting_review", "awaiting_human", "failed", "driver_dead", "quota"]
+    assert config.server.notify == ["awaiting_review", "awaiting_human", "failed", "driver_dead", "quota", "autopilot"]
     assert config.codex.wrapper == tmp_path / "bin/codex.cmd"
     assert config.codex.common_args == []
     assert config.codex.prompt_via_stdin
@@ -709,3 +709,26 @@ def test_exclusive_tests_config(project_data: dict, tmp_path: Path) -> None:
     project_data["projects"]["demo"]["exclusive_tests"] = "true"
     with pytest.raises(ConfigError, match="projects.demo.exclusive_tests"):
         parse_config(project_data, tmp_path / "orch.yaml")
+
+
+def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    defaults = parse_config(data, path).autopilot
+    assert vars(defaults) == dict(max_tasks=20, worker_token_budget=3_000_000,
+                                 planner_token_budget=2_000_000, planner_cost_budget_usd=None,
+                                 max_failures=1, poll_interval_s=10)
+    data["autopilot"] = dict(max_tasks=2, worker_token_budget=500, planner_token_budget=200,
+                             planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1)
+    assert vars(parse_config(data, path).autopilot) == data["autopilot"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("max_tasks", True), ("worker_token_budget", 0), ("planner_token_budget", 5.5),
+    ("max_failures", -1), ("poll_interval_s", "2"), ("planner_cost_budget_usd", False),
+    ("planner_cost_budget_usd", 0), ("planner_cost_budget_usd", float("nan")),
+    ("planner_cost_budget_usd", float("inf")),
+])
+def test_autopilot_invalid(data: dict, tmp_path: Path, key: str, value: Any) -> None:
+    data["autopilot"] = {key: value}
+    with pytest.raises(ConfigError, match=r"autopilot\." + key):
+        parse_config(data, tmp_path / "orch.yaml")

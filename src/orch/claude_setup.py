@@ -13,7 +13,7 @@ import orch
 
 HUMAN_ONLY_DENY = [
     f"{shell}({prefix} orch {action}{suffix})"
-    for action in ("approve", "merge")
+    for action in ("approve", "merge", "autopilot start", "autopilot resume")
     for shell in ("Bash", "PowerShell")
     for prefix in ("uv run", "uv run *")
     for suffix in (" *", "")

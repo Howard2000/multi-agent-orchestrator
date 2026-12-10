@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
+from orch.events import EventLog
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
 from orch.proc import command_digest
@@ -411,7 +412,7 @@ def test_agents_slots_and_sessions_routes(config: Config) -> None:
         conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=4)
         try:
             for prefix in ("/api/v1", "/api"):
-                for route, expected in [("/agents", []), ("/slots", api.slots(config, store)),
+                for route, expected in [("/agents", []), ("/autopilot", []), ("/slots", api.slots(config, store)),
                                         (f"/tasks/{record.id}/sessions", api.task_sessions(store, record.id))]:
                     conn.request("GET", prefix + route)
                     response = conn.getresponse()
@@ -440,3 +441,16 @@ def test_patch_stat_matches_git_style_and_ignores_signature() -> None:
     stat = api._patch_stat(patch)
     assert " src/a.py | 3 ++-" in stat and " b.txt    | 1 -" in stat
     assert stat.splitlines()[-1] == " 2 files changed, 2 insertions(+), 2 deletions(-)"
+
+
+def test_autopilot_projection(config: Config) -> None:
+    directory = config.server.data_dir / "autopilot" / "demo" / "m1"
+    directory.mkdir(parents=True)
+    state = dict(project="demo", milestone="M1", status="running", pid=0, pid_created=None,
+                 branch="dev/m1", current_task="A")
+    (directory / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    events = EventLog(directory / "events.jsonl", "M1")
+    for n in range(27):
+        events.append("autopilot", step="waiting", index=n)
+    run, = api.autopilot_runs(config)
+    assert run == {**state, "dead": True, "events": events.read()[-20:]}

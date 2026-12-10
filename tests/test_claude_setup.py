@@ -17,6 +17,8 @@ def test_render_packaged_skill(tmp_path: Path) -> None:
     assert yaml.safe_load(text.split("---", 2)[1])["name"] == "orch-workflow"
     assert "sample-project" in text
     assert prefix in text
+    for action in ("start", "resume", "status", "stop"):
+        assert f"`orch autopilot {action}`" in text
     assert "Claude never runs `orch approve` or `orch merge`" in text
     assert (tmp_path / "tasks").as_posix() in text
 
@@ -50,9 +52,11 @@ def test_setup_and_rerun(tmp_path: Path, shared: bool) -> None:
     assert result.skill_path.is_file()
     assert result.settings_path.name == ("settings.json" if shared else "settings.local.json")
     assert len(result.added_allow) == 2
-    assert len(result.added_deny) == 16
-    for shell in ("Bash", "PowerShell"):
-        assert f"{shell}(uv run * orch merge *)" in result.added_deny
+    assert set(result.added_deny) == {
+        f"{shell}({prefix} orch {action}{suffix})"
+        for shell in ("Bash", "PowerShell") for prefix in ("uv run", "uv run *")
+        for action in ("approve", "merge", "autopilot start", "autopilot resume") for suffix in (" *", "")
+    }
     assert result.hook_added
     settings = json.loads(result.settings_path.read_text(encoding="utf-8"))
     assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == (

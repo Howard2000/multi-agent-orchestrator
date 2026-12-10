@@ -1,0 +1,664 @@
+"""Run one milestone at a time against its registered integration branch."""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import subprocess
+from tempfile import NamedTemporaryFile
+import threading
+import time
+from types import ModuleType
+from typing import Any
+from uuid import uuid4
+
+from orch import integration, ops, planner
+from orch.config import Config
+from orch.events import EventLog
+from orch.launch import background_options, console_python, launch_driver
+from orch.locks import FileLock
+from orch.plan.model import PlanItem, load_plan
+from orch.proc import process_created
+from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedule
+from orch.states import State
+from orch.store import StoreError, TaskRecord, TaskStore, _replace_with_retry
+from orch.taskspec import parse_task
+
+
+class AutopilotError(Exception):
+    """A milestone run cannot be started or controlled."""
+
+
+class _Stop(Exception):
+    """A durable stop condition reached between actions."""
+
+
+class _RunLock(FileLock):
+    def _remove_stale(self) -> None:
+        # FileLock already recovers a missing PID. A reused PID also cannot own
+        # a lock that predates the creation of the current process with that PID.
+        before = self.path.stat()
+        try:
+            pid = int(self.path.read_text(encoding="utf-8-sig"))
+        except (ValueError, UnicodeError):
+            super()._remove_stale()
+            return
+        created = process_created(pid) if pid > 0 else None
+        if created is None or created <= before.st_mtime + 1:
+            super()._remove_stale()
+            return
+        after = self.path.stat()
+        if (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns):
+            self.path.unlink()
+
+
+def _now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="microseconds")
+
+
+@dataclass
+class RunState:
+    project: str
+    milestone: str
+    branch: str
+    status: str
+    pid: int
+    pid_created: float | None
+    started: str
+    updated: str
+    stop_reason: str | None
+    current_task: str | None
+    counters: dict[str, int]
+    usage: dict[str, int | float]
+    budgets: dict[str, int | float | None]
+    base_branch: str = ""
+    submitted_ids: list[str] = field(default_factory=list)
+    failed_ids: dict[str, str] = field(default_factory=dict)
+    waiting_state: str | None = None
+    pending_action: str | None = None
+    pending_planner: dict[str, Any] = field(default_factory=dict)
+
+
+def _project_dir(config: Config, project: str) -> Path:
+    config.project(project)
+    component = PureWindowsPath(project)
+    if component.parts != (project,) or component.anchor or project == ".." or ":" in project:
+        raise AutopilotError(f"Invalid project name {project!r}")
+    return config.server.data_dir / "autopilot" / project
+
+
+def _alive(data: dict) -> bool:
+    pid, created = data.get("pid"), data.get("pid_created")
+    return type(pid) is int and pid > 0 and created is not None and process_created(pid) == created
+
+
+def _active(data: dict) -> bool:
+    return data["status"] in {"running", "stopping"}
+
+
+def _read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            raise ValueError("expected an object")
+        return data
+    except (OSError, ValueError) as exc:
+        raise AutopilotError(f"{path}: {exc}") from exc
+
+
+def list_runs(config: Config, project: str | None = None, *,
+              include_events: bool = False) -> list[dict[str, Any]]:
+    paths = (_project_dir(config, project).glob("*/state.json") if project is not None else
+             (config.server.data_dir / "autopilot").glob("*/*/state.json"))
+    runs = []
+    for path in sorted(paths):
+        data = _read(path)
+        data["dead"] = _active(data) and not _alive(data)
+        if include_events:
+            data["events"] = EventLog(path.with_name("events.jsonl"), data["milestone"]).tail(20)
+        runs.append(data)
+    return runs
+
+
+def _write(directory: Path, state: RunState) -> None:
+    state.updated = _now()
+    path = directory / "state.json"
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(asdict(state), indent=2, ensure_ascii=False), encoding="utf-8")
+    _replace_with_retry(temp, path)
+
+
+def _save(directory: Path, state: RunState) -> None:
+    # stop() uses the same short lock. A poll must never overwrite its stopping
+    # status, nor may a late stop overwrite the loop's terminal state.
+    with _RunLock(directory / "state.lock", timeout=None):
+        if state.status == "running" and (directory / "STOP").exists():
+            state.status = "stopping"
+        _write(directory, state)
+
+
+def stop(config: Config, project: str) -> Path:
+    for path in sorted(_project_dir(config, project).glob("*/state.json")):
+        with _RunLock(path.parent / "state.lock", timeout=None):
+            data = _read(path)
+            if _active(data) and _alive(data):
+                (path.parent / "STOP").touch()
+                state = RunState(**data)
+                state.status = "stopping"
+                _write(path.parent, state)
+                return path.parent
+    raise AutopilotError(f"{project}: no live autopilot run")
+
+
+@contextmanager
+def _ownership(config: Config, project: str, *, handoff: bool = False) -> Iterator[None]:
+    project_dir = _project_dir(config, project)
+    path = project_dir.with_name(project_dir.name + ".lock")
+    with _RunLock(path, timeout=10 if handoff else 0.2) as lock:
+        if not lock.acquired:
+            raise AutopilotError(f"{project}: autopilot already running ({path})")
+        yield
+
+
+def _milestone_plan(config: Config, project: str, milestone: str) -> tuple[str, list[PlanItem]]:
+    path = config.project(project).plan_path
+    plan = load_plan(path)
+    goal = next((m for m in plan.milestones if m.id == milestone), None)
+    if plan.project != project or goal is None:
+        raise AutopilotError(f"{path}: unknown milestone {milestone!r} for {project}")
+    items = sorted((i for i in plan.items if i.milestone == milestone),
+                   key=lambda i: (i.start or date.max, i.id))
+    return goal.title, items
+
+
+def _prepare(config: Config, project: str, milestone: str, mode: str
+             ) -> tuple[Path, RunState, str]:
+    _milestone_plan(config, project, milestone)
+    settings = config.project(project)
+    branch = integration.branch_for(settings, milestone)
+    directory = _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
+    path = directory / "state.json"
+    previous = _read(path) if path.exists() else None
+    if previous and (previous["project"], previous["milestone"]) != (project, milestone):
+        raise AutopilotError(f"{path}: milestone directory already in use")
+    for data in list_runs(config, project):
+        if _active(data) and not data["dead"]:
+            raise AutopilotError(f"{project}: autopilot already running for {data['milestone']}")
+    resume = mode == "resume" or (mode == "auto" and previous and previous["status"] != "completed")
+    if resume:
+        if not previous or previous["status"] not in {"running", "stopping", "stopped"}:
+            raise AutopilotError(f"{project}/{milestone}: no stopped or dead run to resume")
+        state = RunState(**previous)
+        if state.branch != branch:
+            raise AutopilotError(f"{path}: integration branch changed from {state.branch} to {branch}")
+        state.status = "running"
+        state.stop_reason = None
+    else:
+        now = _now()
+        state = RunState(project, milestone, branch, "running", os.getpid(), None, now, now, None, None,
+                         dict(tasks_submitted=0, tasks_merged=0, failures=0, planner_calls=0),
+                         dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
+                         asdict(config.autopilot), base_branch=settings.base_branch)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory, state, "resumed" if resume else "started"
+
+
+def _begin(directory: Path, state: RunState, step: str, pid: int) -> None:
+    if (directory / "state.json").exists():
+        (directory / "STOP").unlink(missing_ok=True)
+    state.pid = pid
+    state.pid_created = process_created(pid)
+    _save(directory, state)
+    EventLog(directory / "events.jsonl", state.milestone).append("autopilot", step=step)
+
+
+def launch_background(config: Config, project: str, milestone: str, *,
+                      resume: bool = False) -> tuple[Path, RunState]:
+    with _ownership(config, project):
+        directory, state, step = _prepare(config, project, milestone, "resume" if resume else "start")
+        try:
+            with (directory / "autopilot.log").open("ab") as log:
+                child = subprocess.Popen(
+                    [console_python(), "-m", "orch.cli", "--config", str(config.path.resolve()),
+                     "_autopilot", project, milestone], stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=log, **background_options(),
+                )
+        except OSError as exc:
+            _begin(directory, state, step, os.getpid())
+            state.status, state.stop_reason = "stopped", "launch_error"
+            _save(directory, state)
+            events = EventLog(directory / "events.jsonl", milestone)
+            events.append("autopilot", step="error", message=str(exc))
+            events.append("autopilot", step="stopped", reason=state.stop_reason)
+            raise AutopilotError(f"{directory}: cannot launch autopilot: {exc}") from exc
+        _begin(directory, state, step, child.pid)
+        return directory, state
+
+
+def _latest(record: TaskRecord, kind: str) -> dict:
+    events = record.events.read({kind})
+    return events[-1] if events else {}
+
+
+def _check_review_state(record: TaskRecord) -> None:
+    entry = next((e for e in reversed(record.events.read({"state"}))
+                  if e.get("to") == State.AWAITING_REVIEW.value), {})
+    if entry.get("reason") == "audit_violation":
+        raise _Stop(f"audit_violation:{record.id}")
+    if entry.get("over_budget") is True:
+        raise _Stop(f"task_over_budget:{record.id}")
+
+
+def _publish(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(text)
+        # Publish a complete draft only if a human hasn't supplied one.
+        if os.name == "nt":
+            Path(temp.name).rename(path)
+        else:
+            os.link(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+class _Loop:
+    def __init__(self, config: Config, directory: Path, state: RunState,
+                 stop_event: threading.Event | None, sleep: Callable[[float], None],
+                 launch: ops.Launch, planner_module: ModuleType, integration_module: ModuleType) -> None:
+        self.config = config
+        self.directory = directory
+        self.state = state
+        self.goal = ""
+        self.items: list[PlanItem] = []
+        self.pending_events: dict[str, list[dict]] = {}
+        self.store = TaskStore(config.server.data_dir)
+        self.events = EventLog(directory / "events.jsonl", state.milestone)
+        self.stop_event = stop_event
+        self.abort = threading.Event()
+        self.sleep = self.abort.wait if sleep is time.sleep else sleep
+        self.launch = launch
+        self.planner = planner_module
+        self.integration = integration_module
+
+    def save(self) -> None:
+        _save(self.directory, self.state)
+
+    def event(self, step: str, **fields: Any) -> None:
+        task_id = self.state.current_task
+        task_stop = (step == "stopped" and fields["reason"].partition(":")[0]
+                     not in {"budget", "stop_requested", "interrupted"})
+        mirror = task_id and (task_stop or step in {
+            "spec_written", "submitted", "reviewed", "merged", "merge_failed", "task_failed",
+        })
+        if mirror:
+            fields["event_id"] = uuid4().hex
+        payload = dict(step=step, task_id=task_id, **fields)
+        self.events.append("autopilot", **payload)
+        if mirror:
+            self.pending_events.setdefault(task_id, []).append(payload)
+            self.mirror_events(task_id)
+
+    def mirror_events(self, task_id: str, *, replay: bool = False) -> None:
+        if task_id not in self.pending_events or not self.store.exists(task_id):
+            return
+        log = self.store.load(task_id).events
+        seen = {e.get("event_id") for e in log.read({"autopilot"})} if replay else set()
+        for payload in self.pending_events[task_id]:
+            if payload["event_id"] not in seen:
+                log.append("autopilot", **payload)
+        del self.pending_events[task_id]
+
+    def recover_events(self) -> None:
+        # Replay the run log if a crash separated the two appends. A spec can
+        # also spend several steps in this queue before submit creates its record.
+        for event in self.events.read({"autopilot"}):
+            if "event_id" in event:
+                payload = {k: v for k, v in event.items() if k not in {"ts", "task", "type"}}
+                self.pending_events.setdefault(event["task_id"], []).append(payload)
+        for task_id in list(self.pending_events):
+            self.mirror_events(task_id, replay=True)
+
+    def stop_requested(self) -> bool:
+        return (self.state.status == "stopping" or self.abort.is_set() or (self.directory / "STOP").exists()
+                or (self.stop_event is not None and self.stop_event.is_set()))
+
+    def watch_stop(self, finished: threading.Event) -> None:
+        while not finished.is_set():
+            if self.stop_requested():
+                self.abort.set()
+                return
+            finished.wait(1)
+
+    def checkpoint(self, *, new_task: bool = False, spending: bool = False) -> None:
+        state = self.state
+        state.usage["worker_tokens"] = sum(self.store.load(i).meta.get("tokens_billable", 0)
+                                           for i in state.submitted_ids)
+        if self.stop_requested():
+            raise _Stop("stop_requested")
+        limits = [("worker_token_budget", state.usage["worker_tokens"]),
+                  ("planner_token_budget", state.usage["planner_tokens"]),
+                  ("planner_cost_budget_usd", state.usage["planner_cost_usd"])]
+        if new_task:
+            limits.append(("max_tasks", state.counters["tasks_submitted"]))
+        for name, used in limits:
+            budget = state.budgets[name]
+            if budget is not None and (used > budget or ((new_task or spending) and used == budget)):
+                self.event("budget", name=name, used=used, limit=budget)
+                raise _Stop(f"budget:{name}")
+
+    def account(self, usage: planner.PlannerUsage) -> None:
+        self.state.usage["planner_tokens"] += usage.tokens_in + usage.tokens_out
+        self.state.usage["planner_cost_usd"] += usage.cost_usd or 0
+        self.save()
+
+    @contextmanager
+    def planner_call(self) -> Iterator[None]:
+        self.checkpoint(spending=True)
+        self.state.counters["planner_calls"] += 1
+        self.save()
+        try:
+            yield
+        except planner.PlannerError as exc:
+            self.account(exc.usage)
+            if self.stop_requested():
+                raise _Stop("stop_requested") from exc
+            raise
+
+    def select(self) -> PlanItem | None:
+        state = self.state
+        ids = {i.id for i in self.items}
+        relevant = ids | {d for i in self.items for d in i.depends_on}
+        records = {i: self.store.load(i) for i in sorted(relevant) if self.store.exists(i)}
+        merged = set()
+        for task_id, record in records.items():
+            if task_id in ids:
+                target = record.meta.get("integration_branch") or record.meta.get("base_branch")
+                if record.state == State.MERGED and not target:
+                    target = _latest(record, "merge").get("base")
+                if (record.meta["project"] != state.project or record.state == State.APPROVED
+                        or (record.state == State.MERGED and target != state.branch)):
+                    state.current_task = task_id
+                    raise _Stop(f"foreign_state:{task_id}")
+            if record.state == State.MERGED and record.meta["project"] == state.project:
+                if task_id not in ids:
+                    commit = record.meta.get("merge_commit") or record.meta.get("commit")
+                    repo = self.config.project(state.project).repo
+                    if not commit or not ops._ancestor(repo, commit, f"refs/heads/{state.branch}"):
+                        continue
+                merged.add(task_id)
+        blocked: list[str] = []
+        skipped = []
+        for item in self.items:
+            if item.id in merged:
+                continue
+            record = records.get(item.id)
+            if item.id in state.failed_ids and record and record.state == State.FAILED:
+                if state.counters["failures"] >= state.budgets["max_failures"]:
+                    state.current_task = item.id
+                    raise _Stop(f"task_failed:{item.id}:{state.failed_ids[item.id]}")
+                skipped.append(item.id)
+                continue
+            missing = [d for d in item.depends_on if d not in merged]
+            external = [d for d in missing if d not in ids]
+            if external:
+                state.current_task = item.id
+                self.block(external, message=f"not in {state.branch}")
+            if not missing:
+                return item
+            blocked.extend(missing)
+        if skipped:
+            task_id = skipped[-1]
+            state.current_task = task_id
+            raise _Stop(f"task_failed:{task_id}:{state.failed_ids[task_id]}")
+        if blocked:
+            self.block(blocked)
+        return None
+
+    def block(self, ids: list[str], **fields: str) -> None:
+        ids = list(dict.fromkeys(ids))
+        self.event("blocked", dependencies=ids, **fields)
+        raise _Stop("blocked:" + ",".join(ids))
+
+    def finish_action(self, action: str, task_id: str, **fields: Any) -> None:
+        state = self.state
+        if action == "submitted":
+            state.submitted_ids.append(task_id)
+        state.counters["tasks_" + action] += 1
+        state.pending_action = None
+        self.save()
+        self.event(action, **fields)
+
+    def recover_action(self) -> None:
+        state = self.state
+        action, task_id = state.pending_action, state.current_task
+        if not action or not task_id:
+            return
+        if self.store.exists(task_id):
+            record = self.store.load(task_id)
+            if action == "submitted":
+                done = any(e.get("action") == "submit" and e.get("by") == "autopilot"
+                           for e in record.events.read({"human"}))
+            else:
+                if record.state == State.FAILED:
+                    failure = _latest(record, "state").get("reason")
+                    if failure in {"integration_conflict", "integration_verify_failed"}:
+                        state.pending_action = None
+                        self.event("merge_failed", reason=failure, recovered=True)
+                        raise _Stop(f"{failure}:{task_id}")
+                done = (record.state == State.MERGED and record.meta.get("base_branch") == state.branch
+                        and (record.meta.get("integration_branch") == state.branch
+                             or _latest(record, "merge").get("by") == "autopilot"))
+            if done:
+                self.finish_action(action, task_id, recovered=True)
+                return
+        state.pending_action = None
+        self.save()
+
+    def submit(self, item: PlanItem) -> None:
+        state = self.state
+        self.checkpoint(new_task=True)
+        path = planner.spec_path(self.config, state.project, item.id)
+        if not path.is_file():
+            pending = state.pending_planner
+            if pending.get("task") == item.id and "spec" in pending:
+                text = pending["spec"]
+            else:
+                with self.planner_call():
+                    draft = self.planner.write_spec(
+                        self.config, state.project, item.id, title=item.title or item.id,
+                        milestone=state.milestone, depends_on=item.depends_on, base_branch=state.branch,
+                        goal=self.goal, abort=self.abort,
+                    )
+                text = draft.text
+                state.pending_planner = {"task": item.id, "spec": text}
+                self.account(draft.usage)
+            try:
+                _publish(path, text)
+            except FileExistsError:
+                pass
+            else:
+                self.event("spec_written", path=str(path))
+        state.pending_planner.clear()
+        spec = parse_task(path)
+        if (spec.project, spec.id) != (state.project, item.id):
+            raise AutopilotError(f"{path}: expected {state.project}/{item.id}")
+        self.checkpoint(new_task=True)
+        state.pending_action = "submitted"
+        self.save()
+        ops.submit(self.config, self.store, path, base_branch=state.branch, by="autopilot", launch=self.launch)
+        override = spec.base_branch if spec.base_branch != state.branch else None
+        self.finish_action("submitted", item.id, base_branch=state.branch, overridden_base_branch=override)
+
+    def review(self, record: TaskRecord) -> None:
+        if record.meta.get("base_branch") != self.state.branch:
+            raise _Stop(f"foreign_state:{record.id}")
+        # Applying a request for changes can launch the next worker immediately.
+        # Tie a saved decision to its review cycle so a restart cannot replay it
+        # against a subsequent revision of the task.
+        cycle = [record.id, record.round, record.meta.get("review_rounds", 0)]
+        pending = self.state.pending_planner
+        if pending.get("cycle") == cycle:
+            review = planner.PlannerReview(**pending["review"], usage=planner.PlannerUsage(**pending["usage"]))
+        else:
+            with self.planner_call():
+                review = self.planner.review_task(self.config, self.store, record.id, abort=self.abort)
+            self.state.pending_planner = {
+                "cycle": cycle, "usage": asdict(review.usage),
+                "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes),
+            }
+            self.account(review.usage)
+        self.checkpoint(spending=review.verdict == "changes_requested")
+        _check_review_state(record)
+        try:
+            self.planner.apply_review(self.config, self.store, record.id, review, launch=self.launch)
+        except StoreError as exc:
+            if "max_review_rounds" in str(exc):
+                raise _Stop(f"review_rounds:{record.id}") from exc
+            raise
+        self.state.pending_planner.clear()
+        self.save()
+        self.event("reviewed", verdict=review.verdict)
+
+    def merge(self, record: TaskRecord) -> None:
+        state = self.state
+        if record.meta.get("base_branch") != state.branch or _latest(record, "review").get("verdict") != "pass":
+            raise integration.IntegrationError(f"{record.id}: expected a passing review on {state.branch}")
+        state.pending_action = "merged"
+        self.save()
+        result = self.integration.merge_task(self.config, self.store, record.id, by="autopilot")
+        if not result.ok:
+            state.pending_action = None
+            self.event("merge_failed", reason=result.failure)
+            raise _Stop(f"{result.failure}:{record.id}")
+        self.finish_action("merged", record.id, branch=state.branch, commit=result.merge_commit)
+
+    def step(self, item: PlanItem) -> None:
+        state = self.state
+        if state.current_task != item.id:
+            state.waiting_state = None
+        state.current_task = item.id
+        self.save()
+        if not self.store.exists(item.id):
+            self.submit(item)
+            return
+        record = self.store.load(item.id)
+        if record.state != State.FAILED:
+            state.failed_ids.pop(item.id, None)
+        if record.state == State.AWAITING_REVIEW:
+            _check_review_state(record)
+            if not driver_alive(record):
+                state.waiting_state = None
+                self.review(record)
+                return
+        if record.state == State.AWAITING_HUMAN:
+            self.merge(record)
+        elif record.state == State.FAILED:
+            reason = _latest(record, "state").get("reason", "unknown")
+            state.failed_ids[item.id] = reason
+            state.counters["failures"] += 1
+            self.event("task_failed", reason=reason)
+            if state.counters["failures"] >= state.budgets["max_failures"]:
+                raise _Stop(f"task_failed:{item.id}:{reason}")
+            self.save()
+        elif record.state == State.ABANDONED:
+            raise _Stop(f"abandoned:{item.id}")
+        elif record.state not in {State.APPROVED, State.MERGED}:
+            if state.waiting_state != record.state.value:
+                self.event("waiting", state=record.state.value)
+                state.waiting_state = record.state.value
+                self.save()
+            self.sleep(self.config.autopilot.poll_interval_s)
+            self.checkpoint()
+            current = self.store.load(item.id)
+            if current.state in WAITING_STATES and not driver_alive(current):
+                schedule(self.config, self.store, self.launch)
+
+    def execute(self) -> RunState:
+        state = self.state
+        reason = "interrupted"
+        finished = threading.Event()
+        watcher = threading.Thread(target=self.watch_stop, args=(finished,), name="autopilot-stop")
+        watcher.start()
+        try:
+            self.recover_events()
+            self.recover_action()
+            self.checkpoint()
+            branch = self.integration.create(self.config, state.project, state.milestone, by="autopilot")
+            if branch.branch != state.branch or branch.milestone != state.milestone:
+                raise integration.IntegrationError(f"{state.branch}: milestone registration mismatch")
+            self.event("branch_ready", branch=branch.branch)
+            self.goal, self.items = _milestone_plan(self.config, state.project, state.milestone)
+            while True:
+                self.checkpoint()
+                item = self.select()
+                if item is None:
+                    state.current_task = None
+                    reason = "completed"
+                    break
+                self.step(item)
+        except _Stop as exc:
+            reason = str(exc)
+        except planner.PlannerError as exc:
+            reason = f"planner_error:{state.current_task}"
+            self.event("error", reason=reason, message=str(exc))
+        except integration.IntegrationError as exc:
+            reason = "integration_error:" + (state.current_task or state.milestone)
+            self.event("error", reason=reason, message=str(exc))
+        except Exception as exc:
+            reason = "error:" + (state.current_task or state.milestone)
+            self.event("error", reason=reason, message=str(exc))
+        finally:
+            finished.set()
+            watcher.join()
+            if reason == "completed":
+                state.pending_planner.clear()
+                state.waiting_state = None
+            state.stop_reason = reason
+            state.status = "completed" if reason == "completed" else "stopped"
+            self.save()
+            self.event(state.status, reason=reason, task_left_running=self.task_left_running())
+        return state
+
+    def task_left_running(self) -> bool | None:
+        task_id = self.state.current_task
+        if not task_id or not self.store.exists(task_id):
+            return False
+        try:
+            return self.store.load(task_id).state in RUNNING_STATES | WAITING_STATES
+        except (StoreError, ValueError):
+            return None
+
+
+def run(config: Config, project: str, milestone: str, *, stop_event: threading.Event | None = None,
+        sleep: Callable[[float], None] = time.sleep, launch: ops.Launch | None = None,
+        planner_module: ModuleType = planner, integration_module: ModuleType = integration,
+        mode: str = "auto") -> RunState:
+    """Start or continue the milestone under the project lock, including all waits."""
+    with _ownership(config, project, handoff=mode == "handoff"):
+        if mode == "handoff":
+            # On Windows a venv redirector may be the pid returned by Popen.
+            owners = {os.getpid(), os.getppid()}
+            for path in _project_dir(config, project).glob("*/state.json"):
+                data = _read(path)
+                if ((data["project"], data["milestone"]) == (project, milestone) and _active(data)
+                        and data["pid"] in owners and _alive(data)):
+                    directory = path.parent
+                    state = RunState(**data)
+                    break
+            else:
+                raise AutopilotError(f"{project}/{milestone}: invalid background launch owner")
+            state.pid = os.getpid()
+            state.pid_created = process_created(state.pid)
+            _save(directory, state)
+        else:
+            directory, state, step = _prepare(config, project, milestone, mode)
+            _begin(directory, state, step, os.getpid())
+        worker = launch if launch is not None else lambda record: launch_driver(config, record)
+        return _Loop(config, directory, state, stop_event, sleep, worker,
+                     planner_module, integration_module).execute()

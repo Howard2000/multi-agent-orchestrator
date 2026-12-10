@@ -1,6 +1,7 @@
 """Load and validate orchestrator configuration."""
 
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -60,7 +61,7 @@ class Profile:
     worker: str = "codex"
 
 
-_NOTIFICATION_KINDS = ("awaiting_review", "awaiting_human", "failed", "driver_dead", "quota")
+_NOTIFICATION_KINDS = ("awaiting_review", "awaiting_human", "failed", "driver_dead", "quota", "autopilot")
 
 
 @dataclass
@@ -118,6 +119,16 @@ class PlannerConfig:
     max_diff_kb: int = 200
     instructions: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class AutopilotConfig:
+    max_tasks: int = 20
+    worker_token_budget: int = 3_000_000
+    planner_token_budget: int = 2_000_000
+    planner_cost_budget_usd: float | None = None
+    max_failures: int = 1
+    poll_interval_s: int = 10
 
 
 @dataclass
@@ -233,6 +244,7 @@ class Config:
     limits: Limits
     projects: dict[str, Project]
     planner: PlannerConfig = field(default_factory=PlannerConfig)
+    autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
 
     @property
     def codex(self) -> CodexConfig | ClaudeCodeConfig:
@@ -374,7 +386,7 @@ def parse_config(data: dict, source: Path) -> Config:
     source = Path(source).expanduser()
     root = _Reader(data, source)
     root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set",
-                         "routing", "limits", "projects", "planner"})
+                         "routing", "limits", "projects", "planner", "autopilot"})
     if type(data.get("version")) is not int or data["version"] != 1:
         root.fail("version", "must be 1")
 
@@ -386,6 +398,17 @@ def parse_config(data: dict, source: Path) -> Config:
             s.fail("notify", f"contains an unknown notification kind {kind!r}")
     server = ServerConfig(s.string("host", "127.0.0.1"), s.integer("port", 8765),
                           s.path("data_dir", "~/.orch"), tray=s.boolean("tray", True), notify=notify)
+    auto = root.section("autopilot")
+    auto_defaults = AutopilotConfig()
+    auto.reject_unknown(set(vars(auto_defaults)))
+    cost = auto.data.get("planner_cost_budget_usd")
+    if cost is not None and (type(cost) not in (int, float) or cost <= 0
+                             or (isinstance(cost, float) and not math.isfinite(cost))):
+        auto.fail("planner_cost_budget_usd", "must be a positive number or null")
+    autopilot = AutopilotConfig(planner_cost_budget_usd=cost, **{
+        key: auto.integer(key, default) for key, default in vars(auto_defaults).items()
+        if key != "planner_cost_budget_usd"
+    })
     planner_reader = root.section("planner")
     defaults = PlannerConfig()
     planner_reader.reject_unknown(set(vars(defaults)))
@@ -576,7 +599,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 or any(not part or part.startswith(".") or part.endswith(".lock")
                        for part in branch.split("/"))):
             item.fail("branch_name", f"renders an invalid Git branch name: {branch!r}")
-    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects, planner)
+    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects, planner, autopilot)
 
 
 def resolve_profile(config: Config, tags: list[str], explicit: str | None = None) -> Profile:
