@@ -30,7 +30,12 @@ gantt
     O-006 actual :done, a_O_006, 2026-12-11, 1d
     section Release 0.2.0
     Release 0.2.0 due :milestone, m_MS_0_2, 2026-12-28, 0d
-    O-007 Release 0.2.0 docs, changelog, release notes :p_O_007, 2026-12-26, 1d
+    O-007 Release 0.2.0 docs, changelog, release notes :active, p_O_007, 2026-12-26, 1d
+    O-007 actual :active, a_O_007, 2026-12-11, 1d
+    section Release 0.2.1 fixes after 0.2.0
+    Release 0.2.1 fixes after 0.2.0 due :milestone, m_MS_0_2_1, 2026-12-15, 0d
+    O-016 Intermittent PermissionError reading meta.json under concurr :p_O_016, 2026-12-12, 1d
+    O-017 TUI Autopilot tab survives a malformed plan file in one proj :p_O_017, 2026-12-12, 1d
     section Statistics and evaluation (M4)
     Statistics and evaluation (M4) due :milestone, m_MS_stats, 2027-01-06, 0d
     O-008 orch stats rejection rate, tokens and wall time per merged t :p_O_008, 2026-12-29, 3d

@@ -5,6 +5,7 @@ milestones:
   - { id: MS-agy, title: "Antigravity planner and worker integration", due: 2026-12-12 }
   - { id: MS-autopilot, title: "Autopilot: unattended work towards a milestone", due: 2026-12-24 }
   - { id: MS-0.2, title: "Release 0.2.0", due: 2026-12-28 }
+  - { id: MS-0.2.1, title: "Release 0.2.1: fixes after 0.2.0", due: 2026-12-15 }
   - { id: MS-stats, title: "Statistics and evaluation (M4)", due: 2027-01-06 }
   - { id: MS-ux, title: "TUI polish and project map", due: 2027-01-11 }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
@@ -28,3 +29,5 @@ tasks:
   - { id: O-013, milestone: MS-ux, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour", start: 2027-01-06, days: 4 }
   - { id: O-014, milestone: MS-mcp, title: "MCP server exposing L1 operations; wait stays on the CLI", start: 2027-01-12, days: 2 }
   - { id: O-015, milestone: MS-agy, title: "Antigravity planner setup (setup-agy) and agy CLI worker adapter", start: 2026-12-11, days: 1 }
+  - { id: O-016, milestone: MS-0.2.1, title: "Intermittent PermissionError reading meta.json under concurrent updates (test_multiprocess_update)", start: 2026-12-12, days: 1 }
+  - { id: O-017, milestone: MS-0.2.1, title: "TUI Autopilot tab survives a malformed plan file in one project", start: 2026-12-12, days: 1 }

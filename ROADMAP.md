@@ -9,7 +9,11 @@ uv run orch --config planning/orch.yaml tui        # press g for the gantt view
 
 Dates are targets, not promises.
 
-## Next: 0.2.0
+## Next: 0.2.1
+
+Fixes found while releasing 0.2.0: an intermittent permission error when several processes update the same task metadata on Windows, and the TUI Autopilot tab failing to refresh when one project's plan file is malformed.
+
+## Released: 0.2.0 (2026-12-11)
 
 | Milestone | What | Why |
 |---|---|---|
