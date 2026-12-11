@@ -4,6 +4,8 @@ server:
   host: 127.0.0.1
   port: 8765
   data_dir: ~/.orch
+  # tray: true  # Show the tray with orch[app] installed.
+  # notify: [awaiting_review, awaiting_human, failed, driver_dead, quota, autopilot]  # [] disables notifications.
 
 workers:
   codex:
@@ -14,11 +16,16 @@ workers:
     common_args: [--skip-git-repo-check, --json]
     prompt_via_stdin: true
     encoding: utf-8
+    # quota_builtin_patterns: true
+    # quota_patterns: []  # Extra regular expressions for worker quota errors.
+    # quota_after: 2  # Consecutive quota errors that end a turn early.
   # agy:
   #   type: antigravity
   #   executable: agy
   #   mode: accept-edits
   #   sandbox: true
+  #   quota_builtin_patterns: true
+  #   quota_patterns: []
 
 profiles:
   quick: { model: gpt-6-astra, effort: low }
@@ -47,6 +54,28 @@ limits:
   turn_timeout_min: 30
   task_timeout_min: 180
   token_budget_per_task: 400000
+  # quota_default_wait_min: 30  # Wait when the error does not give a reset time.
+  # quota_margin_s: 60  # Extra time to wait after a reported reset.
+  # quota_max_wait_h: 24  # Maximum cumulative quota wait per task driver invocation.
+
+# planner:
+#   executable: claude
+#   model: null
+#   common_args: []
+#   allowed_tools: [Read, Grep, Glob]
+#   timeout_min: 20
+#   max_turns: 30
+#   max_diff_kb: 200
+#   instructions: null
+#   env: {}
+
+# autopilot:
+#   max_tasks: 20
+#   worker_token_budget: 3000000
+#   planner_token_budget: 2000000
+#   planner_cost_budget_usd: null  # Optional cost limit.
+#   max_failures: 1  # Stop at the first failed task.
+#   poll_interval_s: 10
 
 projects:
   cpp-app:
@@ -54,6 +83,8 @@ projects:
     validation: auto
     artifact_paths: ["**/x64/**", "**/*.obj", "__pycache__/**"]
     base_branch: main
+    # integration_prefix: dev/
+    # protected_branches: [main, master, "release/*", "hotfix/*"]
     worktree_root: D:/.orch-wt
     isolation: worktree
     sandbox: workspace-write

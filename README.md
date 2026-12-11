@@ -4,7 +4,7 @@
 
 [中文说明](README.zh-CN.md) · [Design (Chinese)](DESIGN.md) · [Changelog](CHANGELOG.md)
 
-`orch` lets a planning agent (Claude Code) hand code changes to a coding agent (OpenAI Codex CLI) and get them back **isolated, built, tested, audited and ready for human review** — without the planner spending tokens on compile errors, and without any agent ever merging on its own.
+`orch` lets a planning agent (Claude Code) hand code changes to a coding agent (OpenAI Codex CLI) and get them back **isolated, built, tested, audited and ready for human review** — without the planner spending tokens on compile errors. Only a human can merge changes into the base branch.
 
 ```
  you ──► Claude Code (planner/reviewer) ──orch CLI──► orch (deterministic)
@@ -25,13 +25,13 @@
 - **Isolation by default.** Every task gets its own git worktree and branch (`orch/<id>`); the worker runs in Codex's `workspace-write` sandbox and never commits.
 - **The compile/fix loop costs no planner tokens.** Build and test commands come only from your config and run outside the sandbox; the first N deduplicated errors are fed back to the same Codex session automatically.
 - **Every change is audited.** HEAD movement, forbidden paths, maximum changed files and kill-by-name commands are checked each round.
-- **Humans stay in charge of merging.** Approve and merge exist only in the CLI and the TUI, never over HTTP. Claude Code sessions set up by `orch setup-claude` are blocked from running them.
+- **Humans control merges into the base branch.** Approve, merge, and milestone acceptance are available only in the CLI and TUI. The HTTP API exposes none of these actions. The Claude Code and Antigravity guards also block agents from starting, resuming, or accepting Autopilot runs.
 - **One source of truth.** Each task has an append-only `events.jsonl`; status, reports, the TUI, the gantt chart and statistics are all projections of it.
 - **Built for real, flaky environments.** Dead drivers are detected and recovered, "model at capacity" turns are retried, the sandbox is probed before each task, and merges work even when the base branch is checked out in another worktree.
 
 ## Status
 
-Version 0.1 — used daily on a real C++/MSBuild code base, but young.
+Version 0.2 — used daily on a real C++/MSBuild code base, but young.
 
 - **Windows 10/11 first.** Linux and macOS are untested.
 - Worker: **Codex CLI** (plus **Antigravity CLI** via `type: antigravity`; a Claude Code worker adapter exists but is experimental).
@@ -104,7 +104,7 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-installs an `orch-workflow` skill, permissions for the `orch` CLI (for Claude Code), and a PreToolUse hook (plus deny rules on Claude Code) that stop the session from approving or merging. The planner then writes specs, submits, waits in the background and reviews; you approve.
+These commands install the `orch-workflow` skill and a PreToolUse hook. Claude Code also gets CLI permissions and deny rules. The guards block `orch approve`, `orch merge`, and `orch autopilot start|resume|accept`. The planner writes specs, submits tasks, waits in the background, and reviews changes for you to approve.
 
 ## Server and TUI
 
@@ -116,13 +116,44 @@ uv run orch tui
 
 The server schedules waiting tasks, recovers dead drivers and serves a JSON API (`/api/v1`, L1 writes need the token in `server.json`). Task execution never depends on it.
 
-The TUI has four views: **Tasks** (filterable list with status lights, Overview / Timeline / Diff / Log / Report / Events pages), **Gantt** (plan vs actual per milestone), **Agents** (running workers, sessions, tokens, process trees, slot usage) and **Settings** (global and project configuration, doctor, *Add project*). Press `?` for keys.
+The TUI has five views. **Tasks** shows a filterable list with status lights and task details (Overview / Timeline / Diff / Log / Report / Events). **Gantt** compares planned and actual progress by milestone. **Agents** shows workers, sessions, tokens, process trees, and slot usage. **Autopilot** shows milestone runs, budgets, and acceptance. **Settings** provides global and project configuration, doctor, and *Add project*. Press `?` for keys.
+
+Install the Windows tray and notifications with `uv sync --extra app`, then choose **Open TUI** from the server's tray icon.
+
+When a Codex or Antigravity worker runs out of quota, affected tasks pause until the window resets, then reuse their existing session.
+
+## Autopilot
+
+Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and review changes, then merges and verifies reviewed tasks on the milestone's integration branch.
+
+1. Start with a small milestone. With Claude Code available and `demo` defined as a one-task milestone in `plans/cpp-app.yaml` (relative to the project's planning directory), add low budgets to `my-orch.yaml` and start the run.
+
+   ```yaml
+   autopilot:
+     max_tasks: 1
+     worker_token_budget: 200000
+     planner_token_budget: 50000
+   ```
+
+   ```powershell
+   uv run orch --config my-orch.yaml autopilot start cpp-app --goal demo
+   ```
+
+2. Run `uv run orch --config my-orch.yaml tui` and press `u` to watch progress and budget usage in the **Autopilot** tab.
+3. When the run completes, inspect the acceptance view. If you're satisfied with the changes, accept the milestone to merge it into the base branch and type the milestone ID to confirm.
+
+   ```powershell
+   uv run orch --config my-orch.yaml autopilot show cpp-app --goal demo
+   uv run orch --config my-orch.yaml autopilot accept cpp-app --goal demo
+   ```
+
+Automatic merges go only into the registered integration branch (`dev/demo` by default). Only a human can start, resume, or accept a run. [DESIGN.md §13](DESIGN.md)
 
 ## Safety model
 
 - Workers run in Codex's `workspace-write` sandbox inside a dedicated worktree; `danger-full-access` is never the default.
 - Build and test commands come only from the configuration; agents cannot add their own.
-- Approve and merge are **L2** operations: CLI and TUI only, never exposed over HTTP. The Claude Code hook is a guard against mistakes, not a security boundary against a hostile process running as your user.
+- Approve, merge, and milestone acceptance are human-only **L2** operations available only in the CLI and TUI. The HTTP API exposes none of them. The Claude Code and Antigravity guards also block agents from running Autopilot start, resume, and accept commands. The hooks guard against accidental invocations by planner sessions.
 - See [SECURITY.md](SECURITY.md).
 
 ## Configuration and data
