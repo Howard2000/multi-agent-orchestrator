@@ -334,3 +334,36 @@ def test_empty_sections_and_comment_preserving_list_insert(path: Path) -> None:
     assert load_config(path).limits.max_parallel_workers == 3
     doc.set(("projects", "sample", "validation"), "auto")
     assert not doc.changed_paths
+
+
+
+def test_worker_type_switch_to_antigravity(path: Path) -> None:
+    from orch.tui.settings import SettingsView
+
+    doc = ConfigDoc.load(path)
+    doc.set(("workers", "agy", "type"), "antigravity")
+    assert doc._default(("workers", "agy", "mode")) == "accept-edits"
+    assert doc._default(("workers", "agy", "sandbox")) is True
+
+    config = load_config(path)
+
+    async def exercise() -> None:
+        app = OrchApp(config)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.press("comma")
+            await section(app, pilot, "Workers")
+            view = app.query_one(SettingsView)
+            view.change_worker_type(("codex",), "antigravity")
+            await pilot.pause()
+            await pilot.click("#confirm")
+            await pilot.pause()
+            assert view.doc is not None
+            worker = view.doc.get(("workers", "codex"))
+            assert isinstance(worker, dict)
+            assert worker["type"] == "antigravity"
+            assert worker["executable"] == "agy"
+            assert "wrapper" not in worker
+            assert "common_args" not in worker
+            assert not view.doc.validate(view.doc.render())
+
+    asyncio.run(exercise())

@@ -17,6 +17,10 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2   # setup-uv publishes only full version tags
       - name: Install
         run: uv sync --locked
+      - name: Lint
+        run: uv run ruff check src tests
+      - name: Typecheck
+        run: uv run mypy src/orch
       - name: Test
         run: uv run pytest -q -rfE --junitxml=pytest-report.xml
       - name: Report failures as annotations

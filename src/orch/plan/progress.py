@@ -45,17 +45,17 @@ def collect_progress(config: Config, project_name: str, *, today: date | None = 
     specs: dict[str, TaskSpec] = {}
     for path in sorted(project.tasks_dir.glob("*.md")):
         try:
-            spec = parse_task(path)
+            parsed = parse_task(path)
         except TaskSpecError as exc:
             warnings.append(str(exc))
             continue
-        if spec.project != project_name:
-            warnings.append(f"{path}: project {spec.project!r} does not match {project_name!r}; skipped")
+        if parsed.project != project_name:
+            warnings.append(f"{path}: project {parsed.project!r} does not match {project_name!r}; skipped")
             continue
-        if spec.id in specs:
-            warnings.append(f"{path}: duplicate spec id {spec.id!r}; skipped")
+        if parsed.id in specs:
+            warnings.append(f"{path}: duplicate spec id {parsed.id!r}; skipped")
             continue
-        specs[spec.id] = spec
+        specs[parsed.id] = parsed
     records = {r.id: r for r in TaskStore(config.server.data_dir).list()
                if r.meta["project"] == project_name}
     items = {item.id: item for item in plan.items}
@@ -91,7 +91,7 @@ def collect_progress(config: Config, project_name: str, *, today: date | None = 
                 elif isinstance(event.get("to"), str) and event["to"] in TERMINAL and record.state in TERMINAL:
                     actual_end = timestamp
         start = item.start if item else None
-        end = start + timedelta(days=item.days) if start is not None else None
+        end = start + timedelta(days=item.days) if start is not None and item is not None and item.days is not None else None
         blocked = [dep for dep in dependencies if states.get(dep) != "merged"]
         state = states[task_id]
         tasks.append(TaskProgress(task_id, title, milestone, dependencies, state, spec is not None,
@@ -105,24 +105,24 @@ def collect_progress(config: Config, project_name: str, *, today: date | None = 
     for root in sorted(graph):
         if root in done:
             continue
-        path = [root]
+        cycle_path = [root]
         active = {root: 0}
         stack = [iter(graph[root])]
         while stack:
-            dependency = next(stack[-1], None)
-            if dependency is None:
-                node = path.pop()
+            next_dep = next(stack[-1], None)
+            if next_dep is None:
+                node = cycle_path.pop()
                 done.add(node)
                 del active[node]
                 stack.pop()
-            elif dependency in active:
-                cycle = path[active[dependency]:] + [dependency]
+            elif next_dep in active:
+                cycle = cycle_path[active[next_dep]:] + [next_dep]
                 warnings.append("Dependency cycle: " + " -> ".join(cycle))
-            elif dependency in graph and dependency not in done:
-                active[dependency] = len(path)
-                path.append(dependency)
-                stack.append(iter(graph[dependency]))
+            elif next_dep in graph and next_dep not in done:
+                active[next_dep] = len(cycle_path)
+                cycle_path.append(next_dep)
+                stack.append(iter(graph[next_dep]))
     order = {m.id: index for index, m in enumerate(plan.milestones)}
-    tasks.sort(key=lambda task: (order.get(task.milestone, len(order)),
+    tasks.sort(key=lambda task: (order.get(task.milestone or "", len(order)),
                                  task.planned_start is None, task.planned_start or date.max, task.id))
     return ProjectProgress(project_name, plan.milestones, tasks, warnings)

@@ -5,11 +5,12 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, NoReturn
 
 import yaml
 
 EFFORTS = ("low", "medium", "high", "xhigh")
+AGY_MODES = ("accept-edits", "auto", "plan")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 MERGE_METHODS = ("merge-commit", "squash", "rebase", "ff-only")
 DEFAULT_BRANCH_NAME = "orch/{id}"
@@ -106,6 +107,23 @@ class ClaudeCodeConfig:
     permission_mode: str = "acceptEdits"
     encoding: str = "utf-8"
     env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class AntigravityConfig:
+    name: str
+    executable: str = "agy"
+    common_args: list[str] = field(default_factory=list)
+    mode: str = "accept-edits"
+    sandbox: bool = True
+    encoding: str = "utf-8"
+    env: dict[str, str] = field(default_factory=dict)
+    unavailable_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_UNAVAILABLE_PATTERNS))
+    quota_patterns: list[str] = field(default_factory=list)
+    quota_builtin_patterns: bool = True
+
+
+WorkerConfig = CodexConfig | ClaudeCodeConfig | AntigravityConfig
 
 
 @dataclass(frozen=True)
@@ -237,7 +255,7 @@ class Project:
 class Config:
     path: Path
     server: ServerConfig
-    workers: dict[str, CodexConfig | ClaudeCodeConfig]
+    workers: dict[str, WorkerConfig]
     profiles: dict[str, Profile]
     ab_set: list[str]
     routing: Routing
@@ -247,7 +265,7 @@ class Config:
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
 
     @property
-    def codex(self) -> CodexConfig | ClaudeCodeConfig:
+    def codex(self) -> WorkerConfig:
         if "codex" not in self.workers:
             raise ConfigError(f"{self.path}: workers.codex is not configured")
         return self.workers["codex"]
@@ -273,7 +291,7 @@ class _Reader:
             self.fail("", "must be a mapping")
         self.data = data
 
-    def fail(self, key: str, message: str) -> Any:
+    def fail(self, key: str, message: str) -> NoReturn:
         location = ".".join(part for part in (self.prefix, key) if part)
         raise ConfigError(f"{self.source}: {location or 'config'} {message}")
 
@@ -440,7 +458,7 @@ def parse_config(data: dict, source: Path) -> Config:
     w = root.section("workers")
     if "codex" in data and "codex" in w.data:
         root.fail("workers.codex", "cannot be combined with the legacy codex section")
-    workers: dict[str, CodexConfig | ClaudeCodeConfig] = {}
+    workers: dict[str, WorkerConfig] = {}
     entries = [(name, w.section(name), False) for name in w.data
                if isinstance(name, str) and name.strip()]
     if len(entries) != len(w.data):
@@ -448,7 +466,7 @@ def parse_config(data: dict, source: Path) -> Config:
     if "codex" in data:
         entries.append(("codex", root.section("codex"), True))
     for name, c, legacy in entries:
-        kind = "codex" if legacy else c.choice("type", ("codex", "claude-code"))
+        kind = "codex" if legacy else c.choice("type", ("codex", "claude-code", "antigravity"))
         common_keys = {"common_args", "encoding", "env"} | (set() if legacy else {"type"})
         environment = c.environment("env")
         if kind == "codex":
@@ -475,6 +493,23 @@ def parse_config(data: dict, source: Path) -> Config:
                 sandbox_repair_hint=hint,
                 sandbox_error_patterns=c.regexes("sandbox_error_patterns", _DEFAULT_SANDBOX_ERROR_PATTERNS),
                 env=environment,
+            )
+        elif kind == "antigravity":
+            c.reject_unknown(common_keys | {"executable", "mode", "sandbox",
+                                           "unavailable_patterns", "quota_patterns",
+                                           "quota_builtin_patterns"})
+            executable = c.string("executable", "agy")
+            if any(char in executable for char in ("/", "\\")) or executable.startswith("~"):
+                executable = str(c.path("executable"))
+            workers[name] = AntigravityConfig(
+                name, executable, c.strings("common_args"),
+                mode=c.choice("mode", AGY_MODES, "accept-edits"),
+                sandbox=c.boolean("sandbox", True),
+                encoding=c.string("encoding", "utf-8"),
+                env=environment,
+                unavailable_patterns=c.regexes("unavailable_patterns", _DEFAULT_UNAVAILABLE_PATTERNS),
+                quota_patterns=c.regexes("quota_patterns", ()),
+                quota_builtin_patterns=c.boolean("quota_builtin_patterns", True),
             )
         else:
             c.reject_unknown(common_keys | {"wrapper", "executable", "permission_mode"})
@@ -524,25 +559,25 @@ def parse_config(data: dict, source: Path) -> Config:
         if name not in profiles:
             root.fail(location, f"references unknown profile {name!r}")
     lim = root.section("limits")
-    defaults = vars(Limits())
-    lim.reject_unknown(set(defaults))
+    limit_defaults = vars(Limits())
+    lim.reject_unknown(set(limit_defaults))
     backoff_key = "unavailable_backoff_s"
-    backoff = lim.items(backoff_key) if backoff_key in lim.data else defaults[backoff_key]
+    backoff = lim.items(backoff_key) if backoff_key in lim.data else limit_defaults[backoff_key]
     if not backoff or any(type(seconds) is not int or seconds < 0 for seconds in backoff):
         lim.fail(backoff_key, "must be a nonempty list of nonnegative integers")
     limits = Limits(
         **{key: lim.integer(key, value,
                             allow_zero=key in {"auto_recover_driver", "unavailable_retries", "quota_margin_s"})
-           for key, value in defaults.items() if key != backoff_key},
+           for key, value in limit_defaults.items() if key != backoff_key},
         unavailable_backoff_s=list(backoff),
     )
 
     projects: dict[str, Project] = {}
-    entries = root.section("projects")
-    for name in entries.data:
+    project_entries = root.section("projects")
+    for name in project_entries.data:
         if not isinstance(name, str) or not name.strip():
-            entries.fail("", "names must be nonempty strings")
-        item = entries.section(name)
+            project_entries.fail("", "names must be nonempty strings")
+        item = project_entries.section(name)
         item.reject_unknown({"repo", "base_branch", "worktree_root", "isolation", "sandbox",
                              "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests",
                              "worker_temp", "validation", "artifact_paths", "planning_dir",

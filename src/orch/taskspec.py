@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-from typing import Any
+from typing import NoReturn
 
 import yaml
 
@@ -29,7 +29,7 @@ class TaskSpec:
 
 
 def parse_task_text(text: str, source: Path | None = None) -> TaskSpec:
-    def fail(message: str) -> Any:
+    def fail(message: str) -> NoReturn:
         raise TaskSpecError(f"{source or '<text>'}: {message}")
 
     lines = text.removeprefix("\ufeff").splitlines(keepends=True)

@@ -1,7 +1,10 @@
 """Reusable PID-file locks with stale-owner recovery and cancellable waits."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from types import TracebackType
@@ -104,3 +107,63 @@ class FileLock:
             raise LockError(f"{self.path}: {error}") from error
         finally:
             self.acquired = False
+
+
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _thread_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[resolved] = lock
+        return lock
+
+
+@contextmanager
+def file_write_lock(lock_path: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Serialize read-modify-write and append operations across threads and processes."""
+    with _thread_lock(lock_path):
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+b") as lock:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        try:
+                            lock.seek(0)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as exc:
+                            if time.monotonic() >= deadline:
+                                raise LockError(f"{lock_path}: timed out waiting for file lock: {exc}") from exc
+                            time.sleep(0.02)
+                    try:
+                        yield
+                    finally:
+                        try:
+                            lock.seek(0)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        try:
+                            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+        except LockError:
+            raise
+        except OSError as exc:
+            raise LockError(f"{lock_path}: {exc}") from exc

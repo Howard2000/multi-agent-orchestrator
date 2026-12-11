@@ -122,3 +122,61 @@ def test_metadata_bom(tmp_path: Path, spec: TaskSpec) -> None:
     record = store.create(spec, "deep")
     (record.dir / "meta.json").write_text("\ufeff" + json.dumps(record.meta), encoding="utf-8")
     assert store.load("T1").meta == record.meta
+
+
+
+@pytest.mark.slow
+def test_multiprocess_update(tmp_path: Path, spec: TaskSpec) -> None:
+    import subprocess
+    import sys
+
+    store = TaskStore(tmp_path)
+    record = store.create(spec, "deep")
+    script = (
+        "import sys; from pathlib import Path; from orch.store import TaskStore; "
+        "store = TaskStore(Path(sys.argv[1])); worker = int(sys.argv[2]); "
+        "[store.load('T1').update(round=i, last_worker=worker) for i in range(20)]"
+    )
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(w)]) for w in range(4)]
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    loaded = store.load("T1")
+    assert loaded.meta["round"] == 19
+    assert not list(record.dir.glob("*.tmp"))
+
+
+
+def test_unserializable_update_raises_store_error(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    record = store.create(spec, "deep")
+    before_meta = record.meta.copy()
+    before_bytes = (record.dir / "meta.json").read_bytes()
+    for bad in (Path("not-serializable"), {1, 2}):
+        with pytest.raises(StoreError, match="meta.json"):
+            record.update(bad=bad)
+        assert record.meta == before_meta
+        assert (record.dir / "meta.json").read_bytes() == before_bytes
+
+
+@pytest.mark.slow
+def test_multiprocess_update_preserves_disjoint_fields(tmp_path: Path, spec: TaskSpec) -> None:
+    import subprocess
+    import sys
+
+    store = TaskStore(tmp_path)
+    store.create(spec, "deep")
+    ready = tmp_path / "go"
+    script = (
+        "import sys, time; from pathlib import Path; from orch.store import TaskStore; "
+        "store = TaskStore(Path(sys.argv[1])); worker = int(sys.argv[2]); ready = Path(sys.argv[3]); "
+        "rec = store.load('T1'); "
+        "\nwhile not ready.exists(): time.sleep(0.01)\n"
+        "[rec.update(**{f'w{worker}': i}) for i in range(15)]"
+    )
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(w), str(ready)]) for w in range(4)]
+    ready.write_text("1", encoding="utf-8")
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    loaded = store.load("T1")
+    for w in range(4):
+        assert loaded.meta[f"w{w}"] == 14

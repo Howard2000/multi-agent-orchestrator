@@ -263,11 +263,14 @@ def test_diff_handles_gbk_content(tmp_path):
 
     repo = tmp_path / "gbk"
     repo.mkdir()
-    run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+    def run(*a: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
     run("-c", "init.defaultBranch=main", "init")
-    run("config", "user.name", "t"); run("config", "user.email", "t@t")
+    run("config", "user.name", "t")
+    run("config", "user.email", "t@t")
     (repo / "a.cpp").write_bytes("// 旧注释\n".encode("gbk"))
-    run("add", "."); run("commit", "-m", "init")
+    run("add", ".")
+    run("commit", "-m", "init")
     wt = w.in_place(repo)
     (repo / "a.cpp").write_bytes("// 新注释\n".encode("gbk"))
     (repo / "b.cpp").write_bytes("// 新文件\n".encode("gbk"))
@@ -282,12 +285,15 @@ def test_diff_exclude_drops_tracked_and_untracked(tmp_path):
 
     repo = tmp_path / "ex"
     repo.mkdir()
-    run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+    def run(*a: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
     run("-c", "init.defaultBranch=main", "init")
-    run("config", "user.name", "t"); run("config", "user.email", "t@t")
+    run("config", "user.name", "t")
+    run("config", "user.email", "t@t")
     (repo / "keep.txt").write_text("a\n", encoding="utf-8")
     (repo / "gen.txt").write_text("a\n", encoding="utf-8")
-    run("add", "."); run("commit", "-m", "init")
+    run("add", ".")
+    run("commit", "-m", "init")
     wt = w.in_place(repo)
     (repo / "keep.txt").write_text("b\n", encoding="utf-8")
     (repo / "gen.txt").write_text("b\n", encoding="utf-8")

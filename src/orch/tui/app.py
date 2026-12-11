@@ -18,6 +18,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
 from textual.widgets import DataTable, Input, OptionList, Static, Tab, Tabs
+from textual.widgets.data_table import ColumnKey
 from textual.content import Content
 
 from orch import ops
@@ -429,7 +430,7 @@ class OrchApp(App[None]):
             # Preserve the table (and its viewport) for updates that fit the
             # existing order and column widths.
             rebuild = (self.list_project != self.project or ids != [t["id"] for t in self.visible_tasks]
-                       or any(self.table.columns[n.lower()].width < w for n, w in zip(names, widths)))
+                       or any(self.table.columns[ColumnKey(n.lower())].width < w for n, w in zip(names, widths)))
             if rebuild:
                 self.table.clear(columns=True)
                 self.table.add_column("Light", key="light", width=1)
@@ -534,7 +535,7 @@ class OrchApp(App[None]):
                 self._select(event.row_key.value)
 
     @property
-    def task(self) -> Row | None:
+    def task(self) -> Row | None:  # type: ignore[override]
         return next((t for t in self.visible_tasks if t["id"] == self.view.selected), None)
 
     def _overview(self, *, refresh: bool = False) -> None:
@@ -578,6 +579,7 @@ class OrchApp(App[None]):
 
     @on(Tabs.TabActivated, "#projects")
     def change_project(self, event: Tabs.TabActivated) -> None:
+        assert event.tab.id is not None
         project = self.projects[int(event.tab.id.removeprefix("project-"))]
         if project != self.project:
             self.opened_task = None

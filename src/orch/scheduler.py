@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
 import logging
-import os
+import os  # noqa: F401
 from pathlib import Path
 
 import psutil
@@ -93,7 +93,8 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
         for record in runnable(store, ignore_pid=ignore_pid):
             if len(launched) >= free:
                 break
-            profile = config.profiles.get(record.meta.get("profile"))
+            profile_name = record.meta.get("profile")
+            profile = config.profiles.get(profile_name) if isinstance(profile_name, str) else None
             if profile and worker_block(config.server.data_dir, profile.worker, datetime.now().astimezone()):
                 continue
             project_name = record.meta["project"]

@@ -12,6 +12,7 @@ import queue
 import subprocess
 import threading
 import time
+from typing import Any
 
 import psutil
 
@@ -70,7 +71,7 @@ def kill_tree(pid: int, *, created: float | None = None) -> bool:
 def run_streaming(
     args: list[str], *, cwd: Path, stdin_text: str | None,
     encoding: str = "utf-8", timeout_s: float | None,
-    on_stdout_line: Callable[[str], None] | None = None,
+    on_stdout_line: Callable[[str], Any] | None = None,
     stderr_path: Path | None = None, abort: threading.Event | None = None,
     env: dict | None = None,
     on_spawn: Callable[[int], None] | None = None,
@@ -99,6 +100,7 @@ def run_streaming(
                 stderr=stderr, env=env,
             )
             assert process.stdin is not None and process.stdout is not None
+            proc_stdin, proc_stdout = process.stdin, process.stdout
             descendants: dict[int, psutil.Process] = {}
             parent_created = process_created(process.pid)
 
@@ -150,7 +152,7 @@ def run_streaming(
 
             def read_stdout() -> None:
                 try:
-                    with io.TextIOWrapper(process.stdout, encoding=encoding,
+                    with io.TextIOWrapper(proc_stdout, encoding=encoding,
                                           errors="replace", newline="") as stream:
                         for line in stream:
                             if stop_reading.is_set():
@@ -185,7 +187,7 @@ def run_streaming(
 
             def write_stdin() -> None:
                 try:
-                    with process.stdin as stream:
+                    with proc_stdin as stream:
                         if stdin_text is not None:
                             stream.write(stdin_text.encode("utf-8"))
                 except BrokenPipeError:

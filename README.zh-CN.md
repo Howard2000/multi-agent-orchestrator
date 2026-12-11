@@ -34,8 +34,8 @@
 0.1 版。已在一个真实的 C++/MSBuild 项目上日常使用，但还很年轻。
 
 - **以 Windows 10/11 为主**，Linux 和 macOS 未测试。
-- Worker：**Codex CLI**（另有一个实验性的 Claude Code Worker 适配器）。
-- 规划者：围绕 **Claude Code** 设计（任何能执行 `orch` 命令的 agent 或脚本都可以）。
+- Worker：**Codex CLI**（另支持 **Antigravity CLI** `type: antigravity`，以及实验性的 Claude Code Worker 适配器）。
+- 规划者：围绕 **Claude Code** 与 **Antigravity** 设计（任何能执行 `orch` 命令的 agent 或脚本都可以）。
 
 ## 前置条件
 
@@ -96,13 +96,15 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
    ```
 4. **批准与合入（只能由人执行）**：`orch approve T-0007 --merge`，或在 TUI 里按 `a`。只批准不合入时任务停在 `approved`，之后用 `orch merge`（TUI 里按 `m`）或手工 `git merge` 合入，orch 会自动识别手工合并。
 
-### 让 Claude Code 来驱动
+### 让 Claude Code 或 Antigravity 来驱动
 
 ```powershell
 uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
+# 或接入 Antigravity（写入 .agents/skills/orch-workflow/SKILL.md 与 .agents/hooks.json 拦截）：
+uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-这会在目标项目里安装 `orch-workflow` skill、`orch` 命令的权限，以及阻止该会话批准或合并的 hook 和 deny 规则。之后由 Claude 写任务说明、提交、在后台等待、审查，你只负责批准。
+这会在目标项目里安装 `orch-workflow` skill、对应权限配置以及阻止该会话批准、合并或启动 autopilot 的 PreToolUse hook。之后由规划者写任务说明、提交、在后台等待、审查，你只负责批准。
 
 ## Server 和 TUI
 

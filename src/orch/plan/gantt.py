@@ -8,6 +8,7 @@ import json
 import re
 
 from orch.plan.model import PlanError
+from orch.plan.model import Milestone
 from orch.plan.progress import ProjectProgress
 from orch.states import TERMINAL
 
@@ -74,8 +75,8 @@ def to_mermaid(progress: ProjectProgress, rows: list[GanttRow]) -> str:
     lines = ["gantt", f"    title {_title(progress.project)}",
              "    dateFormat YYYY-MM-DD", "    axisFormat %m-%d"]
     milestone_ids = {m.id for m in progress.milestones}
-    sections = [(m, [row for row in rows if row.milestone == m.id])
-                for m in progress.milestones]
+    sections: list[tuple[Milestone | None, list[GanttRow]]] = [
+        (m, [row for row in rows if row.milestone == m.id]) for m in progress.milestones]
     unassigned = [row for row in rows if row.milestone not in milestone_ids]
     if unassigned:
         sections.append((None, unassigned))
@@ -143,7 +144,7 @@ def to_csv(progress: ProjectProgress, rows: list[GanttRow], dialect: str) -> str
                 labels.append(f"orch-{row.state}")
             links = [tasks[dep] for dep in row.depends_on if dep in tasks]
             writer.writerow([tasks[row.id], row.title, "Task", status, row.planned_start, row.planned_end,
-                             milestones.get(row.milestone, ""), " ".join(labels), f"orch task {row.id}"]
+                             milestones.get(row.milestone or "", ""), " ".join(labels), f"orch task {row.id}"]
                             + links + [""] * (count - len(links)))
     else:
         raise PlanError(f"gantt: unknown CSV dialect {dialect!r}")

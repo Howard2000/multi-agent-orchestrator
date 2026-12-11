@@ -244,8 +244,8 @@ def _latest(record: TaskRecord, kind: str) -> dict:
 
 
 def _check_review_state(record: TaskRecord) -> None:
-    entry = next((e for e in reversed(record.events.read({"state"}))
-                  if e.get("to") == State.AWAITING_REVIEW.value), {})
+    entry: dict[str, Any] = next((e for e in reversed(record.events.read({"state"}))
+                                 if e.get("to") == State.AWAITING_REVIEW.value), {})
     if entry.get("reason") == "audit_violation":
         raise _Stop(f"audit_violation:{record.id}")
     if entry.get("over_budget") is True:
@@ -300,7 +300,7 @@ class _Loop:
             fields["event_id"] = uuid4().hex
         payload = dict(step=step, task_id=task_id, **fields)
         self.events.append("autopilot", **payload)
-        if mirror:
+        if mirror and task_id is not None:
             self.pending_events.setdefault(task_id, []).append(payload)
             self.mirror_events(task_id)
 
@@ -397,9 +397,10 @@ class _Loop:
         for item in self.items:
             if item.id in merged:
                 continue
-            record = records.get(item.id)
-            if item.id in state.failed_ids and record and record.state == State.FAILED:
-                if state.counters["failures"] >= state.budgets["max_failures"]:
+            existing = records.get(item.id)
+            if item.id in state.failed_ids and existing and existing.state == State.FAILED:
+                max_failures = state.budgets["max_failures"]
+                if max_failures is not None and state.counters["failures"] >= max_failures:
                     state.current_task = item.id
                     raise _Stop(f"task_failed:{item.id}:{state.failed_ids[item.id]}")
                 skipped.append(item.id)
@@ -563,7 +564,8 @@ class _Loop:
             state.failed_ids[item.id] = reason
             state.counters["failures"] += 1
             self.event("task_failed", reason=reason)
-            if state.counters["failures"] >= state.budgets["max_failures"]:
+            max_failures = state.budgets["max_failures"]
+            if max_failures is not None and state.counters["failures"] >= max_failures:
                 raise _Stop(f"task_failed:{item.id}:{reason}")
             self.save()
         elif record.state == State.ABANDONED:

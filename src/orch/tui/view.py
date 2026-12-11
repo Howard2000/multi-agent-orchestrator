@@ -6,7 +6,7 @@ from itertools import groupby
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal
+from typing import Any, Literal
 
 from orch.attention import light_group, needs_me
 from orch.config import Config
@@ -36,7 +36,7 @@ LIGHTS = {
 def spinner_frame(frame: int, animation: bool = True, state: str | None = None) -> str:
     if not animation:
         return LIGHTS["running"][0]
-    frames = SPINNERS.get(state, SPINNER) if state is not None else SPINNER
+    frames = next((v for k, v in SPINNERS.items() if k.value == state), SPINNER) if state is not None else SPINNER
     return frames[frame % len(frames)]
 
 
@@ -178,7 +178,7 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
             status = status or ("passed" if event.get("ok", True) else "failed")
             outcomes.append(" ".join(filter(None, (event.get("name") or event.get("check"), status))))
         lines.append(f"{kind.title()}   {', '.join(outcomes) or '—'}")
-    error = next((e for e in reversed(events) if e["type"] == "error"), {})
+    error: dict[str, Any] = next((e for e in reversed(events) if e["type"] == "error"), {})
     reason = next((e["reason"] for e in reversed(events) if e["type"] == "state" and e.get("reason")), None)
     if error or reason:
         lines.append("Last error / hint   " + " · ".join(filter(None, (

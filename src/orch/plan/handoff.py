@@ -3,6 +3,7 @@
 from datetime import date, datetime, timezone
 from pathlib import Path
 import re
+from typing import Any
 
 from orch.config import Config
 from orch.plan.progress import ProjectProgress
@@ -17,8 +18,8 @@ def write_task_note(config: Config, record: TaskRecord, *, diffstat: str) -> Pat
         return None
     spec = record.spec()
     events = record.events.read()
-    approval = next((e for e in reversed(events)
-                     if e.get("type") == "human" and e.get("action") in {"approve", "mark_merged"}), {})
+    approval: dict[str, Any] = next((e for e in reversed(events)
+                                    if e.get("type") == "human" and e.get("action") in {"approve", "mark_merged"}), {})
     codex = [e for e in events if e.get("type") == "codex"]
     tokens_in = sum(e.get("tokens_in", 0) for e in codex)
     tokens_out = sum(e.get("tokens_out", 0) for e in codex)
@@ -107,7 +108,8 @@ def render_briefing(progress: ProjectProgress, config: Config, *, recent: int = 
     merged = [t for t in progress.tasks if t.state == "merged" and t.actual_end is not None
               and (project.notes_dir / f"{t.id}.md").is_file()]
 
-    def ended(task_id: str, timestamp: datetime) -> tuple[datetime, str]:
+    def ended(task_id: str, timestamp: datetime | None) -> tuple[datetime, str]:
+        assert timestamp is not None
         return timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp, task_id
 
     merged.sort(key=lambda t: ended(t.id, t.actual_end), reverse=True)

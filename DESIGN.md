@@ -282,7 +282,7 @@ orch plan import plan.csv --project cpp-app   # 生成/更新 plans/cpp-app.yaml
 
 Claude Code 典型流程：读代码 → 写 `tasks/*.md` → `orch submit` → 后台 `orch wait` → 收到通知后 `orch report` / `orch diff` 审查 → `--pass` 或 `--request-changes` → 向人汇报，人点 approve。
 
-新项目 `.claude/settings.json` 放行：`Bash(orch:*)`、`PowerShell(orch *)`。
+新项目 `.claude/settings.json` 放行：`Bash(orch:*)`、`PowerShell(orch *)`（由 `orch setup-claude` 安装）。接入 Antigravity 时运行 `orch setup-agy <target> --project <name>`，写入 `.agents/skills/orch-workflow/SKILL.md` 与 `.agents/hooks.json`（`orch.agy_hook` 在 `PreToolUse` 返回 `{"decision": "deny"}` 拦截 L2/autopilot 启动命令）。
 
 ---
 
@@ -300,7 +300,7 @@ src/orch/
   scheduler.py        # 无常驻 daemon 的有界并发调度（FIFO、依赖、项目并发）
   recovery.py         # 驱动死亡 reconcile、自动恢复、手工合并识别
   launch.py           # 后台驱动/服务进程的启动参数
-  workers/            # Worker 适配层：codex.py（参数、stdin、--json 解析）、claude_code.py（实验）
+  workers/            # Worker 适配层：codex.py（--json 解析）、antigravity.py（agy stream-json）、claude_code.py（实验）
   runner.py           # build/test 执行、MSBuild 错误解析
   worktree.py         # worktree 创建/清理、审计快照、合并（含 base 检出在其他 worktree）
   events.py states.py store.py   # 事件、状态机、文件存储
@@ -310,6 +310,7 @@ src/orch/
   tui/                # textual 界面（可选依赖 orch[tui]）
   plan/               # 计划、进度、交接、甘特导出
   claude_setup.py claude_hook.py # 目标项目的 Claude 接入与 L2 拦截 hook
+  agy_setup.py agy_hook.py       # 目标项目的 Antigravity 接入与 PreToolUse 拦截 hook
   assets/             # 网页看板静态文件、orch-workflow skill 模板
 rules/example.md      # standing rules 示例（真实项目的规则放在其规划仓库）
 ```

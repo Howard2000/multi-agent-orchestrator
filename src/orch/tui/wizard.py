@@ -166,7 +166,8 @@ class ProjectWizard(ModalScreen[str | None]):
                 elif not path.is_dir() or git(["rev-parse", "--is-inside-work-tree"], path, check=False).strip() != "true":
                     raise ConfigError(f"{path}: expected a git work tree")
             elif self.step == 1:
-                validate_name(self.input_value("project-name"), self.original.get(("projects",), {}) or {})
+                existing = self.original.get(("projects",), {})
+                validate_name(self.input_value("project-name"), existing if isinstance(existing, dict) else {})
                 if not self.selected("base-branch") or not self.input_value("worktree-root").strip():
                     raise ConfigError("Choose a base branch and a worktree root")
             elif self.step == 2:
@@ -200,7 +201,7 @@ class ProjectWizard(ModalScreen[str | None]):
         else:
             branch = None
             info = inspect_repo(path)
-            repo, branches, default = info.root, info.branches, info.default_branch
+            repo, branches, default = info.root, info.branches, info.default_branch or ""
             if not branches:
                 raise ConfigError(f"{repo}: a local branch with a commit is required")
         if (repo, branch) != (self.repo, self.branch):
@@ -261,6 +262,7 @@ class ProjectWizard(ModalScreen[str | None]):
                          error_parser=self.selected("error-parser"))
         guess = BuildGuess(self.selected("build-system"), build, self.tests)
         worktrees = Path(self.input_value("worktree-root")).expanduser().resolve()
+        assert self.repo is not None
         snippet = project_snippet(name, self.repo, self.selected("base-branch"), guess,
                                   worktree_root=worktrees, **self.guard_values())
         self.review_doc = deepcopy(self.original)
@@ -294,10 +296,12 @@ class ProjectWizard(ModalScreen[str | None]):
                 if self.step == 0:
                     self.configure_source()
                 elif self.step == 1 and self.branch is None:
+                    assert self.repo is not None
                     verify_base_branch(self.repo, self.selected("base-branch"))
                 elif self.step == 3:
                     self.review()
                 elif self.step == 4:
+                    assert self.review_doc is not None and self.repo is not None
                     save_project(self.review_doc, self.text, name, self.repo, self.selected("base-branch"),
                                  initial_branch=self.branch)
                 elif self.step == 5:

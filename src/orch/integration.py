@@ -164,7 +164,7 @@ def get(config: Config, project: str | Project, branch: str) -> IntegrationBranc
 
 def list_branches(config: Config, project: str | Project | None = None) -> list[IntegrationBranch]:
     projects = config.projects.values() if project is None else [_project(config, project)]
-    result = []
+    result: list[IntegrationBranch] = []
     for item in projects:
         with _registry(config, item) as (_, branches):
             result.extend(branches.values())
@@ -227,12 +227,13 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
             log = out / f"{stem}.{index}.log"
         logs.append(str(log))
         try:
+            run_result: runner.BuildResult | runner.TestResult
             if isinstance(spec, BuildSpec):
-                result = runner.run_build(spec, target, log)
+                run_result = runner.run_build(spec, target, log)
             else:
-                result = runner.run_test(spec, target, log)
-            if not result.ok:
-                return name, str(log), f"{name} failed (exit {result.exit_code})"
+                run_result = runner.run_test(spec, target, log)
+            if not run_result.ok:
+                return name, str(log), f"{name} failed (exit {run_result.exit_code})"
         except Exception as exc:
             # A command that cannot start or whose output cannot be evaluated
             # also invalidates the merge.
@@ -262,7 +263,7 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
 
 def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
     record.transition(State.FAILED, reason=reason)
-    record.events.append("error", branch=branch, reason=reason, **details)
+    record.events.append("error", None, branch=branch, reason=reason, **details)
     (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
 
 

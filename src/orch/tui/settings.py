@@ -18,7 +18,7 @@ from textual.message import Message
 from textual.widgets import Button, DataTable, Input, Label, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
-from orch.config import (DEFAULT_BRANCH_NAME, MERGE_METHODS, CodexConfig, Config, ConfigError,
+from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
                          EFFORTS, Limits, SANDBOXES, load_config)
 from orch.doctor import DoctorReport, run_doctor
 from orch.server_state import read_state
@@ -215,12 +215,22 @@ class SettingsForm(VerticalScroll):
         elif section == "Workers":
             for name, base in panel.worker_paths().items():
                 yield Label(name, classes="heading", markup=False)
-                yield from fields(base, [choice("type", "codex", ("codex", "claude-code"))])
-                codex = doc.get((*base, "type"), "codex") == "codex"
-                command = "executable" if not codex and "executable" in doc.get(base) else "wrapper"
-                yield from fields(base, [Field(command), Field("common_args", [], "lines"), Field("encoding", "utf-8")])
-                if codex:
-                    yield from fields(base, [Field("sandbox_preflight", True, "bool"), Field("sandbox_repair_hint")])
+                yield from fields(base, [choice("type", "codex", ("codex", "claude-code", "antigravity"))])
+                kind = doc.get((*base, "type"), "codex")
+                if kind == "antigravity":
+                    yield from fields(base, [
+                        Field("executable", "agy"),
+                        choice("mode", "accept-edits", AGY_MODES),
+                        Field("sandbox", True, "bool"),
+                        Field("common_args", [], "lines"),
+                        Field("encoding", "utf-8"),
+                    ])
+                else:
+                    codex = kind == "codex"
+                    command = "executable" if not codex and "executable" in doc.get(base) else "wrapper"
+                    yield from fields(base, [Field(command), Field("common_args", [], "lines"), Field("encoding", "utf-8")])
+                    if codex:
+                        yield from fields(base, [Field("sandbox_preflight", True, "bool"), Field("sandbox_repair_hint")])
         elif section in ("Profiles", "Routing", "Tests"):
             table = DataTable(id="settings-table", cursor_type="row", show_row_labels=False)
             panel.populate_entries(table)
@@ -440,12 +450,26 @@ class SettingsView(Vertical):
                 target = ("workers", "codex")
                 doc.set(target, doc.get(prefix))
                 doc.remove(prefix)
+            prev = doc.get((*target, "type"), "codex")
             if kind == "codex":
                 allowed = {"type", *CodexConfig.__dataclass_fields__}
-                if "executable" in doc.get(target):
+                if prev == "antigravity":
+                    exe = doc.get((*target, "executable"))
+                    doc.set((*target, "wrapper"), "codex" if not exe or exe == "agy" else exe)
+                    if "common_args" in doc.get(target):
+                        doc.remove((*target, "common_args"))
+                elif "executable" in doc.get(target):
                     doc.set((*target, "wrapper"), doc.get((*target, "executable")))
+            elif kind == "antigravity":
+                allowed = {"type", *AntigravityConfig.__dataclass_fields__} - {"name"}
+                if prev != "antigravity":
+                    doc.set((*target, "executable"), "agy")
+                    if "common_args" in doc.get(target):
+                        doc.remove((*target, "common_args"))
             else:
                 allowed = {"type", "common_args", "encoding", "executable", "wrapper", "permission_mode"}
+                if prev == "antigravity" and "common_args" in doc.get(target):
+                    doc.remove((*target, "common_args"))
             doc.set((*target, "type"), kind)
             for key in list(doc.get(target)):
                 if key not in allowed:

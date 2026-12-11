@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 from yaml import SafeLoader
 
-from orch.config import (BuildSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, PassIf, Profile,
+from orch.config import (AntigravityConfig, BuildSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, PassIf, Profile,
                          Project, Routing, RoutingRule, ServerConfig, TestSpec, load_config)
 from orch.locks import FileLock, LockError
 
@@ -334,7 +334,9 @@ class ConfigDoc:
             case ("codex", _):
                 schema = CodexConfig
             case ("workers", name, _):
-                schema = (ClaudeCodeConfig if self.get(("workers", name, "type")) == "claude-code"
+                kind = self.get(("workers", name, "type"))
+                schema = (ClaudeCodeConfig if kind == "claude-code"
+                          else AntigravityConfig if kind == "antigravity"
                           else CodexConfig)
             case ("routing", "default"):
                 profiles = self.get(("profiles",), {})

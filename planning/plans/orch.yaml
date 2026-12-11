@@ -2,6 +2,7 @@ project: orch
 milestones:
   - { id: MS-quota, title: "Resume automatically after the worker's quota window", due: 2026-12-12 }
   - { id: MS-notify, title: "Tray and notifications (M5-05)", due: 2026-12-14 }
+  - { id: MS-agy, title: "Antigravity planner and worker integration", due: 2026-12-12 }
   - { id: MS-autopilot, title: "Autopilot: unattended work towards a milestone", due: 2026-12-24 }
   - { id: MS-0.2, title: "Release 0.2.0", due: 2026-12-28 }
   - { id: MS-stats, title: "Statistics and evaluation (M4)", due: 2027-01-06 }
@@ -26,3 +27,4 @@ tasks:
   - { id: O-012, milestone: MS-ux, title: "Compact Settings form; Codex session file path in the Overview", start: 2027-01-04, days: 1 }
   - { id: O-013, milestone: MS-ux, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour", start: 2027-01-06, days: 4 }
   - { id: O-014, milestone: MS-mcp, title: "MCP server exposing L1 operations; wait stays on the CLI", start: 2027-01-12, days: 2 }
+  - { id: O-015, milestone: MS-agy, title: "Antigravity planner setup (setup-agy) and agy CLI worker adapter", start: 2026-12-11, days: 1 }

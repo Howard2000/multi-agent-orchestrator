@@ -9,7 +9,7 @@ import subprocess
 import threading
 from typing import Mapping, Protocol
 
-from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile
+from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile
 from orch.proc import ProcResult
 
 
@@ -62,6 +62,7 @@ class Worker(Protocol):
 
 
 def get_worker(config: Config, profile: Profile) -> Worker:
+    from orch.workers.antigravity import AntigravityWorker
     from orch.workers.claude_code import ClaudeCodeWorker
     from orch.workers.codex import CodexWorker
 
@@ -74,6 +75,8 @@ def get_worker(config: Config, profile: Profile) -> Worker:
         return CodexWorker(worker)
     if isinstance(worker, ClaudeCodeConfig):
         return ClaudeCodeWorker(worker)
+    if isinstance(worker, AntigravityConfig):
+        return AntigravityWorker(worker)
     raise ConfigError(f"{config.path}: workers.{profile.worker} has an unsupported config")
 
 

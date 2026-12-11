@@ -28,7 +28,7 @@ from orch.ops import Launch
 from orch.plan.model import PlanError
 from orch.proc import process_created
 from orch.server_state import ServerError, ServerState, read_state, remove_state, write_state
-from orch.store import StoreError, TaskStore
+from orch.store import StoreError, TaskRecord, TaskStore
 from orch.tray import run_tray
 from orch.taskspec import TaskSpecError
 from orch.web import api, sse
@@ -104,8 +104,10 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
         config = replace(config, server=replace(config.server, data_dir=state_dir))
     store = TaskStore(config.server.data_dir)
     assets = static_dir if static_dir is not None else files("orch").joinpath("assets", "web")
-    if launch is None:
-        launch = lambda record: launch_driver(config, record)
+    def default_launch(record: TaskRecord) -> int:
+        return launch_driver(config, record)
+
+    active_launch: Launch = launch if launch is not None else default_launch
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -114,6 +116,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
         def parse_request(self) -> bool:
             if not super().parse_request():
                 return False
+            assert isinstance(self.server, ThreadingHTTPServer)
             bound_port = self.server.server_port
             allowed = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}", f"[::1]:{bound_port}"}
             hosts = self.headers.get_all("Host", [])
@@ -196,20 +199,23 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 # Attribution only: authenticated clients may say they are the TUI. Any
                 # other value (including "cli" or the reserved "auto") stays "api".
                 by = "tui" if self.headers.get_all("X-Orch-By", []) == ["tui"] else "api"
+                result: Any
                 if action == "submit":
                     body = self.write_body({"spec": str, "profile": str, "base_branch": str, "ignore_deps": bool})
                     if not body.get("spec") or "\x00" in body["spec"]:
                         raise api.APIError(400, "Expected a task spec path")
-                    result = ops.submit(config, store, Path(body.pop("spec")), launch=launch, by=by, **body)
+                    result = ops.submit(config, store, Path(body.pop("spec")), launch=active_launch, by=by, **body)
                 elif action == "schedule":
                     self.write_body({})
-                    result = ops.schedule_now(config, store, launch=launch)
+                    result = ops.schedule_now(config, store, launch=active_launch)
                 elif action == "abort":
                     self.write_body({})
+                    assert task_id is not None
                     result = ops.abort(config, store, task_id, by=by)
                 else:
                     body = self.write_body({"reason": str, "profile": str})
-                    result = ops.reopen(config, store, task_id, launch=launch, by=by, **body)
+                    assert task_id is not None
+                    result = ops.reopen(config, store, task_id, launch=active_launch, by=by, **body)
                 self.respond(201 if action == "submit" else 200, asdict(result))
             except (api.APIError, ops.OpsError) as exc:
                 self.respond(exc.status, {"error": str(exc)}, allow=exc.status == 405)
@@ -334,7 +340,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 error = None
                 launched = 0
                 try:
-                    launched = len(scheduler.schedule(config, store, launch=launch))
+                    launched = len(scheduler.schedule(config, store, launch=active_launch))
                 except Exception as exc:
                     error = str(exc)
                     print(f"orch serve scheduler: {exc}", file=sys.stderr, flush=True)
@@ -403,7 +409,7 @@ def run_server(config: Config, *, host: str, port: int, open_browser: bool = Fal
             state = ServerState(pid, created, host, server.server_port, _url(host, server.server_port),
                                 token, started, __version__,
                                 str(config.path.resolve()), schedule_interval)
-            server.service_actions = poll_stop
+            server.service_actions = poll_stop  # type: ignore[method-assign]
             write_state(data_dir, state)
             if tray:
                 thread = threading.Thread(target=run_tray, name="orch-tray", args=(config,),

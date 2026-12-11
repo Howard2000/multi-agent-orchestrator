@@ -80,3 +80,40 @@ def test_concurrent_append(tmp_path: Path) -> None:
 def test_all_types(tmp_path: Path, event_type: str) -> None:
     log = EventLog(tmp_path / "events.jsonl", "T1")
     assert log.append(event_type)["type"] == event_type
+
+
+
+@pytest.mark.slow
+def test_multiprocess_append(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    path = tmp_path / "events.jsonl"
+    script = (
+        "import sys; from pathlib import Path; from orch.events import EventLog; "
+        "log = EventLog(Path(sys.argv[1]), 'T1'); worker = int(sys.argv[2]); "
+        "[log.append('codex_event', worker=worker, index=i) for i in range(25)]"
+    )
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(path), str(w)]) for w in range(4)]
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 100
+    events = [json.loads(line) for line in lines]
+    assert {(e["worker"], e["index"]) for e in events} == {(w, i) for w in range(4) for i in range(25)}
+
+
+
+def test_append_lock_timeout_raises_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from orch.locks import LockError
+
+    @contextmanager
+    def failing_lock(*args, **kwargs):
+        raise LockError("timed out")
+        yield
+
+    monkeypatch.setattr("orch.events.file_write_lock", failing_lock)
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    with pytest.raises(OSError, match="timed out"):
+        log.append("state", reason="test")

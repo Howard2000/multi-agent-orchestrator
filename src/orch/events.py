@@ -7,6 +7,8 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from orch.locks import LockError, file_write_lock
+
 
 EVENT_TYPES = frozenset({"state", "codex", "codex_event", "build", "test", "audit", "review", "human", "merge", "error", "handoff", "lock", "recovery", "quota", "planner", "autopilot"})
 
@@ -36,10 +38,14 @@ class EventLog:
             if round is not None:
                 event["round"] = round
             line = json.dumps(event, ensure_ascii=False, default=_json_default)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
-                stream.flush()
+            try:
+                with file_write_lock(self.path.with_suffix(".lock")):
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.path.open("a", encoding="utf-8") as stream:
+                        stream.write(line + "\n")
+                        stream.flush()
+            except LockError as exc:
+                raise OSError(str(exc)) from exc
         return json.loads(line)
 
     def read(self, types: set[str] | None = None) -> list[dict]:

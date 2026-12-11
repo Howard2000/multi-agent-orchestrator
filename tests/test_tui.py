@@ -516,7 +516,7 @@ def test_detail_pages_and_gantt(config: Config) -> None:
             body = app.query_one("#page-text", Static)
             for page, expected in [("timeline", "Round 1"), ("log", "Final answer"), ("diff", "+new")]:
                 tabs.active = "page-" + page
-                await until(lambda: expected in str(body.content))
+                await until(lambda exp=expected: exp in str(body.content))
             assert "Approved patch" in str(app.query_one("#page-title", Static).content)
             files.focus()
             await pilot.press("j", "enter")
@@ -794,7 +794,7 @@ def test_log_scroll_and_event_cursor(config: Config, monkeypatch: pytest.MonkeyP
                 command = f"follow={follow}"
                 record.events.append("codex_event", kind="command", cmd=command)
                 app.refresh_data()
-                await until(lambda: command in str(body.content))
+                await until(lambda cmd=command: cmd in str(body.content))
                 # Following happens on the next layout refresh; under full-suite load one
                 # pause is not always enough, so wait for it (bounded by `until`'s timeout).
                 if follow:

@@ -127,7 +127,7 @@ def load_plan(path: Path, *, text: str | None = None) -> Plan:
                 fail(entry, "days must be a positive integer")
             if (start is None) != (days is None):
                 fail(entry, "start and days must be provided together")
-            if start is not None and days > (date.max - start).days:
+            if start is not None and days is not None and days > (date.max - start).days:
                 fail(entry, "start + days exceeds the date range")
             dependencies = value.get("depends_on", [])
             if not isinstance(dependencies, list):

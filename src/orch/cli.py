@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import psutil
 
 from orch import __version__, autopilot, integration, ops, planner
+from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
@@ -665,6 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     setup.add_argument("--tasks-dir", type=Path)
     setup.add_argument("--shared", action="store_true")
     setup.add_argument("--dry-run", action="store_true")
+    setup_agy_cmd = commands.add_parser("setup-agy", help="Install the Antigravity workflow and approval guard")
+    setup_agy_cmd.add_argument("target", type=Path)
+    setup_agy_cmd.add_argument("--project", required=True)
+    setup_agy_cmd.add_argument("--tasks-dir", type=Path)
+    setup_agy_cmd.add_argument("--dry-run", action="store_true")
     run = commands.add_parser("run", help="Run a task in the foreground")
     run.add_argument("task", type=Path)
     run.add_argument("--profile")
@@ -838,6 +844,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Tasks dir: {tasks_dir}")
             print(f"Added allow: {_json(result.added_allow)}")
             print(f"Added deny: {_json(result.added_deny)}")
+            print(f"Hook added: {result.hook_added}")
+            return 0
+        if args.command == "setup-agy":
+            if args.project not in config.projects:
+                raise SetupError(f"Unknown project {args.project!r}; known projects: "
+                                 + (", ".join(config.projects) or "(none)"))
+            config_path = config.path.resolve()
+            tasks_dir = (args.tasks_dir or config.project(args.project).tasks_dir).resolve()
+            result = setup_agy(args.target, args.project, config_path, tasks_dir=tasks_dir,
+                               dry_run=args.dry_run)
+            if args.dry_run:
+                print("DRY RUN")
+            print(f"Skill: {result.skill_path}")
+            print(f"Hooks: {result.hooks_path}")
+            print(f"Command: {orch_command_prefix(config_path)}")
+            print(f"Tasks dir: {tasks_dir}")
             print(f"Hook added: {result.hook_added}")
             return 0
         if args.command == "doctor":

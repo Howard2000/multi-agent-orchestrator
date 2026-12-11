@@ -34,8 +34,8 @@
 Version 0.1 — used daily on a real C++/MSBuild code base, but young.
 
 - **Windows 10/11 first.** Linux and macOS are untested.
-- Worker: **Codex CLI** (a Claude Code worker adapter exists but is experimental).
-- Planner: designed around **Claude Code** (any agent or script that can run the `orch` CLI works).
+- Worker: **Codex CLI** (plus **Antigravity CLI** via `type: antigravity`; a Claude Code worker adapter exists but is experimental).
+- Planner: designed around **Claude Code** and **Antigravity** (any agent or script that can run the `orch` CLI works).
 
 ## Requirements
 
@@ -96,13 +96,15 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
    ```
 4. **Approve and merge (human only)** — `orch approve T-0007 --merge`, or press `a` in the TUI. Approving without merging leaves the task `approved`; merge later with `orch merge` (`m` in the TUI) or by hand — orch detects manual merges.
 
-### Let Claude Code drive
+### Let Claude Code or Antigravity drive
 
 ```powershell
 uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
+# Or for Antigravity (.agents/skills/orch-workflow/SKILL.md + .agents/hooks.json guard):
+uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-installs an `orch-workflow` skill, permissions for the `orch` CLI, and a hook plus deny rules that stop the session from approving or merging. Claude then writes specs, submits, waits in the background and reviews; you approve.
+installs an `orch-workflow` skill, permissions for the `orch` CLI (for Claude Code), and a PreToolUse hook (plus deny rules on Claude Code) that stop the session from approving or merging. The planner then writes specs, submits, waits in the background and reviews; you approve.
 
 ## Server and TUI
 

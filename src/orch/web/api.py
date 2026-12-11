@@ -57,7 +57,8 @@ def task_record(store: TaskStore, task_id: str) -> TaskRecord:
 
 def quota_until(config: Config, record: TaskRecord, alive: bool, blocks: dict[str, WorkerBlock],
                 events: list[dict] | None = None) -> str | None:
-    profile = config.profiles.get(record.meta.get("profile"))
+    profile_name = record.meta.get("profile")
+    profile = config.profiles.get(profile_name) if isinstance(profile_name, str) else None
     block = blocks.get(profile.worker) if profile else None
     if block is None:
         return None
@@ -171,7 +172,7 @@ def task_sessions(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
     meta = task_record(store, task_id).meta
     current = meta.get("session")
     running = meta.get("state") in {state.value for state in RUNNING_STATES} and bool(current)
-    if running and current not in sessions:
+    if running and isinstance(current, str) and current not in sessions:
         sessions[current] = {"session": current, "rounds": [], "first_ts": None, "last_ts": None,
                              "profiles": [], "restarted": restarted}
     for session, entry in sessions.items():
@@ -339,7 +340,8 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
         if not driver_alive(record):
             continue
         meta = record.meta
-        profile = config.profiles.get(meta.get("profile"))
+        profile_name = meta.get("profile")
+        profile = config.profiles.get(profile_name) if isinstance(profile_name, str) else None
         total = meta.get("tokens_billable", 0)
         agent = {key: meta.get(key) for key in ("project", "title", "profile", "round", "session", "validation_mode")}
         agent.update(task=record.id, state=record.state.value, pid=meta["pid"], started=None,

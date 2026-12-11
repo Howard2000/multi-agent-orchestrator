@@ -939,3 +939,21 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
         assert not called and not record.events.read({"lock"})
         assert record.state == (State.ABANDONED if outcome == "abort" else State.FAILED)
         assert record.events.tail(1)[0]["reason"] == ("aborted" if outcome == "abort" else "task_timeout")
+
+
+
+def test_inplace_prep_failure_keeps_worktree_diff_in_report(pipeline_env: PipelineEnv) -> None:
+    from orch.config import Project
+
+    repo = pipeline_env.config.project("demo").repo
+    (repo / "README.md").write_text("dirty change\n", encoding="utf-8")
+    pipeline_env.config.projects["demo"] = replace(
+        pipeline_env.config.project("demo"),
+        isolation="in-place",
+        base_branch="other-branch",
+    )
+    with pytest.raises(WorktreeError, match="other-branch"):
+        pipeline_env.run()
+    report = (pipeline_env.store.load("T1").dir / "report.md").read_text(encoding="utf-8")
+    assert "(No worktree.)" not in report
+    assert "README.md" in report

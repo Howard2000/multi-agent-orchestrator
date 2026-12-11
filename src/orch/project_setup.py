@@ -145,14 +145,14 @@ def _omit_defaults(values: dict[str, Any], schema: type) -> dict[str, Any]:
 def project_snippet(name: str, repo: Path, base: str, guess: BuildGuess, **overrides: Any) -> dict[str, Any]:
     validate_name(name)
     # Forward slashes: they match hand-written configs (D:/repo) and never need YAML escaping.
-    values = dict(repo=repo.resolve().as_posix(), base_branch=base,
-                  worktree_root=default_worktree_root(repo).as_posix(),
-                  standing_rules=f"rules/{name}.md", build=guess.build, tests=guess.tests)
+    values: dict[str, Any] = dict(repo=repo.resolve().as_posix(), base_branch=base,
+                                 worktree_root=default_worktree_root(repo).as_posix(),
+                                 standing_rules=f"rules/{name}.md", build=guess.build, tests=guess.tests)
     values.update(overrides)
     values["worktree_root"] = Path(values["worktree_root"]).as_posix()
-    if values["build"] is not None:
+    if isinstance(values["build"], dict):
         values["build"] = _omit_defaults(values["build"], BuildSpec)
-    values["tests"] = [_omit_defaults(t, TestSpec) for t in values["tests"]]
+    values["tests"] = [_omit_defaults(t, TestSpec) for t in values["tests"] or []]
     return _omit_defaults(values, Project)
 
 
@@ -187,9 +187,9 @@ def scaffold_planning(config_path: Path, name: str) -> list[Path]:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             path.mkdir()
-        except FileExistsError:
+        except FileExistsError as exc:
             if not path.is_dir():
-                raise ConfigError(f"{path}: expected planning directory")
+                raise ConfigError(f"{path}: expected planning directory") from exc
         else:
             created.append(path)
     contents = ((plan, yaml.safe_dump(dict(project=name, milestones=[], tasks=[]), sort_keys=False)),
@@ -200,9 +200,9 @@ def scaffold_planning(config_path: Path, name: str) -> list[Path]:
         try:
             with path.open("x", encoding="utf-8") as out:
                 out.write(content)
-        except FileExistsError:
+        except FileExistsError as exc:
             if not path.is_file():
-                raise ConfigError(f"{path}: expected planning file")
+                raise ConfigError(f"{path}: expected planning file") from exc
         else:
             created.append(path)
     return created
@@ -250,7 +250,8 @@ def create_empty_repo(parent: Path, name: str, branch: str = "main") -> Path:
 
 
 def preview_project(doc: ConfigDoc, name: str, snippet: dict[str, Any]) -> str:
-    validate_name(name, doc.get(("projects",), {}) or {})
+    existing = doc.get(("projects",), {})
+    validate_name(name, existing if isinstance(existing, dict) else {})
     doc.set(("projects", name), snippet)
     text = doc.render()
     errors = doc.validate(text)

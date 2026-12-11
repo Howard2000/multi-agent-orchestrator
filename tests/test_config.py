@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from orch.config import ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
+from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
 from orch.config import PlannerConfig
 from orch.workers import get_worker, merge_env
 
@@ -731,4 +731,34 @@ def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
 def test_autopilot_invalid(data: dict, tmp_path: Path, key: str, value: Any) -> None:
     data["autopilot"] = {key: value}
     with pytest.raises(ConfigError, match=r"autopilot\." + key):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
+
+def test_antigravity_worker_config(data: dict, tmp_path: Path) -> None:
+    del data["codex"]
+    data["workers"] = {"agy": {"type": "antigravity"}}
+    data["profiles"]["default"]["worker"] = "agy"
+    config = parse_config(data, tmp_path / "orch.yaml")
+    worker_cfg = config.workers["agy"]
+    assert isinstance(worker_cfg, AntigravityConfig)
+    assert (worker_cfg.executable, worker_cfg.mode, worker_cfg.sandbox) == ("agy", "accept-edits", True)
+    worker = get_worker(config, config.profile("default"))
+    assert worker.name == "agy" and worker.type == "antigravity"
+
+    data["workers"]["agy"] = {"type": "antigravity", "executable": "bin/agy.cmd", "mode": "auto", "sandbox": False}
+    custom = parse_config(data, tmp_path / "orch.yaml").workers["agy"]
+    assert isinstance(custom, AntigravityConfig)
+    assert custom.executable == str(tmp_path / "bin/agy.cmd")
+    assert custom.mode == "auto" and custom.sandbox is False
+
+
+@pytest.mark.parametrize("worker,field", [
+    ({"type": "antigravity", "mode": "bad"}, "mode"),
+    ({"type": "antigravity", "sandbox": "yes"}, "sandbox"),
+    ({"type": "antigravity", "wrapper": "agy"}, "wrapper"),
+])
+def test_antigravity_worker_validation(data: dict, tmp_path: Path, worker: dict, field: str) -> None:
+    data["workers"] = {"test": worker}
+    with pytest.raises(ConfigError, match=f"workers.test.{field}"):
         parse_config(data, tmp_path / "orch.yaml")

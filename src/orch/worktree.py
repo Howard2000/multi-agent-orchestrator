@@ -1,6 +1,5 @@
 """Git worktree lifecycle, cumulative change auditing, and patch export."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import os
@@ -8,10 +7,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from typing import Protocol
 
 
 ORCH_TMP = ".orch-tmp"
-SandboxDelete = Callable[[Path, Path], bool]
+class SandboxDelete(Protocol):
+    def __call__(self, target: Path, cwd: Path) -> bool: ...
 
 
 class WorktreeError(Exception):

@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+
+from orch.locks import LockError, file_write_lock
 import time
 from urllib.parse import quote
 
@@ -56,13 +58,13 @@ _MONTH_DATE = re.compile(
 _TIME = re.compile(r"(?:\bat\s+|在\s*)" + _CLOCK, re.I)
 
 
-def _clock(hour: str, minute: str, marker: str | None) -> dict[str, int]:
+def _clock(hour: str, minute: str, marker: str | None) -> tuple[int, int]:
     value = int(hour)
     if marker:
         if not 1 <= value <= 12:
             raise ValueError("invalid 12-hour time")
         value = value % 12 + (12 if marker.casefold() == "pm" else 0)
-    return {"hour": value, "minute": int(minute), "second": 0, "microsecond": 0}
+    return value, int(minute)
 
 
 def _reset_candidate(match: re.Match[str], now: datetime) -> datetime:
@@ -73,14 +75,16 @@ def _reset_candidate(match: re.Match[str], now: datetime) -> datetime:
         return datetime.fromtimestamp(int(match[1]), tz=now.tzinfo)
     if match.re is _MONTH_DATE:
         month, day, year, hour, minute, marker = match.groups()
+        clock_hour, clock_minute = _clock(hour, minute, marker)
         reset = now.replace(year=int(year) if year else now.year,
                             month=_MONTH_NUMBERS[month.casefold()], day=int(day),
-                            **_clock(hour, minute, marker))
+                            hour=clock_hour, minute=clock_minute, second=0, microsecond=0)
         if year is None and now - reset > timedelta(days=7):
             reset = reset.replace(year=now.year + 1)
         return reset
     if match.re is _TIME:
-        reset = now.replace(**_clock(*match.groups()))
+        clock_hour, clock_minute = _clock(*match.groups())
+        reset = now.replace(hour=clock_hour, minute=clock_minute, second=0, microsecond=0)
         return reset if reset > now else reset + timedelta(days=1)
     if match.re is _SECONDS:
         return now + timedelta(seconds=float(match[1]))
@@ -130,18 +134,11 @@ def _block_path(data_dir: Path, worker: str) -> Path:
 @contextmanager
 def _write_lock(path: Path) -> Iterator[None]:
     """Serialize read-modify-write operations across drivers."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    try:
+        with file_write_lock(path.with_suffix(".lock")):
+            yield
+    except LockError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _update_file(operation: Callable[[], None]) -> None:

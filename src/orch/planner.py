@@ -175,7 +175,7 @@ def _usage(result: dict, duration: float) -> PlannerUsage:
 
     cost = result.get("total_cost_usd")
     try:
-        usd = float(cost) if type(cost) in (float, int) and cost >= 0 and math.isfinite(cost) else None
+        usd = float(cost) if isinstance(cost, (float, int)) and not isinstance(cost, bool) and cost >= 0 and math.isfinite(cost) else None
     except OverflowError:
         usd = None
     session = result.get("session_id")

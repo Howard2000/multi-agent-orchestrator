@@ -5,12 +5,14 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import time
 from typing import Any
 
 import yaml
 
 from orch.events import EventLog, now_iso
+from orch.locks import LockError, file_write_lock
 from orch.states import State, check_transition
 from orch.taskspec import TaskSpec, parse_task
 
@@ -50,13 +52,27 @@ class TaskRecord:
     def round(self) -> int:
         return self.meta["round"]
 
+    def _write_locked(self, data: dict[str, Any], path: Path) -> None:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.dir,
+                                    prefix=".meta.", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+            _replace_with_retry(temporary, path)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def _save(self) -> None:
         path = self.dir / "meta.json"
         try:
-            temporary = path.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(self.meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            _replace_with_retry(temporary, path)
-        except (OSError, TypeError, ValueError) as exc:
+            with file_write_lock(self.dir / ".meta.lock"):
+                self._write_locked(self.meta, path)
+        except (LockError, OSError, TypeError, ValueError) as exc:
             raise StoreError(f"{path}: {exc}") from exc
 
     def transition(self, dst: State, **fields: Any) -> None:
@@ -66,9 +82,22 @@ class TaskRecord:
         self.events.append("state", round=self.round, **{**fields, "from": src.value, "to": dst.value})
 
     def update(self, **fields: Any) -> None:
-        self.meta.update(fields)
-        self.meta["updated"] = now_iso()
-        self._save()
+        path = self.dir / "meta.json"
+        try:
+            with file_write_lock(self.dir / ".meta.lock"):
+                if path.exists():
+                    latest = json.loads(path.read_text(encoding="utf-8-sig"))
+                    if not isinstance(latest, dict):
+                        raise ValueError("meta.json must be a JSON object")
+                else:
+                    latest = dict(self.meta)
+                latest.update(fields)
+                latest["updated"] = now_iso()
+                self._write_locked(latest, path)
+                self.meta.clear()
+                self.meta.update(latest)
+        except (LockError, OSError, UnicodeError, TypeError, ValueError) as exc:
+            raise StoreError(f"{path}: {exc}") from exc
 
     def round_path(self, n: int, suffix: str) -> Path:
         rounds = self.dir / "rounds"
@@ -117,7 +146,7 @@ class TaskStore:
         }
         record = TaskRecord(spec.id, directory, meta, EventLog(directory / "events.jsonl", spec.id))
         record._save()
-        record.events.append("state", **{"from": None, "to": State.DRAFT.value})
+        record.events.append("state", None, **{"from": None, "to": State.DRAFT.value})
         return record
 
     def load(self, task_id: str) -> TaskRecord:

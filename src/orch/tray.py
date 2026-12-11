@@ -4,6 +4,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -219,8 +220,8 @@ def open_tui(config_path: Path, project: str | None = None) -> None:
 
 
 def check_dependencies() -> None:
-    from PIL import Image, ImageDraw, ImageFont
-    import pystray
+    from PIL import Image, ImageDraw, ImageFont  # noqa: F401
+    import pystray  # noqa: F401
 
 
 @dataclass(frozen=True)
@@ -235,9 +236,11 @@ class _MenuItem:
 def _native_menu(items: tuple[_MenuItem, ...], pystray: Any) -> Any:
     def native_item(item: _MenuItem) -> Any:
         def activate(icon: Any, selected: Any) -> None:
+            assert not isinstance(item.action, tuple)
             item.action()
 
         def checked(selected: Any) -> bool:
+            assert item.checked is not None
             return item.checked()
 
         action = _native_menu(item.action, pystray) if isinstance(item.action, tuple) else activate
@@ -272,11 +275,11 @@ def run_tray(config: Config, *, stop: threading.Event, url: str,
     def menu(summary: TraySummary) -> Any:
         tasks = tuple(_MenuItem(
             f"{task['id']}  {task['state']}  {(task.get('title') or '')[:40]}",
-            lambda project=task.get("project"): open_tui(config_path, project),
+            partial(open_tui, config_path, task.get("project")),
         ) for task in summary.tasks)
         items = (
             _MenuItem("Open TUI", lambda: open_tui(config_path), default=True),
-            _MenuItem("Open dashboard", lambda: webbrowser.open(url)),
+            _MenuItem("Open dashboard", lambda: (webbrowser.open(url), None)[1]),
             _MenuItem(f"Needs you ({summary.failed + summary.needs_me})",
                       tasks or (_MenuItem("Nothing needs you", lambda: None, enabled=False),)),
             _MenuItem("Notifications", toggle_notifications, checked=lambda: not tracker.muted),
@@ -285,6 +288,7 @@ def run_tray(config: Config, *, stop: threading.Event, url: str,
         return _native_menu(items, pystray) if native else items
 
     summary = summarize([])
+    assert icon_factory is not None
     icon = icon_factory("orch", icon=render_icon(summary), title=tooltip(summary), menu=menu(summary))
     ready = threading.Event()
     finished = threading.Event()

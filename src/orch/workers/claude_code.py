@@ -76,7 +76,7 @@ class EventParser:
                               + count("cache_creation_input_tokens"))
             self.tokens_out = count("output_tokens")
             cost = event.get("total_cost_usd")
-            if type(cost) in (int, float) and cost >= 0:
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
                 try:
                     self.cost_usd = float(cost) if math.isfinite(cost) else None
                 except OverflowError:

@@ -12,8 +12,8 @@ import time
 import psutil
 
 from orch.audit_rules import kill_by_name
-from orch.workers import WorkerTurn, get_worker
-from orch.config import CodexConfig, Config, ConfigError, Project, escalate, resolve_profile
+from orch.workers import Worker, WorkerTurn, get_worker
+from orch.config import CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
@@ -125,482 +125,564 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
 
 
 def run_task(config: Config, spec_path: Path, store: TaskStore,
-             opts: RunOptions = RunOptions()) -> TaskRecord:
+             opts: RunOptions | None = None) -> TaskRecord:
+    opts = opts or RunOptions()
     return drive_task(config, start_task(config, spec_path, store, opts.profile, foreground=True), opts)
 
 
-def drive_task(config: Config, record: TaskRecord,
-               opts: RunOptions = RunOptions()) -> TaskRecord:
-    """Drive one review cycle; fix_rounds restarts at zero for every cycle."""
-    if record.state not in {State.QUEUED, State.CHANGES_REQUESTED}:
-        raise StoreError(f"{record.id}: cannot drive state {record.state.value}")
-    pid = record.meta.get("pid")
-    if pid and pid != os.getpid() and psutil.pid_exists(pid):
-        raise StoreError(f"{record.id}: driver pid {pid} is still alive")
-    started = time.monotonic()
-    quota_waited = 0.0
-    rework = record.state == State.CHANGES_REQUESTED
-    resume_mode = record.meta.get("resume_mode") if record.state == State.QUEUED else None
-    verify_only = resume_mode == "verify"
-    restart = resume_mode == "restart"
-    abort = opts.abort if opts.abort is not None else threading.Event()
-    stop_polling = threading.Event()
-    abort_file = record.dir / "ABORT"
-    wt: Worktree | None = None
-    validation_outputs: set[str] = set(record.meta.get("validation_outputs", []))
+class _TaskDriver:
+    """Per-cycle execution state and stage methods for drive_task."""
+
+    def __init__(self, config: Config, record: TaskRecord, opts: RunOptions) -> None:
+        self.config = config
+        self.record = record
+        self.opts = opts
+        self.started = time.monotonic()
+        self.quota_waited = 0.0
+        self.rework = record.state == State.CHANGES_REQUESTED
+        self.resume_mode = record.meta.get("resume_mode") if record.state == State.QUEUED else None
+        self.verify_only = self.resume_mode == "verify"
+        self.restart = self.resume_mode == "restart"
+        self.abort = opts.abort if opts.abort is not None else threading.Event()
+        self.stop_polling = threading.Event()
+        self.abort_file = record.dir / "ABORT"
+        self.wt: Worktree | None = None
+        self.validation_outputs: set[str] = set(record.meta.get("validation_outputs", []))
+        self.self_validation_runs = 0
+        self.validation_executables: set[str] = set()
+        self.validation_mode = "orchestrator"
+        self.round = record.round
+        self.worker_env: dict[str, str] | None = None
+        self.first_prompt = ""
+        self.watcher = threading.Thread(
+            target=self._poll_abort, name=f"orch-abort-{record.id}", daemon=True
+        )
+        self.spec: TaskSpec
+        self.project: Project
+        self.profile: Profile
+        self.worker: Worker
 
     @contextmanager
-    def track_child(role: str) -> Iterator[Callable[[int], None]]:
+    def _track_child(self, role: str) -> Iterator[Callable[[int], None]]:
         def on_spawn(pid: int) -> None:
-            record.update(children=[{"pid": pid, "created": process_created(pid), "role": role}])
+            self.record.update(children=[{"pid": pid, "created": process_created(pid), "role": role}])
 
         try:
             yield on_spawn
         finally:
-            record.update(children=[])
+            self.record.update(children=[])
 
-    def validate_tests(worktree: Path) -> list[TestResult]:
+    def _resume_state_fields(self) -> dict[str, bool]:
+        if self.restart:
+            return {"restart": True}
+        if self.verify_only:
+            return {"verify_only": True}
+        return {}
+
+    def _transition(self, state: State, **fields: object) -> None:
+        self.record.transition(state, **fields, **self._resume_state_fields())
+
+    def _fail_sandbox(self, message: str) -> None:
+        self.record.events.append(
+            "error", round=self.round, reason="sandbox_unavailable", message=message,
+            hint=sandbox_repair_hint(self.config.workers.get(self.profile.worker)),
+        )
+        self._transition(State.FAILED, reason="sandbox_unavailable")
+
+    def _over_budget(self) -> bool:
+        return (
+            self.record.meta["tokens_billable"] - self.record.meta["budget_base"]
+            > self.config.limits.token_budget_per_task
+        )
+
+    def _review_ready(self, **fields: object) -> None:
+        if self._over_budget():
+            fields["over_budget"] = True
+        self._transition(State.AWAITING_REVIEW, **fields)
+
+    def _poll_abort(self) -> None:
+        while not self.stop_polling.is_set():
+            if self.abort_file.exists():
+                self.abort.set()
+                return
+            self.stop_polling.wait(1)
+
+    def _cancelled(self) -> bool:
+        if self.abort_file.exists():
+            self.abort.set()
+        if not self.abort.is_set():
+            return False
+        if self.record.state not in TERMINAL:
+            self._transition(State.ABANDONED, reason="aborted")
+        return True
+
+    def _task_time_remaining(self) -> float:
+        return self.config.limits.task_timeout_min * 60 - (time.monotonic() - self.started - self.quota_waited)
+
+    def _expired(self) -> bool:
+        if self._task_time_remaining() > 0:
+            return False
+        self._transition(State.FAILED, reason="task_timeout")
+        return True
+
+    def _wait_for_quota(self, worker_name: str) -> bool:
+        wait_started = time.monotonic()
+        waiting = False
+        try:
+            while not self._cancelled():
+                now = datetime.now().astimezone()
+                block = worker_block(self.config.server.data_dir, worker_name, now)
+                if block is None:
+                    if waiting:
+                        self.record.events.append(
+                            "quota", round=self.round, phase="resume", worker=worker_name,
+                            waited_s=time.monotonic() - wait_started,
+                        )
+                    return True
+                delay = (block.until - now).total_seconds()
+                waited_so_far = time.monotonic() - wait_started if waiting else 0.0
+                if self.quota_waited + waited_so_far + delay > self.config.limits.quota_max_wait_h * 3600:
+                    self.record.events.append(
+                        "error", round=self.round, reason="worker_quota",
+                        message=f"Quota wait exceeds the task limit: {block.message}",
+                        until=block.until.isoformat(),
+                    )
+                    self._transition(State.FAILED, reason="worker_quota")
+                    return False
+                if not waiting:
+                    waiting = True
+                    wait_started = time.monotonic()
+                    self.record.events.append(
+                        "quota", round=self.round, phase="wait", worker=worker_name,
+                        until=block.until.isoformat(), message=block.message,
+                    )
+                self.abort.wait(min(60, delay))
+            return False
+        finally:
+            if waiting:
+                self.quota_waited += time.monotonic() - wait_started
+
+    def _on_event(self, event: dict) -> None:
+        kind = event.get("kind")
+        if kind == "session" and (session := event.get("session")):
+            if session != self.record.meta.get("session"):
+                self.record.update(session=session)
+        if kind == "command":
+            cmd = event.get("cmd", "")
+            if kill_by_name(cmd):
+                self.record.events.append("audit", round=self.record.round, warning="kill_by_name", cmd=cmd)
+            if self.validation_mode == "agent+verify" and any(
+                name in cmd.casefold() for name in self.validation_executables
+            ):
+                self.self_validation_runs += 1
+        if kind in {"command", "file_change", "error"}:
+            self.record.events.append("codex_event", round=self.record.round, **event)
+
+    def _run_worker_turn(self, turn_prompt: str, cwd: Path) -> WorkerTurn:
+        self.self_validation_runs = 0
+        with self._track_child("worker") as on_spawn:
+            turn = self.worker.run_turn(
+                self.profile, turn_prompt, cwd=cwd, sandbox=self.project.sandbox,
+                out_dir=self.record.dir / "rounds", round=self.round,
+                resume_session=self.record.meta.get("session") or None,
+                timeout_s=self.config.limits.turn_timeout_min * 60, on_event=self._on_event,
+                abort=self.abort, env=self.worker_env, on_spawn=on_spawn,
+            )
+        self.record.update(
+            session=turn.session_id or self.record.meta.get("session"),
+            tokens_billable=self.record.meta["tokens_billable"] + turn.tokens_in
+            - turn.tokens_cached_in + turn.tokens_out,
+        )
+        self.record.events.append(
+            "codex", round=self.round, session=self.record.meta["session"],
+            profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
+            tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
+            tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
+            duration_s=turn.duration_s, exit=turn.exit_code, ok=turn.ok,
+            timed_out=turn.timed_out, errors=turn.errors, unavailable=turn.unavailable,
+            quota=turn.quota, worker=self.worker.name, cost_usd=turn.cost_usd,
+            sandbox_broken=getattr(turn, "sandbox_broken", False),
+            validation_mode=self.validation_mode, self_validation_runs=self.self_validation_runs,
+        )
+        if turn.aborted:
+            self.abort.set()
+        return turn
+
+    def _validate_tests(self, worktree: Path) -> list[TestResult]:
         results = []
-        for test in project.tests:
-            if abort.is_set():
+        for test in self.project.tests:
+            if self.abort.is_set():
                 break
-            with track_child(test.name) as on_spawn:
-                result = run_test(test, worktree, record.round_path(round, f"test.{test.name}.log"),
-                                  abort=abort, on_spawn=on_spawn)
+            with self._track_child(test.name) as on_spawn:
+                result = run_test(test, worktree, self.record.round_path(self.round, f"test.{test.name}.log"),
+                                  abort=self.abort, on_spawn=on_spawn)
             results.append(result)
             if result.aborted or not result.ok:
                 break
         return results
 
-    def resume_state_fields() -> dict[str, bool]:
-        if restart:
-            return {"restart": True}
-        if verify_only:
-            return {"verify_only": True}
-        return {}
-
-    def transition(state: State, **fields: object) -> None:
-        record.transition(state, **fields, **resume_state_fields())
-
-    def fail_sandbox(message: str) -> None:
-        record.events.append("error", round=round, reason="sandbox_unavailable", message=message,
-                             hint=sandbox_repair_hint(config.workers.get(profile.worker)))
-        transition(State.FAILED, reason="sandbox_unavailable")
-
-    def over_budget() -> bool:
-        return record.meta["tokens_billable"] - record.meta["budget_base"] > config.limits.token_budget_per_task
-
-    def review_ready(**fields: object) -> None:
-        if over_budget():
-            fields["over_budget"] = True
-        transition(State.AWAITING_REVIEW, **fields)
-
-    def poll_abort() -> None:
-        while not stop_polling.is_set():
-            if abort_file.exists():
-                abort.set()
-                return
-            stop_polling.wait(1)
-
-    watcher = threading.Thread(target=poll_abort, name=f"orch-abort-{record.id}", daemon=True)
-
-    def cancelled() -> bool:
-        if abort_file.exists():
-            abort.set()
-        if not abort.is_set():
-            return False
-        if record.state not in TERMINAL:
-            transition(State.ABANDONED, reason="aborted")
-        return True
-
-    def task_time_remaining() -> float:
-        return config.limits.task_timeout_min * 60 - (time.monotonic() - started - quota_waited)
-
-    def expired() -> bool:
-        if task_time_remaining() > 0:
-            return False
-        transition(State.FAILED, reason="task_timeout")
-        return True
-
-    def wait_for_quota(worker_name: str) -> bool:
-        nonlocal quota_waited
-        wait_started = time.monotonic()
-        waiting = False
-        try:
-            while not cancelled():
-                now = datetime.now().astimezone()
-                block = worker_block(config.server.data_dir, worker_name, now)
-                if block is None:
-                    if waiting:
-                        record.events.append("quota", round=round, phase="resume", worker=worker_name,
-                                             waited_s=time.monotonic() - wait_started)
-                    return True
-                delay = (block.until - now).total_seconds()
-                if quota_waited + (time.monotonic() - wait_started if waiting else 0) + delay > (
-                    config.limits.quota_max_wait_h * 3600
-                ):
-                    record.events.append("error", round=round, reason="worker_quota",
-                                         message=f"Quota wait exceeds the task limit: {block.message}",
-                                         until=block.until.isoformat())
-                    transition(State.FAILED, reason="worker_quota")
-                    return False
-                if not waiting:
-                    waiting = True
-                    wait_started = time.monotonic()
-                    record.events.append("quota", round=round, phase="wait", worker=worker_name,
-                                         until=block.until.isoformat(), message=block.message)
-                abort.wait(min(60, delay))
-            return False
-        finally:
-            if waiting:
-                quota_waited += time.monotonic() - wait_started
-
-    self_validation_runs = 0
-    validation_executables: set[str] = set()
-    validation_mode = "orchestrator"
-
-    def on_event(event: dict) -> None:
-        nonlocal self_validation_runs
-        kind = event.get("kind")
-        if kind == "session" and (session := event.get("session")):
-            if session != record.meta.get("session"):
-                record.update(session=session)
-        if kind == "command":
-            cmd = event.get("cmd", "")
-            if kill_by_name(cmd):
-                record.events.append("audit", round=record.round, warning="kill_by_name", cmd=cmd)
-            if validation_mode == "agent+verify" and any(
-                name in cmd.casefold() for name in validation_executables
-            ):
-                self_validation_runs += 1
-        if kind in {"command", "file_change", "error"}:
-            record.events.append("codex_event", round=record.round, **event)
-
-    def run_worker_turn(turn_prompt: str, cwd: Path) -> WorkerTurn:
-        nonlocal self_validation_runs
-        self_validation_runs = 0
-        with track_child("worker") as on_spawn:
-            turn = worker.run_turn(
-                profile, turn_prompt, cwd=cwd, sandbox=project.sandbox,
-                out_dir=record.dir / "rounds", round=round,
-                resume_session=record.meta.get("session") or None,
-                timeout_s=config.limits.turn_timeout_min * 60, on_event=on_event, abort=abort,
-                env=worker_env, on_spawn=on_spawn,
+    def _prepare_worktree(self) -> Worktree | None:
+        if self.verify_only or self.restart:
+            self.record.update(round=self.record.round + 1)
+            self._transition(State.PREPARING)
+        self.record.update(resume_mode=None)
+        if self.rework or self.verify_only or self.restart:
+            self.wt = open_worktree(
+                Path(self.record.meta["repo"]), Path(self.record.meta["worktree"]),
+                self.record.meta["branch"], self.record.meta["base_commit"],
             )
-        record.update(session=turn.session_id or record.meta.get("session"),
-                      tokens_billable=record.meta["tokens_billable"] + turn.tokens_in
-                      - turn.tokens_cached_in + turn.tokens_out)
-        record.events.append(
-            "codex", round=round, session=record.meta["session"], profile=profile.name,
-            model=profile.model, effort=profile.effort, tokens_in=turn.tokens_in,
-            tokens_cached_in=turn.tokens_cached_in, tokens_out=turn.tokens_out,
-            tokens_reasoning_out=turn.tokens_reasoning_out, duration_s=turn.duration_s,
-            exit=turn.exit_code, ok=turn.ok, timed_out=turn.timed_out, errors=turn.errors,
-            unavailable=turn.unavailable, quota=turn.quota, worker=worker.name, cost_usd=turn.cost_usd,
-            sandbox_broken=getattr(turn, "sandbox_broken", False),
-            validation_mode=validation_mode, self_validation_runs=self_validation_runs,
-        )
-        if turn.aborted:
-            abort.set()
-        return turn
-
-    try:
-        spec = record.spec()
-        project = config.project(spec.project)
-        profile = config.profile(record.meta["profile"])
-        saved_mode = record.meta.get("validation_mode") if rework or resume_mode else None
-        validation_mode = saved_mode or resolve_validation_mode(config, project, profile.worker)
-        record.update(validation_mode=validation_mode, artifact_paths=list(project.artifact_paths))
-        record.update(pid=os.getpid(), pid_created=process_created(os.getpid()), children=[],
-                      driver_recoveries=0 if rework else record.meta.get("driver_recoveries", 0),
-                      tokens_billable=record.meta.get("tokens_billable", 0),
-                      validation_outputs=sorted(validation_outputs),
-                      budget_base=record.meta.get("tokens_billable", 0),
-                      token_budget_per_task=config.limits.token_budget_per_task)
-        watcher.start()
-        if cancelled():
-            record.update(resume_mode=None)
-            return record
-        if verify_only or restart:
-            record.update(round=record.round + 1)
-            transition(State.PREPARING)
-        record.update(resume_mode=None)
-        if rework or verify_only or restart:
-            wt = open_worktree(Path(record.meta["repo"]), Path(record.meta["worktree"]),
-                               record.meta["branch"], record.meta["base_commit"])
+            return self.wt
+        self._transition(State.PREPARING)
+        if self._cancelled():
+            return None
+        base = self.record.meta.get("base_branch", self.project.base_branch)
+        if self.project.isolation == "worktree":
+            wt = create_worktree(
+                self.project.repo, self.project.worktree_root, self.spec.id,
+                f"refs/heads/{base}", self.record.meta.get("branch"),
+            )
+            self.wt = wt
         else:
-            transition(State.PREPARING)
-            if cancelled():
-                return record
-            base = record.meta.get("base_branch", project.base_branch)
-            if project.isolation == "worktree":
-                wt = create_worktree(project.repo, project.worktree_root, spec.id,
-                                     f"refs/heads/{base}", record.meta.get("branch"))
-            else:
-                wt = in_place(project.repo)
-                if wt.branch != base:
-                    raise WorktreeError(f"{wt.repo}: in-place task requires base branch {base!r} checked out")
-            record.update(worktree=str(wt.path), branch=wt.branch, base_commit=wt.base_commit,
-                          repo=str(wt.repo))
-        worker_env = None
-        if project.worker_temp == "worktree":
+            wt = in_place(self.project.repo)
+            self.wt = wt
+            if wt.branch != base:
+                raise WorktreeError(f"{wt.repo}: in-place task requires base branch {base!r} checked out")
+        self.record.update(worktree=str(wt.path), branch=wt.branch, base_commit=wt.base_commit,
+                           repo=str(wt.repo))
+        return wt
+
+    def _build_initial_prompts(self, wt: Worktree) -> str:
+        if self.project.worker_temp == "worktree":
             temporary = wt.path / ORCH_TMP
             temporary.mkdir(parents=True, exist_ok=True)
-            worker_env = {"TEMP": str(temporary), "TMP": str(temporary)}
+            self.worker_env = {"TEMP": str(temporary), "TMP": str(temporary)}
         try:
-            standing_rules = (project.standing_rules.read_text(encoding="utf-8-sig")
-                              if project.standing_rules is not None else None)
+            standing_rules = (
+                self.project.standing_rules.read_text(encoding="utf-8-sig")
+                if self.project.standing_rules is not None else None
+            )
         except (OSError, UnicodeError) as exc:
-            raise ConfigError(f"{config.path}: projects.{project.name}.standing_rules "
-                              f"({project.standing_rules}): {exc}") from exc
+            raise ConfigError(
+                f"{self.config.path}: projects.{self.project.name}.standing_rules "
+                f"({self.project.standing_rules}): {exc}"
+            ) from exc
         commands: list[tuple[str, str, str]] = []
-        if project.build is not None:
-            commands.append(("build", str(wt.path / project.build.cwd), expand(project.build.cmd, wt.path)))
+        if self.project.build is not None:
+            commands.append(("build", str(wt.path / self.project.build.cwd), expand(self.project.build.cmd, wt.path)))
         commands.extend((test.name, str(wt.path / test.cwd), expand(test.cmd, wt.path))
-                        for test in project.tests)
-        if validation_mode == "agent+verify":
-            validation_executables = {
+                        for test in self.project.tests)
+        if self.validation_mode == "agent+verify":
+            self.validation_executables = {
                 PureWindowsPath(split_command(cmd, Path(cwd))[0]).name.casefold()
                 for _, cwd, cmd in commands
             }
-        first_prompt = initial_prompt(spec, project, standing_rules, validation_mode, commands,
-                                      restart=restart)
-        prompt = first_prompt
-        if rework:
-            comments = Path(record.meta["review_comments_path"]).read_text(encoding="utf-8-sig")
-            prompt = review_prompt(comments, validation_mode, commands, project.exclusive_tests)
-        worker = get_worker(config, profile)
-        if cancelled() or expired():
-            return record
-        round = record.round if verify_only or restart else record.round + 1
-        record.update(round=round)
-        transition(State.CODING, validation_mode=validation_mode)
-        worker_config = config.workers.get(profile.worker)
-        supports_sandbox = getattr(worker, "supports_sandbox_exec", None)
-        if (isinstance(worker_config, CodexConfig) and worker_config.sandbox_preflight
-                and project.sandbox != "danger-full-access"
-                and supports_sandbox is not None and supports_sandbox()):
-            with track_child("sandbox_preflight") as on_spawn:
-                preflight = run_sandbox_preflight(
-                    worker, worker_config, cwd=wt.path, sandbox=project.sandbox, env=worker_env,
-                    log_path=record.round_path(round, "sandbox-preflight.txt"),
-                    abort=abort, on_spawn=on_spawn,
-                )
-            record.events.append("audit", round=round, check="sandbox_preflight",
-                                 ok=preflight.ok, duration_s=preflight.duration_s)
-            if preflight.aborted:
-                abort.set()
-            if cancelled():
-                return record
-            if not preflight.ok:
-                fail_sandbox(preflight.message)
-                return record
-        fix_rounds = 0
-        while True:
-            record.update(round=round)
-            if cancelled() or expired():
-                return record
-            before = snapshot(wt)
-            if cancelled():
-                return record
-            if verify_only:
-                # Audit the entire preserved checkout against its original base.
-                before = Snapshot(wt.base_commit, {})
-            else:
-                turn_prompt = prompt
-                unavailable_attempt = 0
-                while True:
-                    if not wait_for_quota(worker.name) or cancelled() or expired():
-                        return record
-                    turn = run_worker_turn(turn_prompt, wt.path)
-                    if not turn.quota:
-                        clear_worker(config.server.data_dir, worker.name, expired_at=datetime.now().astimezone())
-                    if cancelled():
-                        return record
-                    if getattr(turn, "sandbox_broken", False):
-                        fail_sandbox(turn.sandbox_error or (turn.errors[-1] if turn.errors else ""))
-                        return record
-                    if turn.quota:
-                        message = turn.quota_message or (turn.errors[-1] if turn.errors else "Worker quota exhausted")
-                        until = (
-                            turn.quota_reset_at + timedelta(seconds=config.limits.quota_margin_s)
-                            if turn.quota_reset_at is not None
-                            else datetime.now().astimezone() + timedelta(minutes=config.limits.quota_default_wait_min)
-                        )
-                        until = block_worker(config.server.data_dir, worker.name, until, message, record.id)
-                        record.events.append("error", round=round, reason="worker_quota",
-                                             message=message, until=until.isoformat())
-                        turn_prompt = _RESUME_QUOTA_PROMPT if record.meta.get("session") else prompt
-                        continue
-                    if not turn.unavailable:
-                        break
-                    unavailable_attempt += 1
-                    message = turn.unavailable_message or (
-                        turn.errors[-1] if turn.errors else "Model service unavailable"
-                    )
-                    record.events.append("error", round=round, reason="worker_unavailable",
-                                         message=message, attempt=unavailable_attempt)
-                    if cancelled():
-                        return record
-                    if unavailable_attempt > config.limits.unavailable_retries:
-                        transition(State.FAILED, reason="worker_unavailable")
-                        return record
-                    backoffs = config.limits.unavailable_backoff_s
-                    delay = backoffs[min(unavailable_attempt - 1, len(backoffs) - 1)]
-                    abort.wait(max(0, min(delay, task_time_remaining())))
-                    if cancelled() or expired():
-                        return record
-                    turn_prompt = _RESUME_UNAVAILABLE_PROMPT if record.meta.get("session") else prompt
-                if cancelled():
-                    return record
-                if not turn.ok:
-                    reason = "codex_timeout" if turn.timed_out else "codex_failed"
-                    record.events.append("error", round=round, reason=reason,
-                                         message="; ".join(turn.errors) or f"Codex exited {turn.exit_code}")
-                    transition(State.FAILED, reason=reason)
-                    return record
-            result = audit(before, snapshot(wt), project.forbidden_paths,
-                           project.max_changed_files, ignore=validation_outputs,
-                           artifact_paths=project.artifact_paths)
-            record.events.append("audit", round=round, **asdict(result))
-            if cancelled():
-                return record
-            if result.violations:
-                review_ready(reason="audit_violation")
-                return record
-            if expired():
-                return record
+        self.first_prompt = initial_prompt(
+            self.spec, self.project, standing_rules, self.validation_mode, commands, restart=self.restart,
+        )
+        if not self.rework:
+            return self.first_prompt
+        comments = Path(self.record.meta["review_comments_path"]).read_text(encoding="utf-8-sig")
+        return review_prompt(comments, self.validation_mode, commands, self.project.exclusive_tests)
 
-            kind = ""
-            feedback = ""
-            validation_before = snapshot(wt) if project.build is not None or project.tests else None
-            try:
-                if project.build is not None:
-                    transition(State.BUILDING)
-                    if cancelled():
-                        return record
-                    with track_child("build") as on_spawn:
-                        build = run_build(project.build, wt.path, record.round_path(round, "build.log"),
-                                          abort=abort, on_spawn=on_spawn)
-                    record.events.append(
-                        "build", round=round, exit=build.exit_code, ok=build.ok,
-                        timed_out=build.timed_out, duration_s=build.duration_s,
-                        errors=[asdict(issue) for issue in build.errors[:20]],
-                        error_count=len(build.errors), warning_count=len(build.warnings),
-                        new_warnings=[asdict(issue) for issue in build.new_warnings[:20]],
-                    )
-                    if build.aborted:
-                        abort.set()
-                    if cancelled() or expired():
-                        return record
-                    if not build.ok:
-                        kind = "build"
-                        feedback = format_issues(build.errors[:20]) or log_tail(build.log_path)
-                if not kind and project.tests:
-                    transition(State.TESTING)
-                    if cancelled():
-                        return record
-                    if project.exclusive_tests:
-                        waiting_since = time.monotonic()
-                        while True:
-                            if cancelled() or expired():
-                                return record
-                            with FileLock(test_lock_path(config.server.data_dir, project.name),
-                                          timeout=0.05, abort=abort) as lock:
-                                if not lock.acquired:
-                                    continue
-                                if cancelled() or expired():
-                                    return record
-                                record.events.append("lock", round=round, name=f"{project.name}.tests",
-                                                     waited_s=time.monotonic() - waiting_since)
-                                tests = validate_tests(wt.path)
-                                break
-                    else:
-                        tests = validate_tests(wt.path)
-                    for test in tests:
-                        fields = asdict(test)
-                        fields["exit"] = fields.pop("exit_code")
-                        fields["log_path"] = str(test.log_path)
-                        record.events.append("test", round=round, **fields)
-                        if test.aborted:
-                            abort.set()
-                    if cancelled() or expired():
-                        return record
-                    failed = [test for test in tests if not test.ok]
-                    if failed:
-                        kind = "test"
-                        feedback = "\n".join(
-                            f"{test.name}: exit={test.exit_code}, timed_out={test.timed_out}, "
-                            f"crashed={test.crashed}, forbidden_hits={test.forbidden_hits}"
-                            for test in failed
-                        ) + "\n\n" + log_tail(failed[0].log_path)
-            finally:
-                if validation_before is not None:
-                    validation_after = snapshot(wt)
-                    missing = object()
-                    # M1: once classified, outputs stay ignored even if the worker edits them.
-                    validation_outputs.update(
-                        path for path in validation_before.files.keys() | validation_after.files.keys()
-                        if validation_before.files.get(path, missing)
-                        != validation_after.files.get(path, missing)
-                    )
-                    record.update(validation_outputs=sorted(validation_outputs))
-            if cancelled():
-                return record
-            if not kind:
-                review_ready()
-                return record
-            if over_budget():
-                transition(State.FAILED, reason="token_budget")
-                return record
-            fix_rounds += 1
-            if fix_rounds > config.limits.max_fix_rounds:
-                transition(State.FAILED, reason="max_fix_rounds")
-                return record
-            switched = False
-            if fix_rounds % config.routing.escalate_after_fix_rounds == 0:
-                next_profile = escalate(config, profile.name)
-                if next_profile is not None:
-                    old = profile.name
-                    old_worker = profile.worker
-                    profile = config.profile(next_profile)
-                    worker = get_worker(config, profile)
-                    switched = old_worker != profile.worker
-                    if switched:
-                        record.update(session=None)
-                        record.events.append("codex_event", round=round, kind="worker_switch",
-                                             **{"from": old_worker, "to": profile.worker})
-                    record.update(profile=profile.name)
-                    record.events.append("codex_event", round=round, kind="escalate",
-                                         **{"from": old, "to": profile.name})
-            transition(State.FIXING)
-            prompt = fix_prompt(kind, feedback, round, validation_mode, project.exclusive_tests)
-            if switched:
-                prompt = first_prompt + "\n\n## Previous attempt\n\n" + prompt
-            verify_only = False
-            round += 1
-    except KeyboardInterrupt:
-        abort.set()
-        cancelled()
-        return record
-    except Exception as exc:
-        _exception(record, exc, **resume_state_fields())
-        raise
-    finally:
-        stop_polling.set()
-        if watcher.ident is not None:
-            watcher.join()
+    def _run_sandbox_preflight(self, wt: Worktree) -> bool:
+        worker_config = self.config.workers.get(self.profile.worker)
+        supports_sandbox = getattr(self.worker, "supports_sandbox_exec", None)
+        if not (isinstance(worker_config, CodexConfig) and worker_config.sandbox_preflight
+                and self.project.sandbox != "danger-full-access"
+                and supports_sandbox is not None and supports_sandbox()):
+            return True
+        with self._track_child("sandbox_preflight") as on_spawn:
+            preflight = run_sandbox_preflight(
+                self.worker, worker_config, cwd=wt.path, sandbox=self.project.sandbox,
+                env=self.worker_env, log_path=self.record.round_path(self.round, "sandbox-preflight.txt"),
+                abort=self.abort, on_spawn=on_spawn,
+            )
+        self.record.events.append("audit", round=self.round, check="sandbox_preflight",
+                                  ok=preflight.ok, duration_s=preflight.duration_s)
+        if preflight.aborted:
+            self.abort.set()
+        if self._cancelled():
+            return False
+        if not preflight.ok:
+            self._fail_sandbox(preflight.message)
+            return False
+        return True
+
+    def _execute_worker_turn_with_retries(self, wt: Worktree, prompt: str) -> bool:
+        turn_prompt = prompt
+        unavailable_attempt = 0
+        while True:
+            if not self._wait_for_quota(self.worker.name) or self._cancelled() or self._expired():
+                return False
+            turn = self._run_worker_turn(turn_prompt, wt.path)
+            if not turn.quota:
+                clear_worker(self.config.server.data_dir, self.worker.name,
+                             expired_at=datetime.now().astimezone())
+            if self._cancelled():
+                return False
+            if getattr(turn, "sandbox_broken", False):
+                self._fail_sandbox(turn.sandbox_error or (turn.errors[-1] if turn.errors else ""))
+                return False
+            if turn.quota:
+                message = turn.quota_message or (turn.errors[-1] if turn.errors else "Worker quota exhausted")
+                until = (
+                    turn.quota_reset_at + timedelta(seconds=self.config.limits.quota_margin_s)
+                    if turn.quota_reset_at is not None
+                    else datetime.now().astimezone() + timedelta(minutes=self.config.limits.quota_default_wait_min)
+                )
+                until = block_worker(self.config.server.data_dir, self.worker.name, until, message, self.record.id)
+                self.record.events.append("error", round=self.round, reason="worker_quota",
+                                          message=message, until=until.isoformat())
+                turn_prompt = _RESUME_QUOTA_PROMPT if self.record.meta.get("session") else prompt
+                continue
+            if not turn.unavailable:
+                break
+            unavailable_attempt += 1
+            message = turn.unavailable_message or (
+                turn.errors[-1] if turn.errors else "Model service unavailable"
+            )
+            self.record.events.append("error", round=self.round, reason="worker_unavailable",
+                                      message=message, attempt=unavailable_attempt)
+            if self._cancelled():
+                return False
+            if unavailable_attempt > self.config.limits.unavailable_retries:
+                self._transition(State.FAILED, reason="worker_unavailable")
+                return False
+            backoffs = self.config.limits.unavailable_backoff_s
+            delay = backoffs[min(unavailable_attempt - 1, len(backoffs) - 1)]
+            self.abort.wait(max(0.0, min(delay, self._task_time_remaining())))
+            if self._cancelled() or self._expired():
+                return False
+            turn_prompt = _RESUME_UNAVAILABLE_PROMPT if self.record.meta.get("session") else prompt
+        if self._cancelled():
+            return False
+        if not turn.ok:
+            reason = "codex_timeout" if turn.timed_out else "codex_failed"
+            self.record.events.append("error", round=self.round, reason=reason,
+                                      message="; ".join(turn.errors) or f"Codex exited {turn.exit_code}")
+            self._transition(State.FAILED, reason=reason)
+            return False
+        return True
+
+    def _validate_and_audit(self, wt: Worktree, before: Snapshot) -> tuple[bool, str, str]:
+        result = audit(before, snapshot(wt), self.project.forbidden_paths,
+                       self.project.max_changed_files, ignore=self.validation_outputs,
+                       artifact_paths=self.project.artifact_paths)
+        self.record.events.append("audit", round=self.round, **asdict(result))
+        if self._cancelled():
+            return True, "", ""
+        if result.violations:
+            self._review_ready(reason="audit_violation")
+            return True, "", ""
+        if self._expired():
+            return True, "", ""
+
+        kind = ""
+        feedback = ""
+        validation_before = snapshot(wt) if self.project.build is not None or self.project.tests else None
         try:
-            try:
-                (record.dir / "report.md").write_text(build_report(record, wt), encoding="utf-8")
-            except OSError as exc:
-                raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+            if self.project.build is not None:
+                self._transition(State.BUILDING)
+                if self._cancelled():
+                    return True, "", ""
+                with self._track_child("build") as on_spawn:
+                    build = run_build(self.project.build, wt.path,
+                                      self.record.round_path(self.round, "build.log"),
+                                      abort=self.abort, on_spawn=on_spawn)
+                self.record.events.append(
+                    "build", round=self.round, exit=build.exit_code, ok=build.ok,
+                    timed_out=build.timed_out, duration_s=build.duration_s,
+                    errors=[asdict(issue) for issue in build.errors[:20]],
+                    error_count=len(build.errors), warning_count=len(build.warnings),
+                    new_warnings=[asdict(issue) for issue in build.new_warnings[:20]],
+                )
+                if build.aborted:
+                    self.abort.set()
+                if self._cancelled() or self._expired():
+                    return True, "", ""
+                if not build.ok:
+                    kind = "build"
+                    feedback = format_issues(build.errors[:20]) or log_tail(build.log_path)
+            if not kind and self.project.tests:
+                self._transition(State.TESTING)
+                if self._cancelled():
+                    return True, "", ""
+                if self.project.exclusive_tests:
+                    waiting_since = time.monotonic()
+                    while True:
+                        if self._cancelled() or self._expired():
+                            return True, "", ""
+                        with FileLock(test_lock_path(self.config.server.data_dir, self.project.name),
+                                      timeout=0.05, abort=self.abort) as lock:
+                            if not lock.acquired:
+                                continue
+                            if self._cancelled() or self._expired():
+                                return True, "", ""
+                            self.record.events.append(
+                                "lock", round=self.round, name=f"{self.project.name}.tests",
+                                waited_s=time.monotonic() - waiting_since,
+                            )
+                            tests = self._validate_tests(wt.path)
+                            break
+                else:
+                    tests = self._validate_tests(wt.path)
+                for test in tests:
+                    fields = asdict(test)
+                    fields["exit"] = fields.pop("exit_code")
+                    fields["log_path"] = str(test.log_path)
+                    self.record.events.append("test", round=self.round, **fields)
+                    if test.aborted:
+                        self.abort.set()
+                if self._cancelled() or self._expired():
+                    return True, "", ""
+                failed = [test for test in tests if not test.ok]
+                if failed:
+                    kind = "test"
+                    feedback = "\n".join(
+                        f"{test.name}: exit={test.exit_code}, timed_out={test.timed_out}, "
+                        f"crashed={test.crashed}, forbidden_hits={test.forbidden_hits}"
+                        for test in failed
+                    ) + "\n\n" + log_tail(failed[0].log_path)
+        finally:
+            if validation_before is not None:
+                validation_after = snapshot(wt)
+                missing = object()
+                # M1: once classified, outputs stay ignored even if the worker edits them.
+                self.validation_outputs.update(
+                    path for path in validation_before.files.keys() | validation_after.files.keys()
+                    if validation_before.files.get(path, missing)
+                    != validation_after.files.get(path, missing)
+                )
+                self.record.update(validation_outputs=sorted(self.validation_outputs))
+        if self._cancelled():
+            return True, "", ""
+        if not kind:
+            self._review_ready()
+            return True, "", ""
+        return False, kind, feedback
+
+    def _handle_validation_failure(self, kind: str, feedback: str, fix_rounds: int) -> tuple[int, str] | None:
+        if self._over_budget():
+            self._transition(State.FAILED, reason="token_budget")
+            return None
+        fix_rounds += 1
+        if fix_rounds > self.config.limits.max_fix_rounds:
+            self._transition(State.FAILED, reason="max_fix_rounds")
+            return None
+        switched = False
+        if fix_rounds % self.config.routing.escalate_after_fix_rounds == 0:
+            next_profile = escalate(self.config, self.profile.name)
+            if next_profile is not None:
+                old = self.profile.name
+                old_worker = self.profile.worker
+                self.profile = self.config.profile(next_profile)
+                self.worker = get_worker(self.config, self.profile)
+                switched = old_worker != self.profile.worker
+                if switched:
+                    self.record.update(session=None)
+                    self.record.events.append("codex_event", round=self.round, kind="worker_switch",
+                                              **{"from": old_worker, "to": self.profile.worker})
+                self.record.update(profile=self.profile.name)
+                self.record.events.append("codex_event", round=self.round, kind="escalate",
+                                          **{"from": old, "to": self.profile.name})
+        self._transition(State.FIXING)
+        prompt = fix_prompt(kind, feedback, self.round, self.validation_mode, self.project.exclusive_tests)
+        if switched:
+            prompt = self.first_prompt + "\n\n## Previous attempt\n\n" + prompt
+        self.verify_only = False
+        self.round += 1
+        return fix_rounds, prompt
+
+    def run(self) -> TaskRecord:
+        try:
+            self.spec = self.record.spec()
+            self.project = self.config.project(self.spec.project)
+            self.profile = self.config.profile(self.record.meta["profile"])
+            saved_mode = self.record.meta.get("validation_mode") if self.rework or self.resume_mode else None
+            self.validation_mode = saved_mode or resolve_validation_mode(
+                self.config, self.project, self.profile.worker
+            )
+            self.record.update(validation_mode=self.validation_mode, artifact_paths=list(self.project.artifact_paths))
+            self.record.update(
+                pid=os.getpid(), pid_created=process_created(os.getpid()), children=[],
+                driver_recoveries=0 if self.rework else self.record.meta.get("driver_recoveries", 0),
+                tokens_billable=self.record.meta.get("tokens_billable", 0),
+                validation_outputs=sorted(self.validation_outputs),
+                budget_base=self.record.meta.get("tokens_billable", 0),
+                token_budget_per_task=self.config.limits.token_budget_per_task,
+            )
+            self.watcher.start()
+            if self._cancelled():
+                self.record.update(resume_mode=None)
+                return self.record
+            wt = self._prepare_worktree()
+            if wt is None:
+                return self.record
+            self.wt = wt
+            prompt = self._build_initial_prompts(wt)
+            self.worker = get_worker(self.config, self.profile)
+            if self._cancelled() or self._expired():
+                return self.record
+            self.round = self.record.round if self.verify_only or self.restart else self.record.round + 1
+            self.record.update(round=self.round)
+            self._transition(State.CODING, validation_mode=self.validation_mode)
+            if not self._run_sandbox_preflight(wt):
+                return self.record
+            fix_rounds = 0
+            while True:
+                self.record.update(round=self.round)
+                if self._cancelled() or self._expired():
+                    return self.record
+                before = snapshot(wt)
+                if self._cancelled():
+                    return self.record
+                if self.verify_only:
+                    # Audit the entire preserved checkout against its original base.
+                    before = Snapshot(wt.base_commit, {})
+                elif not self._execute_worker_turn_with_retries(wt, prompt):
+                    return self.record
+                done, kind, feedback = self._validate_and_audit(wt, before)
+                if done:
+                    return self.record
+                next_step = self._handle_validation_failure(kind, feedback, fix_rounds)
+                if next_step is None:
+                    return self.record
+                fix_rounds, prompt = next_step
+        except KeyboardInterrupt:
+            self.abort.set()
+            self._cancelled()
+            return self.record
         except Exception as exc:
-            _exception(record, exc, **resume_state_fields())
+            _exception(self.record, exc, **self._resume_state_fields())
             raise
         finally:
-            record.update(pid=None, pid_created=None, foreground_command=None)
+            self.stop_polling.set()
+            if self.watcher.ident is not None:
+                self.watcher.join()
+            try:
+                try:
+                    (self.record.dir / "report.md").write_text(
+                        build_report(self.record, self.wt), encoding="utf-8"
+                    )
+                except OSError as exc:
+                    raise StoreError(f"{self.record.dir / 'report.md'}: {exc}") from exc
+            except Exception as exc:
+                _exception(self.record, exc, **self._resume_state_fields())
+                raise
+            finally:
+                self.record.update(pid=None, pid_created=None, foreground_command=None)
 
+
+def drive_task(config: Config, record: TaskRecord,
+               opts: RunOptions | None = None) -> TaskRecord:
+    """Drive one review cycle; fix_rounds restarts at zero for every cycle."""
+    opts = opts or RunOptions()
+    if record.state not in {State.QUEUED, State.CHANGES_REQUESTED}:
+        raise StoreError(f"{record.id}: cannot drive state {record.state.value}")
+    pid = record.meta.get("pid")
+    if pid and pid != os.getpid() and psutil.pid_exists(pid):
+        raise StoreError(f"{record.id}: driver pid {pid} is still alive")
+    return _TaskDriver(config, record, opts).run()
 
 def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     """Render persisted results, including tasks that failed before preparation."""

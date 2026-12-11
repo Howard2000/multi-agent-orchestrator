@@ -18,7 +18,8 @@ from orch.worktree import (
 
 def same_path(text: str, path: Path) -> bool:
     """git prints worktree paths with forward slashes; compare normalised."""
-    norm = lambda value: value.replace("\\", "/").lower()
+    def norm(value: str) -> str:
+        return value.replace("\\", "/").lower()
     return norm(str(path.resolve())) in norm(text)
 
 
@@ -107,7 +108,7 @@ def test_dirty_base_worktree_is_refused_and_named(layout: dict[str, Path]) -> No
 
 
 def test_base_not_checked_out_anywhere_keeps_the_old_rules(layout: dict[str, Path]) -> None:
-    repo, base_wt, tmp = layout["repo"], layout["base_wt"], layout["tmp"]
+    repo, base_wt = layout["repo"], layout["base_wt"]
     run(repo, "worktree", "remove", str(base_wt))
     with pytest.raises(WorktreeError, match=r"current branch 'X'; expected base branch 'B'; run: git -C .* switch B"):
         merge_into_base(repo, "orch/T-1", "B")

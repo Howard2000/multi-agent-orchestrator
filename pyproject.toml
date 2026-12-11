@@ -46,12 +46,44 @@ testpaths = ["tests"]
 # Codex's sandbox runs as a different Windows identity; dirs it creates under %TEMP%
 # are inaccessible to the normal user. Keep pytest temp dirs in-repo, one per side.
 addopts = "--basetemp=.pytest-tmp-claude -p no:cacheprovider"
+markers = [
+    "slow: tests that spawn real git worktrees, subprocesses, HTTP servers, or TUI apps",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501", "B905"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/orch/codex.py" = ["F401", "F403"]
+"src/orch/tui/config_doc.py" = ["F401", "F403"]
+"tests/*.py" = ["F401", "F811"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/orch"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["orch.cli", "orch.config_doc", "orch.tui.settings"]
+ignore_errors = true
 
 [dependency-groups]
 dev = [
+    "mypy>=1.15",
     "pillow>=11",
     "pystray>=0.19",
     "pytest>=9.2.0",
     "ruamel-yaml>=0.18",
+    "ruff>=0.9",
     "textual>=8",
+    "types-psutil>=7",
+    "types-pyyaml>=6",
 ]

@@ -17,7 +17,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from orch import runner
-from orch.config import ClaudeCodeConfig, CodexConfig, Config, resolve_profile
+from orch.config import CodexConfig, Config, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
 from orch.workers import Worker, get_worker
@@ -185,7 +185,7 @@ class SandboxPreflight:
     message: str = ""
 
 
-def sandbox_repair_hint(config: CodexConfig | ClaudeCodeConfig | None) -> str:
+def sandbox_repair_hint(config: WorkerConfig | None) -> str:
     if isinstance(config, CodexConfig) and config.sandbox_repair_hint is not None:
         return config.sandbox_repair_hint
     return _SANDBOX_REPAIR_HINT

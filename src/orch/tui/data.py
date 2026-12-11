@@ -149,7 +149,8 @@ class ServerBackend(LocalBackend):
             raw = response.read()
             result = json.loads(raw) if response.headers.get_content_type() == "application/json" else raw.decode("utf-8")
             if response.status >= 400:
-                raise api.APIError(response.status, result.get("error", response.reason))
+                msg = result.get("error", response.reason) if isinstance(result, dict) else str(result)
+                raise api.APIError(response.status, msg)
             return result
         finally:
             connection.close()
