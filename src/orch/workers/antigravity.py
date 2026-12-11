@@ -28,7 +28,7 @@ _FILE_CHANGE_TOOLS = frozenset({
     "notebook_edit",
 })
 _PATH_KEYS = ("Path", "TargetFile", "file_path", "path")
-_LOG_NAME_RE = re.compile(r"^r(\d+)\.agy\.jsonl$")
+_LOG_NAME_RE = re.compile(r"^r(\d+)(?:\.(\d+))?\.agy\.jsonl$")
 
 
 def _nonneg_int(usage: dict, key: str) -> int:
@@ -36,18 +36,16 @@ def _nonneg_int(usage: dict, key: str) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
-def _prior_session_usage(out_dir: Path, session_id: str, *, exclude: Path) -> tuple[int, int, int, int]:
-    """Return the latest cumulative result.usage recorded for session_id in prior rounds."""
-    if not out_dir.is_dir():
-        return (0, 0, 0, 0)
-    excluded = exclude.resolve()
-    candidates: list[tuple[int, Path]] = []
+def _prior_session_usage(
+    out_dir: Path, session_id: str, *, before: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """Return the latest cumulative result.usage for the session before this attempt."""
+    candidates: list[tuple[tuple[int, int], Path]] = []
     for path in out_dir.glob("r*.agy.jsonl"):
-        if path.resolve() == excluded:
-            continue
-        match = _LOG_NAME_RE.match(path.name)
-        if match:
-            candidates.append((int(match.group(1)), path))
+        if match := _LOG_NAME_RE.fullmatch(path.name):
+            attempt = (int(match.group(1)), int(match.group(2) or 1))
+            if attempt < before:
+                candidates.append((attempt, path))
     for _, path in sorted(candidates, reverse=True):
         try:
             lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
@@ -266,12 +264,7 @@ class AntigravityWorker:
         final_path = out_dir / f"r{round}.final.md"
         log_path = out_dir / f"r{round}.agy.jsonl"
         builtins = BUILTIN_QUOTA_PATTERNS if self.config.quota_builtin_patterns else ()
-        prior_usage = (
-            _prior_session_usage(out_dir, resume_session, exclude=log_path)
-            if resume_session is not None else (0, 0, 0, 0)
-        )
         parser = EventParser(
-            prior_usage=prior_usage,
             unavailable_patterns=tuple(
                 re.compile(pattern, re.IGNORECASE) for pattern in self.config.unavailable_patterns
             ),
@@ -282,8 +275,19 @@ class AntigravityWorker:
         stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            final_path.unlink(missing_ok=True)
-            with log_path.open("w", encoding="utf-8", newline="") as log:
+            attempt = 1
+            while True:
+                try:
+                    log = log_path.open("x", encoding="utf-8", newline="")
+                    break
+                except FileExistsError:
+                    attempt += 1
+                    log_path = out_dir / f"r{round}.{attempt}.agy.jsonl"
+            with log:
+                final_path.unlink(missing_ok=True)
+                if resume_session is not None:
+                    parser.prior_usage = _prior_session_usage(out_dir, resume_session, before=(round, attempt))
+
                 def stdout_line(line: str) -> None:
                     log.write(line)
                     log.flush()

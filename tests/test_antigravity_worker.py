@@ -33,9 +33,10 @@ def agy_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AntigravityWo
     return AntigravityWorker(AntigravityConfig("agy", str(wrapper), ["--extra-flag"]))
 
 
-def invoke(worker: AntigravityWorker, tmp_path: Path, **kwargs: Any) -> WorkerTurn:
+def invoke(worker: AntigravityWorker, tmp_path: Path, *, round: int = 2, **kwargs: Any) -> WorkerTurn:
     return worker.run_turn(PROFILE, kwargs.pop("prompt", "Hello worker"), cwd=tmp_path,
-                           sandbox=kwargs.pop("sandbox", "workspace-write"), out_dir=tmp_path / "rounds", round=2, **kwargs)
+                           sandbox=kwargs.pop("sandbox", "workspace-write"), out_dir=tmp_path / "rounds",
+                           round=round, **kwargs)
 
 
 def received(tmp_path: Path) -> dict:
@@ -225,6 +226,36 @@ def test_resume_without_step_usage_uses_prior_delta_and_fallback(
     # Without prior round log, falls back to reported result.usage rather than returning 0.
     turn_no_prior = invoke(agy_worker, tmp_path, resume_session="c-missing")
     assert (turn_no_prior.tokens_in, turn_no_prior.tokens_cached_in, turn_no_prior.tokens_out) == (2500, 900, 80)
+
+
+def test_same_round_retry_uses_previous_attempt_cumulative_usage(
+    agy_worker: AntigravityWorker, tmp_path: Path,
+) -> None:
+    rounds = tmp_path / "rounds"
+    first = invoke(agy_worker, tmp_path, env={
+        "FAKE_AGY_MODE": "quota",
+        "FAKE_AGY_CUMULATIVE_USAGE": '{"input_tokens": 1000, "output_tokens": 200}',
+    })
+    assert first.quota and first.session_id
+    assert (first.tokens_in, first.tokens_out) == (1000, 200)
+    first_log = rounds / "r2.agy.jsonl"
+    original = first_log.read_bytes()
+
+    retry = invoke(agy_worker, tmp_path, resume_session=first.session_id, env={
+        "FAKE_AGY_MODE": "cumulative",
+        "FAKE_AGY_CUMULATIVE_USAGE": '{"input_tokens": 1500, "output_tokens": 300}',
+    })
+    assert retry.ok and retry.session_id == first.session_id
+    assert (retry.tokens_in, retry.tokens_out) == (500, 100)
+    assert first_log.read_bytes() == original
+    assert (rounds / "r2.2.agy.jsonl").is_file()
+
+    later = invoke(agy_worker, tmp_path, round=3, resume_session=first.session_id, env={
+        "FAKE_AGY_MODE": "cumulative",
+        "FAKE_AGY_CUMULATIVE_USAGE": '{"input_tokens": 1700, "output_tokens": 350}',
+    })
+    assert later.ok
+    assert (later.tokens_in, later.tokens_out) == (200, 50)
 
 
 def test_sandbox_modes_affect_args(agy_worker: AntigravityWorker, tmp_path: Path) -> None:

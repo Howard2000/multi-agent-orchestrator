@@ -41,6 +41,14 @@ def test_agy_hook_subprocess(command: str, blocked: str | None, arg_key: str) ->
 
 
 @pytest.mark.parametrize("raw_input,should_deny", [
+    ('{"toolCall": {"name": "write_to_file", "args": {"CodeContent": "orch approve T-1 --merge"}}}', False),
+    ('{"toolCall": {"toolName": "VIEW_FILE", "args": {"command": "orch approve T-1 --merge"}}}', False),
+    ('{"toolCall": {"name": "run_command", "args": {"CommandLine": "orch approve T-1 --merge"}}}', True),
+    ('{"toolCall": {"name": "do_something", "args": {"x": "orch autopilot start p --goal M"}}}', True),
+    ('{"toolCall": {"name": "bash_exec", "args": {"script": "orch approve T-1"}}}', True),
+    ('{"toolCall": {"name": 42, "tool_name": "Terminal", "args": {"Command": ["orch", "approve", "T-1"]}}}', True),
+    ('{"toolCall": {"name": "shell", "args": {"cmd": "orch approve T-1"}}}', True),
+    ('{"toolCall": {"args": {}, "custom": {"nested": ["orch approve T-1"]}}}', True),
     ("not json orch approve T-1", True),
     ("[]", False),
     ('["orch merge T-1"]', True),
