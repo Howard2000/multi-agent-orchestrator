@@ -14,11 +14,18 @@ gantt
     Tray and notifications (M5-05) due :milestone, m_MS_notify, 2026-12-14, 0d
     O-002 Tray icon, Windows notifications, open the TUI from the tray :done, p_O_002, 2026-12-11, 3d
     O-002 actual :done, a_O_002, 2026-12-10, 1d
+    section Antigravity planner and worker integration
+    Antigravity planner and worker integration due :milestone, m_MS_agy, 2026-12-12, 0d
+    O-015 Antigravity follow-ups hook false positives on file contents :done, p_O_015, 2026-12-11, 1d
+    O-015 actual :done, a_O_015, 2026-12-11, 1d
     section Autopilot unattended work towards a milestone
     Autopilot unattended work towards a milestone due :milestone, m_MS_autopilot, 2026-12-24, 0d
-    O-003 Planner adapter headless Claude Code writes specs and review :p_O_003, 2026-12-14, 4d
-    O-004 Integration-branch policy automatic merge only into a regist :p_O_004, 2026-12-14, 3d
-    O-005 Autopilot loop milestone goal, task selection, budgets and s :p_O_005, 2026-12-18, 4d
+    O-003 Planner adapter headless Claude Code writes specs and review :done, p_O_003, 2026-12-14, 4d
+    O-003 actual :done, a_O_003, 2026-12-10, 1d
+    O-004 Integration-branch policy automatic merge only into a regist :done, p_O_004, 2026-12-14, 3d
+    O-004 actual :done, a_O_004, 2026-12-10, 1d
+    O-005 Autopilot loop milestone goal, task selection, budgets and s :done, p_O_005, 2026-12-18, 4d
+    O-005 actual :done, a_O_005, 2026-12-10, 1d
     O-006 TUI autopilot panel and milestone acceptance view (human mer :p_O_006, 2026-12-22, 3d
     section Release 0.2.0
     Release 0.2.0 due :milestone, m_MS_0_2, 2026-12-28, 0d
