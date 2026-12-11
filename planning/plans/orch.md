@@ -26,7 +26,8 @@ gantt
     O-004 actual :done, a_O_004, 2026-12-10, 1d
     O-005 Autopilot loop milestone goal, task selection, budgets and s :done, p_O_005, 2026-12-18, 4d
     O-005 actual :done, a_O_005, 2026-12-10, 1d
-    O-006 TUI autopilot panel and milestone acceptance view (human mer :p_O_006, 2026-12-22, 3d
+    O-006 TUI autopilot panel and milestone acceptance view (human mer :done, p_O_006, 2026-12-22, 3d
+    O-006 actual :done, a_O_006, 2026-12-11, 1d
     section Release 0.2.0
     Release 0.2.0 due :milestone, m_MS_0_2, 2026-12-28, 0d
     O-007 Release 0.2.0 docs, changelog, release notes :p_O_007, 2026-12-26, 1d
