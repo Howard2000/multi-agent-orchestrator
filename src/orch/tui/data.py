@@ -13,7 +13,7 @@ from threading import Event
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from orch import launch, ops
+from orch import autopilot, launch, ops
 from orch.config import Config
 from orch.server_state import ServerState, read_state
 from orch.store import TaskStore
@@ -97,6 +97,15 @@ class LocalBackend:
 
     def project_gantt(self, project: str) -> Row:
         return api.project_progress(self.config, project, as_gantt=True)
+
+    def autopilot_runs(self) -> list[Row]:
+        return api.autopilot_runs(self.config, milestones=True)
+
+    def acceptance(self, project: str, milestone: str) -> Row:
+        return api.milestone_acceptance(self.config, self.store, project, milestone)
+
+    def stop_autopilot(self, project: str, milestone: str) -> str:
+        return f"Stop requested for {autopilot.stop(self.config, project, milestone=milestone)}"
 
     def list_agents(self) -> list[Row]:
         return api.list_agents(self.config, self.store)
@@ -217,6 +226,12 @@ class ServerBackend(LocalBackend):
                     chunk = response.read1(65536)
         finally:
             connection.close()
+
+    def autopilot_runs(self) -> list[Row]:
+        return self._request("autopilot?milestones=1")
+
+    def acceptance(self, project: str, milestone: str) -> Row:
+        return self._request(f"autopilot/{quote(project, safe='')}/{quote(milestone, safe='')}/acceptance")
 
     def list_agents(self) -> list[Row]:
         return self._request("agents")

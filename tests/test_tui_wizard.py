@@ -77,9 +77,11 @@ def test_wizard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new: bool) -> N
             await pilot.click("#test-add")
             app.screen.query_one("#field-name", Input).value = "smoke"
             app.screen.query_one("#field-cmd", TextArea).text = "fake test"
-            await pilot.click("#confirm")
+            app.screen.query_one("#confirm", Button).focus()
+            await pilot.press("enter")
             await pilot.pause()
-            assert screen.tests[-1]["cmd"] == "fake test"
+            assert app.screen is screen
+            assert screen.tests and screen.tests[-1]["cmd"] == "fake test"
             await next_step()
             assert screen.step == 3
             screen.query_one("#field-sandbox", Select).value = "danger-full-access"

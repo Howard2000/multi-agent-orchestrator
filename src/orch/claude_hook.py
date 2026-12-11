@@ -13,7 +13,7 @@ import sys
 # Match global options, including a quoted config path, before the subcommand.
 PATTERN = re.compile(
     r"""\borch(?:\.cli|\.exe)?\b["']?(?:\s+--?[\w-]+(?:[= ](?:"[^"]*"|'[^']*'|\S+))?)*"""
-    r"""\s+["']?(?:(?P<action>approve|merge)\b|autopilot["']?\s+["']?(?P<autopilot>start|resume)\b)""",
+    r"""\s+["']?(?:(?P<action>approve|merge)\b|autopilot["']?\s+["']?(?P<autopilot>start|resume|accept)\b)""",
     re.IGNORECASE,
 )
 

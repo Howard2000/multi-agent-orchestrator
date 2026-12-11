@@ -25,7 +25,7 @@ SPINNERS = {
 }
 SORTS = ("attention", "id", "updated", "created")
 GROUPS = ("needs me", "running", "waiting", "failed", "draft", "approved", "done")
-Mode = Literal["tasks", "gantt", "agents", "settings"]
+Mode = Literal["tasks", "gantt", "agents", "autopilot", "settings"]
 LIGHTS = {
     "needs me": ("◆", "yellow"), "failed": ("✕", "red"), "running": ("●", "green"),
     "waiting": ("◐", "blue"), "draft": ("○", "grey50"), "merged": ("✓", "dim green"),
@@ -61,6 +61,7 @@ class View:
     sidebar_gantt: bool = False
     sidebar_agents: bool = False
     sidebar_settings: bool = False
+    sidebar_autopilot: bool = False
 
     @property
     def sidebar(self) -> bool:
@@ -116,10 +117,10 @@ def load_preferences(path: Path) -> tuple[str, dict[str, View], bool]:
         for view in views.values():
             if (not isinstance(view.text, str) or not isinstance(view.groups, list)
                     or not set(view.groups).issubset(GROUPS) or view.sort not in SORTS
-                    or view.mode not in ("tasks", "gantt", "agents", "settings")
+                    or view.mode not in ("tasks", "gantt", "agents", "autopilot", "settings")
                     or any(type(v) is not bool for v in (view.show_done, view.animation, view.sidebar_tasks,
                                                          view.sidebar_gantt, view.sidebar_agents,
-                                                         view.sidebar_settings))
+                                                         view.sidebar_settings, view.sidebar_autopilot))
                     or not isinstance(view.selected, (str, type(None)))):
                 raise ValueError("invalid view")
         return data["project"], views, data.get("commit_after_save") is True

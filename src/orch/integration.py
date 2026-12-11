@@ -7,23 +7,28 @@ from fnmatch import fnmatchcase
 import json
 from pathlib import Path
 import re
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 from urllib.parse import quote
 
 from orch import ops, runner
 from orch.config import BuildSpec, Config, Project, TestSpec
-from orch.events import now_iso
+from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, test_lock_path
+from orch.plan.model import Plan, load_plan
 from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
 from orch.worktree import (
-    WorktreeError, branch_checkout, create_worktree, export_commit_patch, git,
+    WorktreeError, branch_checkout, check_merge_target, create_worktree, export_commit_patch, git,
     merge_into_base, open_worktree, remove_worktree, verify_branch_name,
 )
 
 
 class IntegrationError(Exception):
     """Integration policy, registration or checkout validation failed."""
+
+
+class UnknownIntegration(IntegrationError):
+    """The requested milestone or its registered branch does not exist."""
 
 
 @dataclass
@@ -38,6 +43,7 @@ class IntegrationBranch:
     created_by: str
     state: Literal["active", "closed"] = "active"
     merges: list[dict] = field(default_factory=list)
+    accepted: dict[str, Any] | None = None
 
 
 @dataclass
@@ -56,9 +62,12 @@ def _project(config: Config, project: str | Project) -> Project:
     return config.project(project if isinstance(project, str) else project.name)
 
 
+def milestone_slug(milestone: str) -> str:
+    return re.sub(r"[^a-z0-9._-]+", "-", milestone.lower()).strip("-")
+
+
 def branch_for(project: Project, milestone: str) -> str:
-    slug = re.sub(r"[^a-z0-9._-]+", "-", milestone.lower()).strip("-")
-    branch = project.integration_prefix + slug
+    branch = project.integration_prefix + milestone_slug(milestone)
     try:
         verify_branch_name(project.repo, branch, "integration branch")
     except WorktreeError as exc:
@@ -93,6 +102,13 @@ def _decode(project: Project, key: str, value: dict) -> IntegrationBranch:
             or not entry.base_branch or not Path(entry.worktree).is_absolute()
             or value["state"] not in ("active", "closed") or not isinstance(value["merges"], list)):
         raise ValueError(f"invalid registration for {key!r}")
+    if entry.accepted is not None:
+        info = entry.accepted
+        if (entry.state != "closed" or not isinstance(info, dict)
+                or type(info.get("partial")) is not bool or not isinstance(info.get("by"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", info["merge_commit"])):
+            raise ValueError(f"invalid acceptance record for {key!r}")
+        datetime.fromisoformat(info["ts"])
     datetime.fromisoformat(entry.created)
     for merge in entry.merges:
         if (not isinstance(merge, dict) or type(merge["verified"]) is not bool
@@ -304,9 +320,9 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                 commit = ops._rebase_approval(record, wt, branch, commit, record.dir / "approved.patch",
                                               export_commit_patch, project.worktree_root)
             _check_target(config, project, branch, target, pre)
-            merged = merge_into_base(target, wt.branch, branch,
-                                     method="ff-only" if method == "rebase" else method,
-                                     message=f"{task_id}: {record.meta['title']}")
+            _, merged = _merge_into_checkout(target, wt.branch, branch,
+                                             method="ff-only" if method == "rebase" else method,
+                                             message=f"{task_id}: {record.meta['title']}")
         except WorktreeError as exc:
             # merge_into_base and rebase_task abort their own in-progress operations.
             _check_target(config, project, branch, target, pre)
@@ -340,3 +356,135 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
         ops._finish_branch_cleanup(project, record)
         (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
         return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs)
+
+
+def _merge_into_checkout(repo: Path, branch: str, base: str, *, method: str, message: str) -> tuple[Path, str]:
+    target = check_merge_target(repo, base)
+    return target, merge_into_base(repo, branch, base, method=method, message=message)
+
+
+def milestone_branch(config: Config, project: str, milestone: str) -> str:
+    if project in config.projects:
+        for entry in list_branches(config, project):
+            if entry.milestone == milestone:
+                return entry.branch
+    raise UnknownIntegration(f"{project}/{milestone}: no registered integration branch")
+
+
+def plan_items(plan: Plan, milestone: str, store: TaskStore) -> list[dict[str, Any]]:
+    items = []
+    for item in plan.items:
+        if item.milestone != milestone:
+            continue
+        record = store.load(item.id) if store.exists(item.id) else None
+        if record and record.meta["project"] != plan.project:
+            record = None
+        items.append(dict(id=item.id, title=item.title or (record.meta["title"] if record else item.id),
+                          state=record.state.value if record else "planned"))
+    return items
+
+
+def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> dict[str, Any]:
+    from orch import autopilot
+
+    settings = config.project(project)
+    entry = get(config, project, branch)
+    if entry is None:
+        raise UnknownIntegration(f"{project}/{branch}: unregistered integration branch")
+    repo, base = settings.repo, entry.base_branch
+    ref = f"refs/heads/{branch}"
+    if not git(["show-ref", "--verify", "--hash", ref], repo, check=False).strip():
+        raise UnknownIntegration(f"{project}/{branch}: missing integration branch")
+    base_ref = f"refs/heads/{base}"
+    blocking = []
+    if entry.state != "active":
+        blocking.append(f"Integration branch is {entry.state}")
+    run = next((r for r in autopilot.list_runs(config, project) if r["milestone"] == entry.milestone), None)
+    if run:
+        run["alive"] = autopilot._alive(run)
+        if run["status"] in {"running", "stopping"} and run["alive"]:
+            blocking.append(f"Autopilot is {run['status']}")
+
+    _, _, problem = ops._merge_readiness(repo, base)
+    if problem:
+        blocking.append(problem)
+    history: str | None
+    try:
+        span = f"{base_ref}...{ref}"
+        history = git(["log", "-201", "--format=%H%x09%s", f"{base_ref}..{ref}", "--"], repo)
+        diffstat = git(["diff", "--stat", span, "--"], repo)
+        files = git(["diff", "--name-only", "-z", span, "--"], repo).count("\0")
+    except WorktreeError as exc:
+        if git(["show-ref", "--verify", "--hash", base_ref], repo, check=False).strip():
+            raise IntegrationError(f"{project}/{branch}: {exc}") from exc
+        blocking.append(f"Missing base branch {base}")
+        history, diffstat, files = None, "", 0
+    commits = []
+    for line in (history or "").split("\n"):
+        if line:
+            sha, _, subject = line.partition("\t")
+            commits.append(dict(sha=sha, subject=subject))
+    if not commits and history is not None:
+        blocking.append(f"No commits beyond {base}")
+
+    tasks = []
+    for merge in entry.merges:
+        record = store.load(merge["task"])
+        notes = record.dir / "planner_notes.md"
+        reviews = record.events.read({"review"})
+        tasks.append(dict(task=record.id, title=record.meta["title"], commit=merge["commit"],
+                          merge_commit=merge["merge_commit"], verified=merge["verified"],
+                          review_rounds=record.meta.get("review_rounds", 0),
+                          last_review_verdict=reviews[-1].get("verdict") if reviews else None,
+                          notes_path=str(notes) if notes.is_file() else None,
+                          tokens_billable=record.meta.get("tokens_billable", 0)))
+    plan = load_plan(settings.plan_path)
+    if plan.project != project:
+        raise IntegrationError(f"{settings.plan_path}: expected project {project}")
+    items = plan_items(plan, entry.milestone, store)
+    incomplete = [item["id"] for item in items if item["state"] != State.MERGED]
+    return dict(project=project, milestone=entry.milestone, branch=branch, base_branch=base,
+                state=entry.state, accepted=entry.accepted, run=run, commits=commits[:200],
+                truncated=len(commits) > 200, diffstat=diffstat, files_changed=files, tasks=tasks,
+                plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete)
+
+
+def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,
+           partial: bool = False) -> dict[str, Any]:
+    from orch import autopilot
+
+    settings = config.project(project)
+    with _branch_lock(config, settings, branch), ops._changing_queue(config):
+        view = acceptance(config, store, project, branch)
+        reasons = list(view["blocking"])
+        if view["incomplete"] and not partial:
+            reasons.append("Incomplete milestone tasks: " + ", ".join(view["incomplete"]))
+        if reasons:
+            raise IntegrationError("; ".join(reasons))
+        milestone, base = view["milestone"], view["base_branch"]
+        with _registry(config, settings, branch) as (path, branches):
+            entry = branches[branch]
+            try:
+                target, commit = _merge_into_checkout(settings.repo, branch, base, method="merge-commit",
+                                                      message=f"Accept {milestone}: merge {branch}")
+            except WorktreeError as exc:
+                raise IntegrationError(f"{project}/{branch}: {exc}") from exc
+            entry.state = "closed"
+            entry.accepted = dict(by=by, merge_commit=commit, ts=now_iso(), partial=partial)
+            _save(path, branches)
+        for task in view["tasks"]:
+            store.load(task["task"]).events.append("merge", by=by, source="acceptance", base=base,
+                                                   branch=branch, merge_commit=commit)
+        if view["run"]:
+            directory = autopilot.run_directory(config, project, milestone)
+            EventLog(directory / "events.jsonl", milestone).append("autopilot", step="accepted",
+                                                                   by=by, merge_commit=commit, partial=partial)
+        result = dict(merge_commit=commit, merge_dir=str(target))
+        # Preserve local changes if Git refuses to remove the integration checkout.
+        try:
+            checkout = branch_checkout(settings.repo, branch)
+            if checkout and checkout.resolve() == Path(entry.worktree).resolve():
+                git(["worktree", "remove", str(checkout)], settings.repo)
+        except WorktreeError as exc:
+            result["cleanup_warning"] = str(exc)
+        return result

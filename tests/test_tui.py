@@ -836,3 +836,144 @@ def test_timeline_scale_ignores_idle_time() -> None:
     assert coding.blocks >= 35 and not coding.waiting
     assert waiting.waiting and waiting.style == "dim"
     assert waiting.blocks == 40 and waiting.capped
+
+
+def test_autopilot_panel_and_acceptance(config: Config, live_server: data.ServerBackend,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    from textual.widgets import Button, Checkbox, DataTable, Input, Static
+    from orch import autopilot, integration
+    from orch.events import EventLog
+    from orch.tui.app import OrchApp
+
+    settings = config.project("demo")
+    settings.plan_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.plan_path.write_text("project: demo\nmilestones:\n- {id: M1, title: Release}\n"
+                                  "- {id: M2, title: Next}\ntasks:\n- {id: T1, milestone: M1}\n", encoding="utf-8")
+    entry = integration.create(config, "demo", "M1", by="cli")
+    git(["commit", "--allow-empty", "-m", "release work"], Path(entry.worktree))
+    directory = config.server.data_dir / "autopilot/demo/m1"
+    directory.mkdir(parents=True)
+    run = dict(project="demo", milestone="M1", branch=entry.branch, status="stopped", current_task="T1",
+               stop_reason="budget:worker_token_budget", usage={"worker_tokens": 1_200_000},
+               budgets={"worker_token_budget": 3_000_000}, counters={"tasks_merged": 0})
+    path = directory / "state.json"
+    path.write_text(json.dumps(run), encoding="utf-8")
+    EventLog(directory / "events.jsonl", "M1").append("autopilot", step="stopped", reason=run["stop_reason"])
+    accept = Mock(return_value={"merge_commit": "abcd", "merge_dir": str(settings.repo)})
+    monkeypatch.setattr(integration, "accept", accept)
+    launch = Mock(return_value=(directory, Mock(pid=7)))
+    monkeypatch.setattr(autopilot, "launch_background", launch)
+    writes = []
+    request = data.ServerBackend._request
+
+    def read_only(backend: data.ServerBackend, route: str, body: data.Row | None = None) -> object:
+        if body is not None:
+            writes.append(route)
+        return request(backend, route, body)
+
+    monkeypatch.setattr(data.ServerBackend, "_request", read_only)
+
+    async def exercise() -> None:
+        app = OrchApp(config)
+        async with app.run_test(size=(140, 42)) as pilot:
+            await pilot.pause()
+            await pilot.press("u")
+            await pilot.pause()
+            table = app.query_one("#autopilot-runs", DataTable)
+            await until(lambda: table.row_count == 2)
+            assert app.view.mode == "autopilot" and isinstance(app.backend, data.ServerBackend)
+            detail = str(app.query_one("#run-detail", Static).content)
+            assert all(s in detail for s in ("Release", entry.branch, "Current task: T1", "worker 1.2M / 3M",
+                                             "▓▓▓▓░░░░░░", "budget:worker_token_budget", "planned"))
+            bar = app.query_one("#actions", Static)
+            assert "r Resume" in str(bar.content) and "a Accept" in str(bar.content) and "Stop" not in str(bar.content)
+            await pilot.press("a")
+            await until(lambda: app.screen is not app.main_screen)
+            await pilot.pause()
+            button = app.screen.query_one("#confirm", Button)
+            app.screen.query_one(Input).value = "m1"
+            check = app.screen.query_one("#partial", Checkbox)
+            check.value = True
+            await pilot.pause()
+            assert button.disabled
+            check.value = False
+            app.screen.query_one(Input).value = "M1"
+            await pilot.pause()
+            assert button.disabled
+            check.value = True
+            await pilot.pause()
+            assert not button.disabled
+            await pilot.click("#confirm")
+            await pilot.pause()
+            await until(lambda: accept.called and not app.writing)
+            accept.assert_called_once_with(config, app.store, "demo", entry.branch, by="tui", partial=True)
+            assert "abcd" in str(app.query_one("#status", Static).content) and not writes
+
+            table.focus()
+            await pilot.press("down")
+            assert "r Start" in str(bar.content) and "Accept" not in str(bar.content)
+            await pilot.press("r")
+            assert app.screen.query_one("#confirm", Button).disabled
+            app.screen.query_one(Input).value = "M2"
+            await pilot.pause()
+            await pilot.click("#confirm")
+            await pilot.pause()
+            launch.assert_called_once_with(config, "demo", "M2", resume=False)
+
+            run.update(status="running", pid=os.getpid(), pid_created=autopilot.process_created(os.getpid()))
+            path.write_text(json.dumps(run), encoding="utf-8")
+            app.refresh_data()
+            await until(lambda: app.runs[0]["status"] == "running")
+            table.focus()
+            await pilot.press("up")
+            await pilot.pause()
+            assert str(bar.content) == "s Stop"
+            stop = Mock(return_value=directory)
+            monkeypatch.setattr(autopilot, "stop", stop)
+            await pilot.press("s")
+            await pilot.pause()
+            stop.assert_called_once_with(config, "demo", milestone="M1")
+            assert not writes
+
+            await pilot.press("3")
+            await pilot.pause()
+            assert app.project == "other" and table.row_count == 0
+            await pilot.press("1")
+            await pilot.pause()
+            assert app.project == "" and table.row_count == 2
+        assert load_views(app.state_path)[1][""].mode == "autopilot"
+
+    asyncio.run(exercise())
+
+
+def test_acceptance_task_notes(config: Config) -> None:
+    from textual.widgets import DataTable, Static
+    from orch.tui.app import OrchApp
+    from orch.tui.autopilot import MilestoneDialog, NotesDialog
+
+    store = TaskStore(config.server.data_dir)
+    record = store.create(parse_task(spec(config, "T1", "First task")), "quick")
+    (record.dir / "planner_notes.md").write_text("Reviewed by planner", encoding="utf-8-sig")
+    (record.dir / "report.md").write_text("Verification passed", encoding="utf-8")
+    run = dict(project="demo", milestone="M1", branch="dev/m1", status="completed")
+    view = dict(run, base_branch="main", state="active", commits=[], truncated=False, diffstat="",
+                files_changed=0, ready=True, blocking=[], incomplete=[],
+                tasks=[dict(task=record.id, title="First task", last_review_verdict="pass", review_rounds=1,
+                            verified=True, tokens_billable=10, commit="abc", merge_commit="def")])
+
+    async def exercise() -> None:
+        app = OrchApp(config, store)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await app.push_screen(MilestoneDialog(run, store, view))
+            assert not list(app.screen.query("#partial"))
+            table = app.screen.query_one("#accepted-tasks", DataTable)
+            assert table.row_count == 1
+            table.focus()
+            await pilot.press("enter")
+            assert isinstance(app.screen, NotesDialog)
+            text = " ".join(str(widget.content) for widget in app.screen.query(Static))
+            assert "Reviewed by planner" in text and "Verification passed" in text
+            await pilot.press("escape")
+            assert isinstance(app.screen, MilestoneDialog)
+
+    asyncio.run(exercise())

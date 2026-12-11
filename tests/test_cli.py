@@ -8,13 +8,14 @@ from typing import Any
 import pytest
 import yaml
 
-from orch import autopilot, cli, pipeline
+from orch import autopilot, cli, integration, pipeline
 from orch.cli import main
 from orch.config import Config
 from orch.quota import block_worker
 from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
+from orch.worktree import git
 from test_autopilot import Scenario
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
 from test_planner import history, make_plan, planner_env
@@ -407,3 +408,29 @@ def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: 
     assert invoke(s.env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 0
     assert "completed" in capsys.readouterr().out
     assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED
+
+
+def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                   capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
+    args = ("demo", "--goal", "M1")
+    assert invoke(env, "autopilot", "show", *args, "--json") == 0
+    view = json.loads(capsys.readouterr().out)
+    assert view["branch"] == entry.branch and view["ready"]
+    assert view["commits"][0]["subject"] == "release"
+    repo = env.config.project("demo").repo
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    assert invoke(env, "autopilot", "accept", *args) == 2
+    captured = capsys.readouterr()
+    assert "release" in captured.out and "--yes" in captured.err
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "m1")
+    assert invoke(env, "autopilot", "accept", *args) == 2
+    assert "not accepted" in capsys.readouterr().err
+    assert git(["rev-parse", "main"], repo).strip() == entry.base_commit
+    assert invoke(env, "autopilot", "accept", *args, "--yes") == 0
+    output = capsys.readouterr().out
+    assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
+    assert integration.get(env.config, "demo", entry.branch).accepted["by"] == "cli"

@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
-from orch import __version__, ops, scheduler
+from orch import __version__, autopilot, integration, ops, scheduler
 from orch.config import Config, ConfigError
 from orch.launch import launch_driver
 from orch.locks import FileLock
@@ -244,7 +244,8 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 self.respond(exc.status, {"error": str(exc)})
             except PlanError as exc:
                 self.respond(422, {"error": str(exc)})
-            except (StoreError, WorktreeError, ConfigError, OSError) as exc:
+            except (StoreError, WorktreeError, ConfigError, autopilot.AutopilotError, integration.IntegrationError,
+                    OSError) as exc:
                 if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
                     return
                 self.respond(500, {"error": str(exc)})
@@ -268,7 +269,9 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
             if path == "/api/config":
                 self.respond(200, api.get_config(config))
             elif path == "/api/autopilot":
-                self.respond(200, api.autopilot_runs(config))
+                self.respond(200, api.autopilot_runs(config, milestones=query.get("milestones") == ["1"]))
+            elif len(parts) == 5 and parts[:2] == ["api", "autopilot"] and parts[4] == "acceptance":
+                self.respond(200, api.milestone_acceptance(config, store, parts[2], parts[3]))
             elif path == "/api/tasks":
                 self.respond(200, api.list_tasks(config, store))
             elif path == "/api/agents":
