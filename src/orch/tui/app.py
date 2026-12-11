@@ -21,12 +21,13 @@ from textual.widgets import DataTable, Input, OptionList, Static, Tab, Tabs
 from textual.widgets.data_table import ColumnKey
 from textual.content import Content
 
-from orch import ops
+from orch import autopilot, integration, ops
 from orch.web import api
 from orch.config import Config, load_config
 from orch.states import State, TERMINAL
 from orch.store import TaskStore
 from orch.tui.agents import AgentsView
+from orch.tui.autopilot import AutopilotView, MilestoneDialog
 from orch.tui.chart import ProjectChart
 from orch.tui.data import LocalBackend, Row, ServerBackend, choose_backend
 from orch.tui.detail import TaskPages
@@ -53,6 +54,7 @@ class Journal:
 
 class OrchApp(App[None]):
     TITLE = "orch"
+    NAV_KEYS = "p project   g tasks/gantt   w agents   u autopilot   , settings   ? help   q quit"
     CSS = """
     Screen { background: $background; }
     #header { height: 1; background: $primary-background; color: $text; text-style: bold; padding: 0 1; }
@@ -79,7 +81,8 @@ class OrchApp(App[None]):
         *((str(n), f"jump({n - 1})", "Project") for n in range(1, 10)),
         ("s", "submit", "Submit"), ("x", "abort", "Abort"), ("r", "reopen", "Reopen"),
         ("a", "approve", "Approve"), ("S", "start_server", "Start server"),
-        ("m", "merge", "Merge"),
+        ("m", "merge", "Merge"), ("u", "autopilot", "Autopilot"),
+        ("s", "run_stop", "Stop"), ("r", "run_launch", "Start/Resume"), ("a", "run_accept", "Accept"),
         Binding("escape", "doctor_abort", "Abort doctor", priority=True),
         ("comma", "settings", "Settings"), ("n", "settings_add_project", "Add project"),
         Binding("ctrl+s", "settings_save", "Review & save", priority=True),
@@ -105,6 +108,7 @@ class OrchApp(App[None]):
         self.project = project if project is not None else previous if previous in self.projects else ""
         self.tasks: list[Row] = []
         self.agents: list[Row] = []
+        self.runs: list[Row] = []
         self.slot_data: Row = {"global": {"limit": config.limits.max_parallel_workers, "used": 0}, "projects": {}}
         self.server_info: Row | None = None
         self.visible_tasks: list[Row] = []
@@ -139,7 +143,7 @@ class OrchApp(App[None]):
                    active=f"project-{self.projects.index(self.project)}", id="projects")
         yield Tabs(Tab("Tasks", id="mode-tasks"), Tab("Gantt", id="mode-gantt"),
                    Tab(f"Agents 0/{self.slot_data['global']['limit']}", id="mode-agents"),
-                   Tab("Settings", id="mode-settings"), active="mode-" + self.view.mode, id="modes")
+                   Tab("Autopilot", id="mode-autopilot"), Tab("Settings", id="mode-settings"), active="mode-" + self.view.mode, id="modes")
         yield Static(id="selector", markup=False)
         with Horizontal(id="body"):
             with Vertical(id="left"):
@@ -151,16 +155,17 @@ class OrchApp(App[None]):
                 yield TaskPages()
                 yield ProjectChart()
                 yield AgentsView()
+                yield AutopilotView()
                 yield SettingsView(self.config)
         yield Static(id="actions", markup=False)
         yield Static(id="status", markup=False)
-        yield Static("/ filter   f state   o sort   p project   g tasks/gantt   w agents   , settings   b task list   ? help   q quit",
-                     id="keys")
+        yield Static(id="keys")
 
     def on_mount(self) -> None:
         self.main_screen = self.screen
         self.table = self.query_one("#tasks", DataTable)
         self.agent_panel = self.query_one(AgentsView)
+        self.run_panel = self.query_one(AutopilotView)
         self.table.add_column("Light", key="light", width=2)
         self.table.add_column("Task", key="task")
         self._layout_panes()
@@ -192,6 +197,8 @@ class OrchApp(App[None]):
         agents = self.view.mode == "agents"
         screen = self.main_screen
         settings = self.view.mode == "settings"
+        runs = self.view.mode == "autopilot"
+        self.run_panel.display = runs
         panel = screen.query_one(SettingsView)
         panel.display = settings
         if settings:
@@ -199,27 +206,34 @@ class OrchApp(App[None]):
         screen.query_one("#actions").display = not settings
         left = screen.query_one("#left")
         left.set_class(narrow, "narrow")
-        left.display = (not tiny and self.drawer) or ((not narrow or agents) and self.view.sidebar)
+        left.display = not runs and ((not tiny and self.drawer) or ((not narrow or agents) and self.view.sidebar))
         screen.query_one("#projects").display = not narrow
         modes = screen.query_one("#modes", Tabs)
         modes.display = not tiny
         wanted = "mode-" + self.view.mode
         if modes.active != wanted:
             modes.active = wanted
-        screen.query_one("#selector").display = narrow and not tiny and not agents and not settings
+        screen.query_one("#selector").display = narrow and not tiny and not agents and not settings and not runs
         screen.query_one("#header").display = not tiny
-        screen.query_one("#keys").display = not tiny and not settings
+        keys = screen.query_one("#keys", Static)
+        keys.display = not tiny and not settings
+        keys.update(self.NAV_KEYS if runs else "/ filter   f state   o sort   b task list   " + self.NAV_KEYS)
         screen.query_one("#pages").display = not tiny
         screen.query_one(ProjectChart).display = chart
         self.agent_panel.display = agents
-        screen.query_one(TaskPages).display = not chart and not agents and not settings
-        if agents:
+        screen.query_one(TaskPages).display = not chart and not agents and not settings and not runs
+        if runs:
+            self.run_panel.set_runs(self.runs, self.project, self.frame, self.view.animation)
+            self._actions()
+        if agents or runs:
             self.next_poll = min(self.next_poll, monotonic() + 2)
         self._header()
         self._update_agents()
         self._overview()
 
     def _view_target(self) -> str:
+        if self.view.mode == "autopilot":
+            return "#autopilot-runs"
         if self.view.mode == "settings":
             return "#settings-sections"
         if self.view.mode == "agents":
@@ -233,7 +247,7 @@ class OrchApp(App[None]):
     def on_key(self, event: events.Key) -> None:
         if self.screen is not self.main_screen:
             return
-        if event.key == "tab" and self.view.mode != "settings" and 60 <= self.size.width < 100:
+        if event.key == "tab" and self.view.mode not in {"settings", "autopilot"} and 60 <= self.size.width < 100:
             if self.view.mode == "agents":
                 self.action_sidebar()
             else:
@@ -252,23 +266,30 @@ class OrchApp(App[None]):
 
     def refresh_data(self) -> None:
         if not self.reading:
-            self.next_poll = monotonic() + (15 if self.live and self.view.mode != "agents" else 2)
+            self.next_poll = monotonic() + (15 if self.live and self.view.mode not in {"agents", "autopilot"} else 2)
             self.reading = True
             self._poll()
 
     @work
     async def _poll(self) -> None:
-        def snapshot() -> tuple[LocalBackend, list[Row], list[Row], Row, Row | None]:
+        read_runs = self.view.mode == "autopilot"
+
+        def read(backend: LocalBackend) -> tuple[LocalBackend, list[Row], list[Row], Row, Row | None, list[Row]]:
+            return (backend, backend.list_tasks(), backend.list_agents(), backend.slots(), backend.server(),
+                    backend.autopilot_runs() if read_runs else [])
+
+        def snapshot() -> tuple[LocalBackend, list[Row], list[Row], Row, Row | None, list[Row]]:
             backend = choose_backend(self.config, self.store)
             try:
-                return backend, backend.list_tasks(), backend.list_agents(), backend.slots(), backend.server()
+                return read(backend)
             except (OSError, HTTPException):
                 if not isinstance(backend, ServerBackend):
                     raise
-                backend = LocalBackend(self.config, self.store)
-                return backend, backend.list_tasks(), backend.list_agents(), backend.slots(), None
+                return read(LocalBackend(self.config, self.store))
         try:
-            backend, self.tasks, self.agents, self.slot_data, self.server_info = await asyncio.to_thread(snapshot)
+            backend, self.tasks, self.agents, self.slot_data, self.server_info, runs = await asyncio.to_thread(snapshot)
+            if read_runs:
+                self.runs = runs
             if not self.table.is_attached:
                 return
             old = self.backend
@@ -282,6 +303,8 @@ class OrchApp(App[None]):
                     self._listen(backend)
             if self.view.mode == "gantt" and self.size.width >= 60:
                 self.main_screen.query_one(ProjectChart).load(self.backend, self.project)
+            if self.view.mode == "autopilot":
+                self.run_panel.set_runs(self.runs, self.project, self.frame, self.view.animation)
             self.populated = True
             self._header()
             self._update_agents()
@@ -294,6 +317,8 @@ class OrchApp(App[None]):
             self.status(f"Refresh failed · {exc}")
         finally:
             self.reading = False
+            if not read_runs and self.view.mode == "autopilot" and self.table.is_attached:
+                self.refresh_data()
 
     @work(group="stream", exclusive=True)
     async def _listen(self, backend: ServerBackend) -> None:
@@ -324,7 +349,7 @@ class OrchApp(App[None]):
             return
         if kind == "ready":
             self.live = True
-            self.next_poll = monotonic() + (2 if self.view.mode == "agents" else 15)
+            self.next_poll = monotonic() + (2 if self.view.mode in {"agents", "autopilot"} else 15)
             self._header()
             self.refresh_selected = True  # Close the snapshot-to-subscription gap.
         elif kind == "task-event":
@@ -562,6 +587,9 @@ class OrchApp(App[None]):
         if not screens or screens[-1] is not self.main_screen:
             return
         self.frame += 1
+        if self.view.mode == "autopilot":
+            self.run_panel.update_lights(self.frame, True)
+            return
         if self.view.mode == "agents":
             self.agent_panel.update_lights(self.frame)
         for task in self.visible_tasks:
@@ -585,10 +613,10 @@ class OrchApp(App[None]):
             self.opened_task = None
             self.planned = None
             self.drawer = False
-            was_settings = self.view.mode == "settings"
+            mode = self.view.mode
             self.project = project
-            if was_settings:
-                self.view.mode = "settings"
+            if mode in {"settings", "autopilot"}:
+                self.view.mode = mode
             self.main_screen.query_one("#filter", Input).value = self.view.text
             self._header()
             self._rows(refresh_detail=True)
@@ -609,6 +637,8 @@ class OrchApp(App[None]):
                 self._set_mode("gantt")
             case "mode-settings" if self.view.mode != "settings":
                 self._set_mode("settings")
+            case "mode-autopilot" if self.view.mode != "autopilot":
+                self._set_mode("autopilot")
             case "mode-agents" if self.view.mode != "agents":
                 self._set_mode("agents")
 
@@ -669,11 +699,68 @@ class OrchApp(App[None]):
     def action_agents(self) -> None:
         self._set_mode("agents")
 
+    def action_autopilot(self) -> None:
+        self._set_mode("autopilot")
+
+    @on(DataTable.RowHighlighted, "#autopilot-runs")
+    def highlight_run(self) -> None:
+        if self.view.mode == "autopilot":
+            self._actions()
+
+    def action_run_stop(self) -> None:
+        if run := self.run_panel.selected:
+            self._execute(partial(self.backend.stop_autopilot, run["project"], run["milestone"]))
+
+    def action_run_launch(self) -> None:
+        run = self.run_panel.selected
+        if not run:
+            return
+        project, milestone = run["project"], run["milestone"]
+
+        def launch() -> str:
+            _, state = autopilot.launch_background(self.config, project, milestone, resume=run["status"] != "planned")
+            return f"{project}/{milestone} running · pid {state.pid}"
+
+        def confirmed(answer: bool | None) -> None:
+            if answer is not None:
+                self._execute(launch)
+
+        self.push_screen(MilestoneDialog(run, self.store), confirmed)
+
+    @work(group="preview", exclusive=True)
+    async def action_run_accept(self) -> None:
+        run = self.run_panel.selected
+        if not run:
+            return
+        project, milestone = run["project"], run["milestone"]
+        try:
+            view = await asyncio.to_thread(self.backend.acceptance, project, milestone)
+        except Exception as exc:
+            self.status(str(exc))
+            return
+
+        def merge_milestone(partial_milestone: bool) -> Row:
+            branch = integration.milestone_branch(self.config, project, milestone)
+            if (view["project"], view["milestone"], view["branch"]) != (project, milestone, branch):
+                raise integration.IntegrationError("Milestone registration differs from the displayed preview")
+            return integration.accept(self.config, self.store, project, branch, by="tui", partial=partial_milestone)
+
+        def confirmed(partial_milestone: bool | None) -> None:
+            if partial_milestone is not None:
+                self._execute(partial(merge_milestone, partial_milestone))
+
+        current = self.run_panel.selected
+        if (self.view.mode == "autopilot" and self.screen is self.main_screen and current
+                and (current["project"], current["milestone"]) == (project, milestone)):
+            self.push_screen(MilestoneDialog(run, self.store, view), confirmed)
+
     def _set_mode(self, mode: Mode) -> None:
         self.drawer = False
         self.view.mode = mode
         self._layout_panes()
         self._actions()
+        if mode == "autopilot":
+            self.refresh_data()
         if mode == "gantt":
             self.main_screen.query_one(ProjectChart).load(self.backend, self.project)
         self.main_screen.query_one(self._view_target()).focus()
@@ -752,6 +839,8 @@ class OrchApp(App[None]):
 
     def action_animation(self) -> None:
         self.view.animation = not self.view.animation
+        if self.view.mode == "autopilot":
+            self.run_panel.update_lights(self.frame, self.view.animation)
         for task in self.visible_tasks:
             symbol, style = light(task, self.frame, self.view.animation)
             self.table.update_cell(task["id"], "light", Content.styled(symbol, style))
@@ -770,6 +859,8 @@ class OrchApp(App[None]):
         self.push_screen(HelpDialog())
 
     def _allowed(self) -> dict[str, str]:
+        if self.view.mode == "autopilot":
+            return self.run_panel.actions()
         if self.view.mode == "agents":
             actions = {"agent_log": "Enter overview   l log"} if self.agent_panel.selected else {}
             if self._abort_target():
@@ -800,6 +891,11 @@ class OrchApp(App[None]):
             return self.view.mode == "settings" and not self.project
         if action.startswith("settings_"):
             return self.view.mode == "settings"
+        if self.view.mode == "autopilot" and action in {
+                "sidebar", "filter", "task_focus", "sort", "groups", "done", "move_task"}:
+            return False
+        if action in {"run_launch", "run_stop", "run_accept"}:
+            return self.view.mode == "autopilot" and not self.writing and action in self._allowed()
         if self.view.mode == "settings" and action == "task_focus":
             return False
         if self.view.mode == "settings" and action in {
@@ -910,6 +1006,9 @@ class OrchApp(App[None]):
                 self.status(f"{result.id} approved · {result.commit} · {result.patch}{merge}")
             elif isinstance(result, ops.Merged):
                 self.status(f"{result.id} merged · {result.merge_commit} in {result.merge_dir}")
+            elif isinstance(result, dict) and "merge_commit" in result:
+                message = f"Merged {result['merge_commit']} in {result['merge_dir']}"
+                self.status(message + (" · " + result["cleanup_warning"] if "cleanup_warning" in result else ""))
             elif isinstance(result, dict):
                 state = "abort requested" if result.get("requested") else result["state"]
                 self.status(f"{result['id']} · {state}")

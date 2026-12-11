@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
+from orch import integration
 from orch.events import EventLog
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
@@ -26,6 +27,8 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import api, server
+from orch.worktree import git
+from test_worktree import init_repo
 
 
 @pytest.fixture
@@ -454,3 +457,37 @@ def test_autopilot_projection(config: Config) -> None:
         events.append("autopilot", step="waiting", index=n)
     run, = api.autopilot_runs(config)
     assert run == {**state, "dead": True, "events": events.read()[-20:]}
+
+
+def test_milestone_acceptance_routes(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = init_repo(tmp_path, monkeypatch)
+    entry = integration.create(config, "demo", "M1", by="cli")
+    git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
+    store = TaskStore(config.server.data_dir)
+    expected = integration.acceptance(config, store, "demo", entry.branch)
+    missing = integration.create(config, "demo", "deleted", by="cli")
+    git(["worktree", "remove", missing.worktree], repo)
+    git(["branch", "-D", missing.branch], repo)
+    with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=4)
+        try:
+            for prefix in ("/api/", "/api/v1/"):
+                for goal in ("demo/M1", "demo/m1", "demo/deleted", "unknown/M1"):
+                    url = prefix + "autopilot/" + goal + "/acceptance"
+                    conn.request("GET", url)
+                    response = conn.getresponse()
+                    payload = json.loads(response.read())
+                    if goal == "demo/M1":
+                        assert response.status == 200 and payload == expected
+                    else:
+                        assert response.status == 404
+                for action in ("accept", "start", "resume"):
+                    with pytest.raises(api.APIError) as exc:
+                        server._write_route(prefix + "autopilot/demo/M1/" + action)
+                    assert exc.value.status in {404, 405}
+        finally:
+            conn.close()
+            httpd.shutdown()
+            thread.join()

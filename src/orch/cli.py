@@ -194,8 +194,54 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
     return 0
 
 
-def _autopilot_command(config: Config, args: argparse.Namespace) -> int:
+def _print_acceptance(view: dict[str, Any]) -> None:
+    print(f"{view['project']}/{view['milestone']}  {view['branch']} → {view['base_branch']}  ({view['state']})")
+    run = view["run"]
+    if run:
+        print(f"Run: {run['status']}  {run.get('stop_reason') or ''}" + (" (dead)" if run["dead"] else ""))
+        print(f"Usage: {run.get('usage', {})}  Budgets: {run.get('budgets', {})}")
+    else:
+        print("Run: none")
+    print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit")
+    for task in view["tasks"]:
+        print("\t".join(str(task[k]) for k in ("task", "title", "verified", "review_rounds",
+                                              "last_review_verdict", "tokens_billable", "merge_commit")))
+    print("Commits" + (" (newest 200)" if view["truncated"] else ""))
+    for commit in view["commits"]:
+        print(f"{commit['sha']}  {commit['subject']}")
+    print(f"Files changed: {view['files_changed']}\n{view['diffstat']}")
+    print("Ready: " + ("yes" if view["ready"] else "no"))
+    for reason in view["blocking"]:
+        print(f"Blocked: {reason}")
+    if view["incomplete"]:
+        print("Incomplete: " + ", ".join(view["incomplete"]))
+
+
+def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
     action = args.autopilot_command
+    if action in {"show", "accept"}:
+        branch = integration.milestone_branch(config, args.project, args.goal)
+        view = integration.acceptance(config, store, args.project, branch)
+        if action == "show" and args.json:
+            print(_json(view))
+        else:
+            _print_acceptance(view)
+        if action == "show":
+            return 0
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise integration.IntegrationError("not accepted: non-TTY stdin requires --yes")
+            try:
+                confirmed = input(f"Type {args.goal} to accept: ")
+            except EOFError:
+                confirmed = ""
+            if confirmed != args.goal:
+                raise integration.IntegrationError("not accepted: milestone id did not match")
+        result = integration.accept(config, store, args.project, branch, by="cli", partial=args.partial)
+        print(f"Merged {result['merge_commit']} in {result['merge_dir']}")
+        if warning := result.get("cleanup_warning"):
+            print(warning, file=sys.stderr)
+        return 0
     if action == "stop":
         directory = autopilot.stop(config, args.project)
         print(f"Stop requested for {directory}")
@@ -743,6 +789,15 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("project")
         command.add_argument("--goal", required=True, metavar="MILESTONE")
         command.add_argument("--foreground", action="store_true")
+    for action in ("show", "accept"):
+        command = auto_commands.add_parser(action)
+        command.add_argument("project")
+        command.add_argument("--goal", required=True, metavar="MILESTONE")
+        if action == "show":
+            command.add_argument("--json", action="store_true")
+        else:
+            command.add_argument("--partial", action="store_true")
+            command.add_argument("--yes", action="store_true")
     auto_commands.add_parser("stop").add_argument("project")
     auto_status = auto_commands.add_parser("status")
     auto_status.add_argument("project", nargs="?")
@@ -949,7 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"autopilot", "_autopilot"}:
             try:
                 if args.command == "autopilot":
-                    return _autopilot_command(config, args)
+                    return _autopilot_command(config, store, args)
                 state = autopilot.run(config, args.project, args.milestone, mode="handoff")
                 return 0 if state.status == "completed" else 1
             except OSError as exc:

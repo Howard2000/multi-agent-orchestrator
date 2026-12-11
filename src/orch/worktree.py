@@ -290,7 +290,10 @@ def merge_into_base(repo: Path, branch: str, base_branch: str, *,
             raise WorktreeError("squash requires a commit message")
         args = ["merge", "--squash", ref]
     elif method == "merge-commit":
-        args = ["merge", "--no-ff", "--no-edit", ref]
+        args = ["merge", "--no-ff", "--no-edit"]
+        if message is not None:
+            args.extend(["-m", message])
+        args.append(ref)
     else:
         raise WorktreeError(f"Unknown merge method {method!r}")
     original = git(["rev-parse", "HEAD"], repo).strip()

@@ -17,7 +17,7 @@ from orch import claude_hook as hook
     "D:\\tools\\orch\\.venv\\Scripts\\orch.exe approve T-1",
     "orch APPROVE T-1",
 ])
-@pytest.mark.parametrize("action", ["approve", "merge"])
+@pytest.mark.parametrize("action", ["approve", "merge", "autopilot accept"])
 def test_blocked(command: str, action: str) -> None:
     assert hook.PATTERN.search(command.lower().replace("approve", action))
 
@@ -40,6 +40,7 @@ def test_quoted_merge() -> None:
     "python -m orch.cli autopilot stop demo",
     "orch _autopilot demo M1",
     "orch autopilot status start",
+    "uv run orch --config x autopilot show demo --goal M --json",
 ])
 def test_allowed(command):
     assert not hook.PATTERN.search(command)
@@ -49,6 +50,8 @@ def test_allowed(command):
     ("orch approve T-1", "approve"), ("orch merge T-1", "merge"), ("orch status", None),
     ('uv run --project x orch --config "a b" autopilot start p --goal M', "autopilot start"),
     ("python -m orch.cli autopilot resume p --goal M", "autopilot resume"),
+    ('"D:/orch tool/orch.exe" --config="a b" "autopilot" "ACCEPT" demo --goal M', "autopilot accept"),
+    ("python -m orch.cli --config=cfg autopilot show demo --goal M", None),
     ('"D:/orch tool/orch.exe" --config=a "Autopilot"  "START" p', "autopilot start"),
 ])
 def test_packaged_hook_subprocess(command: str, blocked: str | None) -> None:

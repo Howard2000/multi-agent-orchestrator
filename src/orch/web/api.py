@@ -12,9 +12,10 @@ from typing import Any
 
 import psutil
 
-from orch import __version__, autopilot
+from orch import __version__, autopilot, integration
 from orch.config import Config
 from orch.plan import gantt
+from orch.plan.model import load_plan
 from orch.plan.progress import collect_progress
 from orch.quota import WorkerBlock, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
@@ -366,8 +367,43 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
     return agents
 
 
-def autopilot_runs(config: Config) -> list[dict[str, Any]]:
-    return autopilot.list_runs(config, include_events=True)
+def autopilot_runs(config: Config, *, milestones: bool = False) -> list[dict[str, Any]]:
+    runs = autopilot.list_runs(config, include_events=True)
+    if not milestones:
+        return runs
+    rows = {(r["project"], r["milestone"]): r for r in runs}
+    store = TaskStore(config.server.data_dir)
+    for project, settings in config.projects.items():
+        plan = load_plan(settings.plan_path)
+        entries = {e.milestone: e for e in integration.list_branches(config, project)}
+        goals = {m.id: m.title for m in plan.milestones}
+        ids = dict.fromkeys([*goals, *entries, *(m for p, m in rows if p == project)])
+        for milestone in ids:
+            entry = entries.get(milestone)
+            key = project, milestone
+            if key not in rows:
+                branch = entry.branch if entry else settings.integration_prefix + integration.milestone_slug(milestone)
+                rows[key] = dict(project=project, milestone=milestone, branch=branch, status="planned",
+                                 budgets=asdict(config.autopilot), usage={}, counters={}, events=[])
+            row = rows[key]
+            row.update(title=goals.get(milestone, milestone), registered=entry is not None,
+                       plan_items=integration.plan_items(plan, milestone, store),
+                       merged_count=len(entry.merges) if entry else row.get("counters", {}).get("tasks_merged", 0))
+            if entry and entry.state == "closed":
+                row["status"] = "accepted" if entry.accepted else "closed"
+                if entry.accepted:
+                    row["updated"] = entry.accepted["ts"]
+    return list(rows.values())
+
+
+def milestone_acceptance(config: Config, store: TaskStore, project: str, milestone: str) -> dict[str, Any]:
+    try:
+        branch = integration.milestone_branch(config, project, milestone)
+        return integration.acceptance(config, store, project, branch)
+    except integration.UnknownIntegration as exc:
+        raise APIError(404, str(exc)) from exc
+    except integration.IntegrationError as exc:
+        raise APIError(500, str(exc)) from exc
 
 
 def slots(config: Config, store: TaskStore) -> dict[str, Any]:

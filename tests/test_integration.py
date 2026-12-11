@@ -1,13 +1,15 @@
 from dataclasses import replace
 from datetime import datetime
+import ast
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from orch import integration
+from orch import autopilot, integration
 from orch.config import BuildSpec, MERGE_METHODS, TestSpec as CheckSpec
+from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
 from orch.locks import FileLock
 from orch.runner import TestResult as CheckResult
@@ -15,6 +17,7 @@ from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, create_worktree, git
+from test_autopilot import plan
 from test_pipeline import PipelineEnv, pipeline_env
 
 
@@ -307,3 +310,134 @@ def test_no_cli_or_web_entry_point() -> None:
     package = Path(integration.__file__).parent
     for source in [package / "cli.py", *(package / "web").rglob("*.py")]:
         assert "merge_task" not in source.read_text(encoding="utf-8-sig")
+
+
+@pytest.fixture
+def milestone_merge(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> TaskRecord:
+    record, _ = ready
+    plan(pipeline_env, {"id": record.id})
+    record.update(review_rounds=2, tokens_billable=137)
+    (record.dir / "planner_notes.md").write_text("Passed review", encoding="utf-8")
+    integration.merge_task(pipeline_env.config, pipeline_env.store, record.id)
+    return pipeline_env.store.load(record.id)
+
+
+def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                          milestone_merge: TaskRecord) -> None:
+    env, record = pipeline_env, milestone_merge
+    repo = env.config.project("demo").repo
+    # Exercise the base checkout lookup when the primary worktree is on another branch.
+    git(["switch", "-c", "elsewhere"], repo)
+    target = env.root / "base-checkout"
+    git(["worktree", "add", str(target), "main"], repo)
+    run_dir = env.config.server.data_dir / "autopilot/demo/m1"
+    run_dir.mkdir(parents=True)
+    state = dict(project="demo", milestone="M1", branch=registered.branch, status="completed",
+                 stop_reason="completed", usage={"worker_tokens": 137}, budgets={"worker_token_budget": 400})
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    args = (env.config, env.store, "demo", registered.branch)
+    view = integration.acceptance(*args)
+    assert json.loads(json.dumps(view)) == view
+    assert view["state"] == "active" and view["ready"] and view["blocking"] == view["incomplete"] == []
+    assert view["run"] == dict(state, dead=False, alive=False)
+    assert view["commits"][0]["sha"] == tip(repo, registered.branch) and not view["truncated"]
+    assert view["files_changed"] == 1 and "answer.txt" in view["diffstat"]
+    assert view["plan_items"] == [dict(id=record.id, title=record.id + " title", state="merged")]
+    assert view["tasks"] == [dict(task=record.id, title=record.meta["title"], commit=record.meta["commit"],
+                                  merge_commit=record.meta["merge_commit"], verified=True, review_rounds=2,
+                                  last_review_verdict="pass", notes_path=str(record.dir / "planner_notes.md"),
+                                  tokens_billable=137)]
+    result = integration.accept(*args, by="tui")
+    sha = tip(target)
+    assert result == dict(merge_commit=sha, merge_dir=str(target))
+    assert git(["log", "-1", "--format=%s"], target).strip() == "Accept M1: merge dev/m1"
+    assert tip(repo, "main^2") == tip(repo, registered.branch)
+    assert tip(repo) == registered.base_commit and not Path(registered.worktree).exists()
+    closed = integration.get(env.config, "demo", registered.branch)
+    assert closed and closed.state == "closed" and closed.accepted
+    assert datetime.fromisoformat(closed.accepted["ts"])
+    assert closed.accepted == dict(by="tui", merge_commit=sha, ts=closed.accepted["ts"], partial=False)
+    event = record.events.read({"merge"})[-1]
+    assert (event["by"], event["source"], event["base"], event["branch"], event["merge_commit"]) == (
+        "tui", "acceptance", "main", registered.branch, sha)
+    assert EventLog(run_dir / "events.jsonl", "M1").tail(1)[0]["step"] == "accepted"
+
+
+@pytest.mark.parametrize(("problem", "reason"), [("closed", "closed"), ("live", "running"),
+                         ("stopping", "stopping"), ("dirty", "uncommitted"), ("nowhere", "on branch"),
+                         ("empty", "No commits"), ("missing", "missing worktree"), ("deleted", "Missing base")])
+def test_acceptance_blockers(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                             problem: str, reason: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    args = env.config, env.store, "demo", registered.branch
+    repo = env.config.project("demo").repo
+    if problem != "empty":
+        git(["commit", "--allow-empty", "-m", "milestone"], Path(registered.worktree))
+    if problem == "closed":
+        integration.close(env.config, "demo", registered.branch, by="cli")
+    elif problem in {"live", "stopping"}:
+        status = "running" if problem == "live" else "stopping"
+        directory = env.config.server.data_dir / "autopilot/demo/m1"
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps(dict(project="demo", milestone="M1", status=status,
+                                                              branch=registered.branch)), encoding="utf-8")
+        monkeypatch.setattr(autopilot, "_alive", lambda run: True)
+    elif problem == "dirty":
+        (repo / "answer.txt").write_bytes(b"human edits")
+    elif problem in {"nowhere", "missing", "deleted"}:
+        git(["switch", "--detach"], repo)
+        if problem == "missing":
+            checkout = env.root / "missing-worktree"
+            git(["worktree", "add", str(checkout), "main"], repo)
+            checkout.rename(checkout.with_name("moved"))
+        elif problem == "deleted":
+            git(["branch", "-D", "main"], repo)
+    view = integration.acceptance(*args)
+    assert not view["ready"] and any(reason in msg for msg in view["blocking"])
+    with pytest.raises(IntegrationError, match=reason):
+        integration.accept(*args, by="cli", partial=True)
+    assert tip(repo) == registered.base_commit
+
+
+def test_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                            milestone_merge: TaskRecord) -> None:
+    env = pipeline_env
+    plan(env, {"id": milestone_merge.id}, {"id": "Later"})
+    args = env.config, env.store, "demo", registered.branch
+    view = integration.acceptance(*args)
+    assert view["plan_items"][-1]["state"] == "planned"
+    assert view["incomplete"] == ["Later"] and not view["blocking"]
+    with pytest.raises(IntegrationError, match="Later"):
+        integration.accept(*args, by="cli")
+    assert tip(env.config.project("demo").repo) == registered.base_commit
+    integration.accept(*args, by="cli", partial=True)
+    assert integration.get(env.config, "demo", registered.branch).accepted["partial"]
+
+
+def test_acceptance_conflict(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                             milestone_merge: TaskRecord) -> None:
+    env = pipeline_env
+    repo = env.config.project("demo").repo
+    (repo / "answer.txt").write_bytes(b"base work\n")
+    git(["commit", "-am", "conflicting base work"], repo)
+    before = tip(repo)
+    with pytest.raises(IntegrationError):
+        integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert tip(repo) == before and not git(["status", "--porcelain"], repo)
+    assert not git(["rev-parse", "--verify", "MERGE_HEAD"], repo, check=False)
+    assert integration.get(env.config, "demo", registered.branch).state == "active"
+    assert Path(registered.worktree).exists() and len(milestone_merge.events.read({"merge"})) == 1
+
+
+def test_only_human_interfaces_call_accept() -> None:
+    package = Path(integration.__file__).parent
+    callers = set()
+    for path in package.rglob("*.py"):
+        module = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(module):
+            qualified = isinstance(node, ast.Attribute) and ast.unparse(node) == "integration.accept"
+            imported = (isinstance(node, ast.ImportFrom) and node.module == "orch.integration"
+                        and any(alias.name == "accept" for alias in node.names))
+            if qualified or imported:
+                callers.add(path.relative_to(package).as_posix())
+    assert callers == {"cli.py", "tui/app.py"}

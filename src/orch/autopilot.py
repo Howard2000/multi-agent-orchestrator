@@ -90,6 +90,12 @@ def _project_dir(config: Config, project: str) -> Path:
     return config.server.data_dir / "autopilot" / project
 
 
+def run_directory(config: Config, project: str, milestone: str) -> Path:
+    settings = config.project(project)
+    branch = integration.branch_for(settings, milestone)
+    return _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
+
+
 def _alive(data: dict) -> bool:
     pid, created = data.get("pid"), data.get("pid_created")
     return type(pid) is int and pid > 0 and created is not None and process_created(pid) == created
@@ -140,11 +146,11 @@ def _save(directory: Path, state: RunState) -> None:
         _write(directory, state)
 
 
-def stop(config: Config, project: str) -> Path:
+def stop(config: Config, project: str, *, milestone: str | None = None) -> Path:
     for path in sorted(_project_dir(config, project).glob("*/state.json")):
         with _RunLock(path.parent / "state.lock", timeout=None):
             data = _read(path)
-            if _active(data) and _alive(data):
+            if (milestone is None or data["milestone"] == milestone) and _active(data) and _alive(data):
                 (path.parent / "STOP").touch()
                 state = RunState(**data)
                 state.status = "stopping"
@@ -174,6 +180,11 @@ def _milestone_plan(config: Config, project: str, milestone: str) -> tuple[str, 
     return goal.title, items
 
 
+def _start_lock(config: Config, project: str, milestone: str) -> FileLock:
+    settings = config.project(project)
+    return integration._branch_lock(config, settings, integration.branch_for(settings, milestone))
+
+
 def _prepare(config: Config, project: str, milestone: str, mode: str
              ) -> tuple[Path, RunState, str]:
     _milestone_plan(config, project, milestone)
@@ -181,6 +192,9 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
     branch = integration.branch_for(settings, milestone)
     directory = _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
     path = directory / "state.json"
+    entry = integration.get(config, settings, branch)
+    if entry and (entry.state == "closed" or entry.milestone != milestone):
+        raise AutopilotError(f"{project}/{branch}: integration branch is closed or belongs to another milestone")
     previous = _read(path) if path.exists() else None
     if previous and (previous["project"], previous["milestone"]) != (project, milestone):
         raise AutopilotError(f"{path}: milestone directory already in use")
@@ -217,7 +231,7 @@ def _begin(directory: Path, state: RunState, step: str, pid: int) -> None:
 
 def launch_background(config: Config, project: str, milestone: str, *,
                       resume: bool = False) -> tuple[Path, RunState]:
-    with _ownership(config, project):
+    with _ownership(config, project), _start_lock(config, project, milestone):
         directory, state, step = _prepare(config, project, milestone, "resume" if resume else "start")
         try:
             with (directory / "autopilot.log").open("ab") as log:
@@ -659,8 +673,9 @@ def run(config: Config, project: str, milestone: str, *, stop_event: threading.E
             state.pid_created = process_created(state.pid)
             _save(directory, state)
         else:
-            directory, state, step = _prepare(config, project, milestone, mode)
-            _begin(directory, state, step, os.getpid())
+            with _start_lock(config, project, milestone):
+                directory, state, step = _prepare(config, project, milestone, mode)
+                _begin(directory, state, step, os.getpid())
         worker = launch if launch is not None else lambda record: launch_driver(config, record)
         return _Loop(config, directory, state, stop_event, sleep, worker,
                      planner_module, integration_module).execute()

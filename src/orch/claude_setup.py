@@ -13,7 +13,7 @@ import orch
 
 HUMAN_ONLY_DENY = [
     f"{shell}({prefix} orch {action}{suffix})"
-    for action in ("approve", "merge", "autopilot start", "autopilot resume")
+    for action in ("approve", "merge", "autopilot start", "autopilot resume", "autopilot accept")
     for shell in ("Bash", "PowerShell")
     for prefix in ("uv run", "uv run *")
     for suffix in (" *", "")
@@ -55,7 +55,8 @@ def render_skill(project: str, orch_cmd: str, tasks_dir: Path) -> str:
     if remaining:
         raise SetupError(f"{template}: unresolved placeholder {remaining.group()}")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text.rstrip() + "\n\nClaude never runs `orch approve` or `orch merge`. Both require a human.\n"
+    return (text.rstrip() + "\n\nClaude never runs `orch approve` or `orch merge`. "
+            "`orch autopilot start`, `orch autopilot resume`, and `orch autopilot accept` also require a human.\n")
 
 
 def _section(parent: dict[str, Any], key: str, kind: type,
