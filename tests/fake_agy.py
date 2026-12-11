@@ -70,25 +70,28 @@ def main() -> int:
         print('not JSON\n{"event":\n[]\nnull', flush=True)
         emit({"event": "unknown"})
 
-    if mode in ("fail", "quota", "unavailable"):
-        err_map = {
+    if mode in ("fail", "quota", "unavailable", "cumulative"):
+        error = {
             "fail": "Fake Agy failed",
             "quota": "Quota exceeded. Try again in 30s",
             "unavailable": "Model is currently at capacity",
-        }
+        }.get(mode)
+        usage = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+        if cumulative := os.environ.get("FAKE_AGY_CUMULATIVE_USAGE"):
+            usage.update(json.loads(cumulative))
         emit({
             "event": "result",
             "result": {
                 "conversation_id": session,
-                "status": "ERROR",
-                "response": "",
-                "error": err_map[mode],
+                "status": "ERROR" if error else "SUCCESS",
+                "response": "" if error else prompt[:40],
+                "error": error,
                 "duration_seconds": 0.1,
-                "num_turns": 1,
-                "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0},
+                "num_turns": 2 if args.conversation else 1,
+                "usage": usage,
             },
         })
-        return 1
+        return 1 if error else 0
 
     if mode == "cache-heavy":
         emit({
