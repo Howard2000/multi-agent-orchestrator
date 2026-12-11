@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.0
+
+**Autopilot (milestone runs)**
+- Run a planned milestone with `orch autopilot start|resume|status|stop|show|accept`.
+- Draft task specs and review changes with the headless Claude Code planner using `orch planner spec|review`.
+- Autopilot merges reviewed tasks only into a registered integration branch (`dev/<milestone>` by default), runs the configured build and tests after each merge, and reverts the merge if verification fails.
+- Bound runs by task count, worker and planner tokens, optional planner cost, and failed-task count. Autopilot also stops for blocked dependencies, audit violations, review limits, planner errors, merge conflicts, failed verification, or a stop request.
+- Press `u` for the TUI Autopilot tab to watch progress and budgets. The acceptance view shows tasks, commits, the diffstat, and readiness to merge.
+- Starting, resuming, and accepting a milestone require a human. The Claude Code and Antigravity hooks block these commands, with additional deny rules for Claude Code. Only a human merges into the base branch.
+
+**Quota windows**
+- Codex and Antigravity tasks pause when the worker's usage window is exhausted and reuse their existing session when the window resets. The scheduler holds new tasks for that worker during the pause.
+- Built-in patterns recognize worker errors such as usage limits, exhausted quota, and HTTP 429. Add regexes with `workers.<name>.quota_patterns` and toggle built-ins with `workers.<name>.quota_builtin_patterns`.
+- Use `orch quota` to list active blocks or `orch quota --clear <worker>` to clear one.
+
+**Tray and notifications**
+- The `orch[app]` extra adds a tray icon in the server process with the “needs me” count and an **Open TUI** menu item.
+- Windows notifications cover tasks awaiting review or approval, failed tasks, dead drivers, quota blocks, and stopped or completed Autopilot runs.
+
+**Antigravity**
+- `orch setup-agy` installs the workflow skill and a fail-closed guard for Antigravity planners.
+- Configure a worker with `type: antigravity` to run coding turns through the headless Antigravity CLI.
+
+**Reliability and tooling**
+- File locks protect task metadata updates and event logs when multiple processes write concurrently.
+- CI runs Ruff and mypy, and `scripts/lint.py` provides a local Ruff runner.
+- Use `pytest -m "not slow"` to skip tests marked `slow`.
+
+**Upgrading**
+- Existing configurations need no migration.
+- `orch server start` and `orch server run` show the tray by default when its dependencies are installed. Use `--headless` or set `server.tray: false` for headless operation.
+- Rerun `orch setup-claude` or `orch setup-agy` in projects that use those integrations to refresh the workflow and guard settings.
+
 ## 0.1.1
 
 - Per-worker environment variables in the worker config (`workers.<name>.env`, e.g. `CODEX_HOME`), merged case-insensitively under the call environment.

@@ -4,7 +4,7 @@
 
 [English](README.md) · [设计文档](DESIGN.md) · [更新记录](CHANGELOG.md)
 
-`orch` 让规划 agent（Claude Code）把代码改动交给编码 agent（OpenAI Codex CLI），拿回来的结果已经**隔离、编译、测试、审计过，可以直接交给人审查**。规划者不用为编译错误花 token，任何 agent 也都不能自己合入代码。
+`orch` 让规划 agent（Claude Code）把代码改动交给编码 agent（OpenAI Codex CLI），拿回来的结果已经**隔离、编译、测试、审计过，可以直接交给人审查**。规划者不用为编译错误花 token，只有人可以把改动合入基准分支。
 
 ```
  你 ──► Claude Code（规划 / 审查）──orch CLI──► orch（确定性程序）
@@ -25,13 +25,13 @@
 - **默认隔离**：每个任务有自己的 git worktree 和分支（`orch/<id>`）；Worker 在 Codex 的 `workspace-write` 沙箱里运行，从不提交。
 - **编译-修复循环不花规划者的 token**：编译和测试命令只来自你的配置，在沙箱外执行；去重后的前 N 条错误自动回灌给同一个 Codex 会话。
 - **每次改动都审计**：每一轮检查 HEAD 是否被移动、是否改了禁止的路径、改动文件数是否超限、有没有按进程名杀进程。
-- **合入始终由人掌控**：批准和合并只存在于 CLI 和 TUI，永远不通过 HTTP 暴露；用 `orch setup-claude` 接入的 Claude Code 会话执行这两个命令会被拦截。
+- **合入基准分支由人掌控**：批准、合并和里程碑验收只在 CLI 和 TUI 中提供，均不通过 HTTP 暴露。Claude Code 和 Antigravity 的防护也会拦截 agent 启动、恢复和验收 Autopilot 的命令。
 - **唯一数据源**：每个任务有一个只追加的 `events.jsonl`，状态、报告、TUI、甘特图和统计都由它推导。
 - **为真实、不稳定的环境而做**：驱动进程死掉会被发现并自动恢复；模型满载时会重试；每个任务开工前先检查沙箱；base 分支检出在另一个 worktree 时也能正确合并。
 
 ## 现状
 
-0.1 版。已在一个真实的 C++/MSBuild 项目上日常使用，但还很年轻。
+0.2 版。已在一个真实的 C++/MSBuild 项目上日常使用，但还很年轻。
 
 - **以 Windows 10/11 为主**，Linux 和 macOS 未测试。
 - Worker：**Codex CLI**（另支持 **Antigravity CLI** `type: antigravity`，以及实验性的 Claude Code Worker 适配器）。
@@ -104,7 +104,7 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-这会在目标项目里安装 `orch-workflow` skill、对应权限配置以及阻止该会话批准、合并或启动 autopilot 的 PreToolUse hook。之后由规划者写任务说明、提交、在后台等待、审查，你只负责批准。
+这些命令会安装 `orch-workflow` 技能和 PreToolUse 钩子，并为 Claude Code 配置 CLI 权限和拒绝规则。防护会拦截 `orch approve`、`orch merge` 和 `orch autopilot start|resume|accept`。规划者编写任务说明、提交任务、在后台等待并审查改动，由你批准。
 
 ## Server 和 TUI
 
@@ -116,13 +116,44 @@ uv run orch tui
 
 server 负责调度排队中的任务、恢复死掉的驱动，并提供 JSON API（`/api/v1`，L1 写操作需要 `server.json` 里的令牌）。任务的执行从不依赖它。
 
-TUI 有四个视图：**Tasks**（可筛选的任务列表和状态灯，带概览、时间线、Diff、日志、报告、事件几个页面）、**Gantt**（按里程碑对比计划与实际）、**Agents**（运行中的 Worker、会话、token、进程树、槽位占用）和 **Settings**（全局与项目配置、doctor、新增项目）。按 `?` 查看按键。
+TUI 有五个视图。**Tasks** 提供可筛选的任务列表、状态灯和任务详情（概览、时间线、Diff、日志、报告和事件）。**Gantt** 按里程碑对比计划与实际进度。**Agents** 显示 Worker、会话、token、进程树和槽位占用。**Autopilot** 显示里程碑运行情况、预算和验收信息。**Settings** 提供全局和项目配置、doctor 以及新增项目功能。按 `?` 查看按键。
+
+用 `uv sync --extra app` 安装 Windows 托盘和通知功能，再从服务的托盘图标菜单中选择 **Open TUI**。
+
+Codex 或 Antigravity Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
+
+## Autopilot
+
+Autopilot 按计划逐个处理里程碑中的任务。它通过无界面运行的 Claude Code 补写缺失的任务说明并审查改动，然后把审查通过的任务合入该里程碑的集成分支并验证。
+
+1. 从小里程碑开始。确保 Claude Code 可用，并在项目规划目录下的 `plans/cpp-app.yaml` 中定义仅含一个任务的里程碑 `demo`，然后在 `my-orch.yaml` 中设定较低的预算并启动。
+
+   ```yaml
+   autopilot:
+     max_tasks: 1
+     worker_token_budget: 200000
+     planner_token_budget: 50000
+   ```
+
+   ```powershell
+   uv run orch --config my-orch.yaml autopilot start cpp-app --goal demo
+   ```
+
+2. 运行 `uv run orch --config my-orch.yaml tui`，按 `u` 打开 **Autopilot** 标签页，查看进度和预算用量。
+3. 运行完成后查看验收页面。确认改动符合预期后，执行验收命令并输入里程碑 ID 确认，将改动合入基准分支。
+
+   ```powershell
+   uv run orch --config my-orch.yaml autopilot show cpp-app --goal demo
+   uv run orch --config my-orch.yaml autopilot accept cpp-app --goal demo
+   ```
+
+自动合并仅限已登记的集成分支（默认是 `dev/demo`）。启动、恢复和验收都只能由人执行。[设计文档第 13 节](DESIGN.md)
 
 ## 安全模型
 
 - Worker 在专用 worktree 里、以 Codex 的 `workspace-write` 沙箱运行；默认从不使用 `danger-full-access`。
 - 编译和测试命令只来自配置，agent 不能自己添加。
-- 批准与合并属于 **L2** 操作：只在 CLI 和 TUI 里提供，从不通过 HTTP 暴露。Claude Code 的 hook 用来防止误操作，不是针对以你的身份运行的恶意进程的安全边界。
+- 批准、合并和里程碑验收属于只能由人执行的 **L2** 操作，只在 CLI 和 TUI 中提供，均不通过 HTTP 暴露。Claude Code 和 Antigravity 的防护也会拦截 agent 启动、恢复和验收 Autopilot 的命令。钩子用于防止规划会话误执行这些命令。
 - 详见 [SECURITY.md](SECURITY.md)。
 
 ## 配置与数据
