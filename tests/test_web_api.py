@@ -459,6 +459,49 @@ def test_autopilot_projection(config: Config) -> None:
     assert run == {**state, "dead": True, "events": events.read()[-20:]}
 
 
+@pytest.mark.parametrize("failure", ["plan", "registry"])
+def test_autopilot_project_read_error(config: Config, failure: str) -> None:
+    demo = config.project("demo")
+    demo.plan_path.parent.mkdir(parents=True)
+    demo.plan_path.write_text("project: demo\nmilestones: [{id: M1, title: Release}]\n", encoding="utf-8")
+    healthy, = api.autopilot_runs(config, milestones=True)
+    broken = replace(demo, name="broken")
+    config.projects[broken.name] = broken
+    if failure == "plan":
+        broken.plan_path.write_text("project: [", encoding="utf-8")
+        source = broken.plan_path
+    else:
+        broken.plan_path.write_text("project: broken\nmilestones: [{id: M2, title: Next}]\n", encoding="utf-8")
+        source = config.server.data_dir / "integration" / "broken.json"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("{", encoding="utf-8")
+
+    rows = api.autopilot_runs(config, milestones=True)
+    assert [row for row in rows if row["project"] == "demo"] == [healthy]
+    error_row, = (row for row in rows if row["status"] == "error")
+    assert str(source) in error_row["error"]
+    assert error_row == dict(project="broken", milestone="", status="error", error=error_row["error"], branch="",
+                             budgets={}, usage={}, counters={}, events=[], plan_items=[], merged_count=0)
+    if failure == "registry":
+        planned, = (row for row in rows if row["project"] == "broken" and row["milestone"])
+        assert (planned["milestone"], planned["status"], planned["title"]) == ("M2", "planned", "Next")
+        assert planned["error"] == error_row["error"]
+    else:
+        assert rows == [healthy, error_row]
+
+    directory = config.server.data_dir / "autopilot" / "broken" / "m2"
+    directory.mkdir(parents=True)
+    state = dict(project="broken", milestone="M2", status="stopped", branch="dev/m2",
+                 counters={"tasks_merged": 1})
+    (directory / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    rows = api.autopilot_runs(config, milestones=True)
+    assert [row for row in rows if row["project"] == "demo"] == [healthy]
+    run, = (row for row in rows if row["project"] == "broken")
+    assert all(run[key] == value for key, value in state.items())
+    assert run["merged_count"] == 1 and run["error"] == error_row["error"]
+    assert api.autopilot_runs(config) == [{**state, "dead": False, "events": []}]
+
+
 def test_milestone_acceptance_routes(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = init_repo(tmp_path, monkeypatch)
     entry = integration.create(config, "demo", "M1", by="cli")
@@ -487,6 +530,22 @@ def test_milestone_acceptance_routes(config: Config, tmp_path: Path, monkeypatch
                     with pytest.raises(api.APIError) as exc:
                         server._write_route(prefix + "autopilot/demo/M1/" + action)
                     assert exc.value.status in {404, 405}
+
+            plan_path = config.project("demo").plan_path
+            plan_path.parent.mkdir(parents=True, exist_ok=True)
+            plan_path.write_text("project: [", encoding="utf-8")
+            conn.request("GET", "/api/autopilot?milestones=1")
+            response = conn.getresponse()
+            rows = json.loads(response.read())
+            assert response.status == 200
+            by_goal = {row["milestone"]: row for row in rows}
+            assert by_goal["M1"]["registered"] and str(plan_path) in by_goal["M1"]["error"]
+            assert by_goal[""]["status"] == "error"
+            for goal in ("M1", "unregistered"):
+                conn.request("GET", f"/api/autopilot/demo/{goal}/acceptance")
+                response = conn.getresponse()
+                payload = json.loads(response.read())
+                assert response.status == 422 and str(plan_path) in payload["error"]
         finally:
             conn.close()
             httpd.shutdown()
