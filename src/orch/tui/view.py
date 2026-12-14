@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from orch.attention import light_group, needs_me
 from orch.config import Config
+from orch.locks import read_text_with_retry
 from orch.states import State
 from orch.tui.data import Row
 
@@ -106,7 +107,7 @@ def sort_tasks(tasks: list[Row], order: str) -> list[Row]:
 
 def load_preferences(path: Path) -> tuple[str, dict[str, View], bool]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(read_text_with_retry(path))
         views = {}
         for name, values in data["views"].items():
             gantt = values.pop("gantt", False)

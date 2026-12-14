@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Thread
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import psutil
 import pytest
@@ -134,6 +134,12 @@ def test_overview_from_persisted_events(config: Config) -> None:
     for field in ("100 total · 30 /", "Build   passed", "suite failed", "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary
+
+
+def test_preferences_retry_permission_error(tmp_path: Path) -> None:
+    path = tmp_path / "tui-state.json"
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), '{"project": "demo", "views": {}}']):
+        assert load_views(path) == ("demo", {})
 
 
 @pytest.mark.parametrize("raw", ["broken", "[]", '{"views": {"demo": {"groups": true}}}'])

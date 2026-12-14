@@ -19,6 +19,7 @@ import webbrowser
 from orch.attention import light_group
 from orch.config import Config
 from orch.launch import console_python
+from orch.locks import read_text_with_retry
 from orch.store import TaskStore
 from orch.web import api
 
@@ -106,7 +107,7 @@ class NotificationTracker:
         self._muted = False
         self._first_update = False
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            data = json.loads(read_text_with_retry(path))
         except FileNotFoundError:
             self._first_update = True
         except (OSError, ValueError, RecursionError):

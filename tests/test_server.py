@@ -83,7 +83,6 @@ def test_state_identity_and_atomic_replace(tmp_path: Path, monkeypatch: pytest.M
         assert list(tmp_path.iterdir()) == [tmp_path / "server.json"]
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows delete-sharing behavior")
 def test_state_reader_during_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     attempts = 0
 

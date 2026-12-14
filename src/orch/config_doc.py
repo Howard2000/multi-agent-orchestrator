@@ -26,7 +26,7 @@ from yaml import SafeLoader
 
 from orch.config import (AntigravityConfig, BuildSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, PassIf, Profile,
                          Project, Routing, RoutingRule, ServerConfig, TestSpec, load_config)
-from orch.locks import FileLock, LockError
+from orch.locks import FileLock, LockError, read_bytes_with_retry
 
 KeyPath = tuple[str | int, ...]
 ConfigValue: TypeAlias = str | int | bool | None | list["ConfigValue"] | dict[str, "ConfigValue"]
@@ -311,7 +311,7 @@ class ConfigDoc:
 
         path = Path(path).resolve()
         try:
-            return cls(path, path.read_bytes())
+            return cls(path, read_bytes_with_retry(path))
         except (OSError, UnicodeError, YAMLError) as exc:
             raise ConfigError(f"{path}: {exc}") from exc
 
@@ -452,7 +452,7 @@ class ConfigDoc:
 
     def changed_on_disk(self) -> bool:
         try:
-            return sha256(self.path.read_bytes()).hexdigest() != self.sha256
+            return sha256(read_bytes_with_retry(self.path)).hexdigest() != self.sha256
         except FileNotFoundError:
             return True
 

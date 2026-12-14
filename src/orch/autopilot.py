@@ -19,7 +19,7 @@ from orch import integration, ops, planner
 from orch.config import Config
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver
-from orch.locks import FileLock
+from orch.locks import FileLock, read_text_with_retry
 from orch.plan.model import PlanItem, load_plan
 from orch.proc import process_created
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedule
@@ -107,7 +107,7 @@ def _active(data: dict) -> bool:
 
 def _read(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(read_text_with_retry(path))
         if not isinstance(data, dict):
             raise ValueError("expected an object")
         return data

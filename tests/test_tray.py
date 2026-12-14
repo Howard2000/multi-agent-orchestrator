@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import threading
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -101,6 +102,12 @@ def test_notifications_summary_and_persisted_mute(tmp_path: Path) -> None:
     tracker.muted = False
     tracker = NotificationTracker(path, kinds)
     assert tracker.muted is False and tracker.update(rows, []) == []
+
+
+def test_notification_state_retries_permission_error(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), '{"seen": {}, "muted": true}']):
+        assert NotificationTracker(path, []).muted is True
 
 
 def test_notifications_quota_failed_driver_and_kind_filter(tmp_path: Path) -> None:

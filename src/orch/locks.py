@@ -1,6 +1,6 @@
 """Reusable PID-file locks with stale-owner recovery and cancellable waits."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from types import TracebackType
+from typing import TypeVar
 from urllib.parse import quote
 
 import psutil
@@ -15,6 +16,29 @@ import psutil
 
 class LockError(Exception):
     """A lock file could not be accessed."""
+
+
+_T = TypeVar("_T")
+
+
+def _read_with_retry(read: Callable[[], _T], attempts: int, delay_s: float) -> _T:
+    for _ in range(attempts - 1):
+        try:
+            return read()
+        except PermissionError:
+            time.sleep(delay_s)
+    return read()
+
+
+def read_text_with_retry(path: Path, *, encoding: str = "utf-8-sig",
+                         attempts: int = 20, delay_s: float = 0.05) -> str:
+    """Read text, retrying transient permission errors during atomic replacement."""
+    return _read_with_retry(lambda: path.read_text(encoding=encoding), attempts, delay_s)
+
+
+def read_bytes_with_retry(path: Path, *, attempts: int = 20, delay_s: float = 0.05) -> bytes:
+    """Read bytes with the same retry behavior, preserving the file exactly."""
+    return _read_with_retry(path.read_bytes, attempts, delay_s)
 
 
 def test_lock_path(data_dir: Path, project: str) -> Path:

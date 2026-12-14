@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
+from unittest.mock import patch
 
 import pytest
 
@@ -109,6 +110,15 @@ def test_past_creation_timestamp_with_retry_hint() -> None:
 ])
 def test_month_date_year_rollover(message: str, expected: datetime | None) -> None:
     assert parse_reset(message, NOW.replace(day=30)) == expected
+
+
+def test_worker_block_retries_permission_error(tmp_path: Path) -> None:
+    until = NOW + timedelta(minutes=30)
+    block_worker(tmp_path, "codex", until, "Rate limited", "T1")
+    path = tmp_path / "workers" / "codex.quota.json"
+    contents = path.read_text(encoding="utf-8")
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), contents]):
+        assert worker_block(tmp_path, "codex", NOW) == WorkerBlock("codex", until, "Rate limited", "T1")
 
 
 def test_worker_blocks(tmp_path: Path) -> None:

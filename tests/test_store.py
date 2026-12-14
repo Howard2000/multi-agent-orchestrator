@@ -1,9 +1,11 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from orch.locks import read_text_with_retry
 from orch.states import InvalidTransition, State
 from orch.store import StoreError, TaskStore
 from orch.taskspec import TaskSpec, parse_task, parse_task_text
@@ -25,6 +27,30 @@ acceptance:
 ## Background
 Task body.
 ''')
+
+
+def test_read_text_with_retry_recovers(tmp_path: Path) -> None:
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), PermissionError(), "ready"]) as read:
+        assert read_text_with_retry(tmp_path / "meta.json", delay_s=0.001) == "ready"
+    assert read.call_count == 3
+
+
+def test_read_text_with_retry_raises_last_error(tmp_path: Path) -> None:
+    last = PermissionError("last attempt")
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), PermissionError(), last]) as read:
+        with pytest.raises(PermissionError) as exc:
+            read_text_with_retry(tmp_path / "meta.json", attempts=3, delay_s=0.001)
+    assert exc.value is last
+    assert read.call_count == 3
+
+
+def test_read_text_with_retry_propagates_missing_file(tmp_path: Path) -> None:
+    missing = FileNotFoundError("missing")
+    with patch.object(Path, "read_text", side_effect=missing) as read:
+        with pytest.raises(FileNotFoundError) as exc:
+            read_text_with_retry(tmp_path / "meta.json", delay_s=0.001)
+    assert exc.value is missing
+    assert read.call_count == 1
 
 
 def test_create_load(tmp_path: Path, spec: TaskSpec) -> None:
@@ -50,6 +76,36 @@ def test_create_load(tmp_path: Path, spec: TaskSpec) -> None:
     text = (record.dir / "meta.json").read_text(encoding="utf-8")
     assert '  "title": "修复调度"' in text
     assert not (record.dir / "meta.json.tmp").exists()
+
+
+def test_load_retries_permission_errors(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    record = store.create(spec, "deep")
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), PermissionError(), json.dumps(record.meta)]):
+        assert store.load("T1").meta == record.meta
+
+
+def test_load_raises_store_error_after_retries(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    store.create(spec, "deep")
+    denied = PermissionError("sharing violation")
+    with patch.object(Path, "read_text", side_effect=denied) as read, patch("orch.locks.time.sleep"):
+        with pytest.raises(StoreError, match="meta.json") as exc:
+            store.load("T1")
+    assert exc.value.__cause__ is denied
+    assert read.call_count == 20
+
+
+def test_update_retries_permission_errors(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    record = store.create(spec, "deep")
+    store.load("T1").update(session="session-id")
+    latest = (record.dir / "meta.json").read_text(encoding="utf-8")
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), latest]):
+        record.update(round=2)
+    assert store.load("T1").meta == record.meta
+    assert record.meta["session"] == "session-id"
+    assert record.round == 2
 
 
 def test_source_text_preserved(tmp_path: Path, spec: TaskSpec) -> None:
@@ -132,14 +188,46 @@ def test_multiprocess_update(tmp_path: Path, spec: TaskSpec) -> None:
 
     store = TaskStore(tmp_path)
     record = store.create(spec, "deep")
-    script = (
-        "import sys; from pathlib import Path; from orch.store import TaskStore; "
-        "store = TaskStore(Path(sys.argv[1])); worker = int(sys.argv[2]); "
-        "[store.load('T1').update(round=i, last_worker=worker) for i in range(20)]"
+    reader_ready = tmp_path / "reader-ready"
+    writers_done = tmp_path / "writers-done"
+    setup = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from orch.store import TaskStore\n"
+        "store = TaskStore(Path(sys.argv[1]))\n"
+        "ready = Path(sys.argv[2])\n"
     )
-    procs = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(w)]) for w in range(4)]
-    for proc in procs:
-        assert proc.wait(timeout=30) == 0
+    reader_script = setup + (
+        "done = Path(sys.argv[3])\n"
+        "store.load('T1')\n"
+        "ready.touch()\n"
+        "while not done.exists():\n"
+        "    store.load('T1')\n"
+    )
+    writer_script = setup + (
+        "worker = int(sys.argv[3])\n"
+        "while not ready.exists():\n"
+        "    time.sleep(0.01)\n"
+        "for i in range(20):\n"
+        "    store.load('T1').update(round=i, last_worker=worker)\n"
+    )
+    reader = subprocess.Popen([
+        sys.executable, "-c", reader_script, str(tmp_path), str(reader_ready), str(writers_done),
+    ])
+    writers = []
+    try:
+        for worker in range(4):
+            writers.append(subprocess.Popen([
+                sys.executable, "-c", writer_script, str(tmp_path), str(reader_ready), str(worker),
+            ]))
+        writer_codes = [writer.wait(timeout=30) for writer in writers]
+        writers_done.touch()
+        assert [reader.wait(timeout=30), *writer_codes] == [0] * (len(writers) + 1)
+    finally:
+        for proc in [reader, *writers]:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
     loaded = store.load("T1")
     assert loaded.meta["round"] == 19
     assert not list(record.dir.glob("*.tmp"))

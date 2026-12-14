@@ -43,6 +43,26 @@ def ready(pipeline_env: PipelineEnv, registered: IntegrationBranch) -> tuple[Tas
     return record, wt
 
 
+def test_registry_read_retries_permission_error(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    config = pipeline_env.config
+    registry = integration._registry_path(config, config.project("demo"))
+    read_text = Path.read_text
+    attempts = 0
+
+    def read_registry(path: Path, **kwargs: Any) -> str:
+        nonlocal attempts
+        if path == registry:
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError(path)
+        return read_text(path, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_registry)
+    assert integration.get(config, "demo", registered.branch) == registered
+    assert attempts == 2
+
+
 def test_branch_for(pipeline_env: PipelineEnv) -> None:
     project = pipeline_env.config.project("demo")
     project.integration_prefix = "milestone/"

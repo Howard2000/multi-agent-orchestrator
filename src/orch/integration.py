@@ -13,7 +13,7 @@ from urllib.parse import quote
 from orch import ops, runner
 from orch.config import BuildSpec, Config, Project, TestSpec
 from orch.events import EventLog, now_iso
-from orch.locks import FileLock, LockError, test_lock_path
+from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
 from orch.plan.model import Plan, load_plan
 from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
@@ -125,7 +125,7 @@ def _registry(config: Config, project: Project, branch: str = "*",
     with FileLock(path.with_suffix(".lock"), timeout=None):
         try:
             try:
-                contents = path.read_text(encoding="utf-8-sig")
+                contents = read_text_with_retry(path)
             except FileNotFoundError:
                 branches = {}
             else:

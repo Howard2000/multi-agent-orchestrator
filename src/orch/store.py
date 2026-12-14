@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from orch.events import EventLog, now_iso
-from orch.locks import LockError, file_write_lock
+from orch.locks import LockError, file_write_lock, read_text_with_retry
 from orch.states import State, check_transition
 from orch.taskspec import TaskSpec, parse_task
 
@@ -86,7 +86,7 @@ class TaskRecord:
         try:
             with file_write_lock(self.dir / ".meta.lock"):
                 if path.exists():
-                    latest = json.loads(path.read_text(encoding="utf-8-sig"))
+                    latest = json.loads(read_text_with_retry(path))
                     if not isinstance(latest, dict):
                         raise ValueError("meta.json must be a JSON object")
                 else:
@@ -153,7 +153,7 @@ class TaskStore:
         directory = self.tasks_dir / task_id
         path = directory / "meta.json"
         try:
-            meta = json.loads(path.read_text(encoding="utf-8-sig"))
+            meta = json.loads(read_text_with_retry(path))
         except (OSError, UnicodeError, ValueError) as exc:
             raise StoreError(f"{path}: {exc}") from exc
         return TaskRecord(task_id, directory, meta, EventLog(directory / "events.jsonl", task_id))
