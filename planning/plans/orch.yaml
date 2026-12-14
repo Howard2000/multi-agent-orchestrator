@@ -32,4 +32,5 @@ tasks:
   - { id: O-016, milestone: MS-0.2.1, title: "Intermittent PermissionError reading meta.json under concurrent updates (test_multiprocess_update)", start: 2026-12-12, days: 1 }
   - { id: O-017, milestone: MS-0.2.1, title: "TUI Autopilot tab survives a malformed plan file in one project", start: 2026-12-12, days: 1 }
   - { id: O-018, milestone: MS-ux, title: "Clickable key hints in the TUI action and key bars", start: 2027-01-04, days: 1 }
+  - { id: O-020, milestone: MS-ux, title: "Stats follow-ups: skip unreadable task metadata in orch stats/rejections; do not mark uncategorized as recurring", start: 2027-01-04, days: 1 }
   - { id: O-019, milestone: MS-ux, title: "Tray Open TUI focuses the running TUI window instead of opening another", start: 2027-01-05, days: 2 }

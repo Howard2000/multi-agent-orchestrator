@@ -9,9 +9,13 @@ uv run orch --config planning/orch.yaml tui        # press g for the gantt view
 
 Dates are targets, not promises.
 
-## Next: statistics (M4)
+## Next: TUI polish
 
-`orch stats`: rejection rate, tokens and wall time per merged task by profile and tag; recurring review rejections classified and fed back into standing rules. This is also the first milestone run end to end with Autopilot.
+Richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
+
+## Done since 0.2.1
+
+- **Statistics (M4)**: `orch stats` (rejection rate, tokens and wall time per merged task by profile and tag) and `orch rejections` (review rejections classified by the reviewer, recurring lessons appended to standing rules). The first milestone completed end to end by Autopilot and accepted by a human.
 
 ## Released
 
@@ -28,7 +32,6 @@ Dates are targets, not promises.
 
 ## Later
 
-- **TUI polish**: richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
 
 ## Not planned yet

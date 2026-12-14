@@ -40,14 +40,17 @@ gantt
     O-017 actual :done, a_O_017, 2026-12-11, 4d
     section Statistics and evaluation (M4)
     Statistics and evaluation (M4) due :milestone, m_MS_stats, 2027-01-06, 0d
-    O-008 orch stats rejection rate, tokens and wall time per merged t :p_O_008, 2026-12-29, 3d
-    O-009 Classify review rejections and feed recurring ones into stan :p_O_009, 2027-01-01, 3d
+    O-008 orch stats rejection rate, tokens and wall time per merged t :done, p_O_008, 2026-12-29, 3d
+    O-008 actual :done, a_O_008, 2026-12-14, 1d
+    O-009 Classify review rejections and feed recurring ones into stan :done, p_O_009, 2027-01-01, 3d
+    O-009 actual :done, a_O_009, 2026-12-14, 1d
     section TUI polish and project map
     TUI polish and project map due :milestone, m_MS_ux, 2027-01-11, 0d
     O-010 Status animations 8-dot or 3x3 phases, queue breathing, appr :p_O_010, 2026-12-29, 2d
     O-011 Agents mini trend charts and server heartbeat :p_O_011, 2027-01-04, 2d
     O-012 Compact Settings form Codex session file path in the Overvie :p_O_012, 2027-01-04, 1d
     O-018 Clickable key hints in the TUI action and key bars :p_O_018, 2027-01-04, 1d
+    O-020 Stats follow-ups skip unreadable task metadata in orch stats :p_O_020, 2027-01-04, 1d
     O-019 Tray Open TUI focuses the running TUI window instead of open :p_O_019, 2027-01-05, 2d
     O-013 Project map (planner, orch, drivers, workers, worktrees, bui :p_O_013, 2027-01-06, 4d
     section MCP server (L1 only)

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Statistics (M4)**: the first milestone completed end to end by Autopilot.
+- `orch stats [--project] [--since] [--by profile|tag|profile,tag] [--json]`: tasks, merged, rejection rate, tokens, wall time and Codex turns per merged task, derived from the event logs only.
+- Review rejections can carry categories and a lesson: `orch review --request-changes FILE --category tests,scope --lesson "..."`; the headless planner fills them in its reviews.
+- `orch rejections PROJECT [--since] [--min-tasks N] [--json] [--append-rules]`: recurring rejection categories and suggested standing rules; `--append-rules` appends new lessons under `## Learned from reviews` in the project's standing rules file.
+
 ## 0.2.1
 
 - Fixed: on Windows, reading task metadata (and other shared state files: autopilot run state, integration registry, quota blocks, notification state, TUI preferences, `server.json`, `orch.yaml`) could fail with a permission error while another process was replacing the file. Reads now retry briefly.
