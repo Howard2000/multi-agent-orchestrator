@@ -12,6 +12,7 @@ from orch.store import TaskRecord
 from orch.pipeline import build_report, drive_task, start_task
 from orch.states import State
 from orch.store import StoreError
+from orch.taskspec import parse_task
 from test_cli import invoke
 from test_pipeline import PipelineEnv, pipeline_env
 
@@ -57,6 +58,7 @@ def test_review_rework_and_pass(pipeline_env: PipelineEnv, monkeypatch: pytest.M
     review = record.events.read({"review"})[0]
     assert review["by"] == "claude" and review["verdict"] == "changes_requested"
     assert review["comments_chars"] == len("Please explain the edge case.")
+    assert "categories" not in review and "lesson" not in review
     assert (record.dir / "reviews/r1.md").read_text(encoding="utf-8") == "Please explain the edge case."
     assert "Review rounds: 1" in build_report(record)
     assert "comments=" + review["comments_path"] in build_report(record)
@@ -85,6 +87,41 @@ def test_review_operation_checks_and_records_text(pipeline_env: PipelineEnv) -> 
     assert updated.meta["review_rounds"] == 1
     assert (record.dir / "reviews/r1.md").read_text(encoding="utf-8") == "Correct the edge case."
     assert updated.events.read({"review"})[-1]["by"] == "api"
+
+
+def test_review_records_classification(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", by="claude",
+               comments="Correct the edge case.", categories=[" Tests ", "scope", "TESTS"],
+               lesson=" Cover\n the edge case. ")
+    event, = record.events.read({"review"})
+    assert event["categories"] == ["tests", "scope"]
+    assert event["lesson"] == "Cover the edge case."
+
+
+@pytest.mark.parametrize(("verdict", "categories", "lesson", "error"), [
+    ("pass", [], None, "require changes_requested"),
+    ("pass", None, "", "require changes_requested"),
+    ("changes_requested", ["unknown"], None, "unknown rejection category"),
+    ("changes_requested", ["tests"], "x" * 301, "lesson must be at most 300"),
+])
+def test_invalid_review_classification_does_not_write(
+    pipeline_env: PipelineEnv, verdict: str, categories: list[str] | None, lesson: str | None, error: str,
+) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    before = dict(record.meta)
+    events = record.events.read()
+    with pytest.raises(StoreError, match=error):
+        ops.review(env.config, env.store, record.id, verdict=verdict, by="claude", comments="Fix it.",
+                   notes="A decision.", categories=categories, lesson=lesson)
+    assert env.store.load(record.id).meta == before
+    assert record.events.read() == events
+    assert not (record.dir / "reviews").exists()
+    assert not (record.dir / "planner_notes.md").exists()
 
 
 def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:

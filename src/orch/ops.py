@@ -10,7 +10,7 @@ import time
 
 import psutil
 
-from orch import scheduler
+from orch import rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
 from orch.pipeline import build_report, reopen_task, start_task
 from orch.plan.handoff import write_task_note
@@ -212,8 +212,21 @@ def abort(config: Config, store: TaskStore, task_id: str, *, by: str) -> Aborted
 
 def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
            comments: str | None = None, notes: str | None = None, by: str,
-           launch: Launch | None = None) -> TaskRecord | Submitted:
+           launch: Launch | None = None, categories: list[str] | None = None,
+           lesson: str | None = None) -> TaskRecord | Submitted:
     """Record a review and optionally schedule a requested revision immediately."""
+    if verdict != "changes_requested" and (categories is not None or lesson is not None):
+        raise StoreError(f"{task_id}: categories and lesson require changes_requested")
+    try:
+        normalized_categories = rejections.normalize_categories(categories or [])
+        normalized_lesson = rejections.normalize_lesson(lesson) if lesson is not None else None
+    except ValueError as exc:
+        raise StoreError(f"{task_id}: {exc}") from exc
+    rejection_fields: dict[str, list[str] | str] = {}
+    if normalized_categories:
+        rejection_fields["categories"] = normalized_categories
+    if normalized_lesson is not None:
+        rejection_fields["lesson"] = normalized_lesson
     record = _load(store, task_id)
     if record.state != State.AWAITING_REVIEW:
         raise StoreError(f"{record.id}: cannot review state {record.state.value}")
@@ -264,7 +277,8 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
             save_text(record.dir / "planner_notes.md", notes)
         record.update(review_rounds=cycle, review_comments_path=str(destination))
         record.events.append("review", round=record.round, by=by, verdict=verdict,
-                             comments_path=str(destination), comments_chars=len(comments), **notes_fields)
+                             comments_path=str(destination), comments_chars=len(comments),
+                             **notes_fields, **rejection_fields)
         record.transition(State.CHANGES_REQUESTED, comments_path=str(destination))
 
     if launch is not None:

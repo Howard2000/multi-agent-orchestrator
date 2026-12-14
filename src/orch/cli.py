@@ -1,6 +1,7 @@
 """Foreground task execution and inspection commands."""
 
 import argparse
+from codecs import BOM_UTF8
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, autopilot, integration, ops, planner, stats
+from orch import __version__, autopilot, integration, ops, planner, rejections, stats
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -180,10 +181,12 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
             raise StoreError(f"{path}: {label} must be non-empty")
         return text
 
+    categories = [name for value in args.category for name in value.split(",")] if args.category else None
     result = ops.review(
         config, store, task_id, verdict="pass" if args.pass_review else "changes_requested",
         notes=read_review_text(args.notes, "planner notes"),
         comments=read_review_text(args.request_changes, "review comments"), by=args.by,
+        categories=categories, lesson=args.lesson,
         launch=lambda candidate: _launch_driver(config, candidate),
     )
     if isinstance(result, ops.Submitted):
@@ -288,6 +291,10 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                                            launch=lambda candidate: _launch_driver(config, candidate))
         if args.json:
             output = asdict(review)
+            if not review.categories:
+                output.pop("categories")
+            if not review.lesson:
+                output.pop("lesson")
             if isinstance(applied, ops.Submitted):
                 output["applied"] = _submission_fields(applied)
             elif applied is not None:
@@ -702,6 +709,59 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     return 0
 
 
+def _rejections_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
+    project = config.project(args.project)
+    path = project.standing_rules
+    if args.append_rules and path is None:
+        raise ConfigError(f"{config.path}: projects.{project.name}.standing_rules is not configured")
+    rules = b""
+    try:
+        if path is not None:
+            try:
+                rules = path.read_bytes()
+            except FileNotFoundError:
+                pass
+        existing = rules.decode("utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+    tasks = stats.collect(store, project=project.name, since=args.since)
+    summaries = rejections.summarize(tasks, min_tasks=args.min_tasks)
+    suggestions = rejections.suggest_rules(summaries, existing)
+    if args.append_rules and path is not None:
+        if suggestions:
+            encoding = "utf-8-sig" if rules.startswith(BOM_UTF8) else "utf-8"
+            try:
+                path.write_bytes(rejections.insert_rules(existing, suggestions).encode(encoding))
+            except (OSError, UnicodeError) as exc:
+                raise ConfigError(f"{path}: {exc}") from exc
+
+    if args.json:
+        print(_json({
+            "project": project.name,
+            "since": args.since.isoformat() if args.since is not None else None,
+            "min_tasks": args.min_tasks,
+            "categories": [asdict(summary) for summary in summaries],
+            "suggested_rules": suggestions,
+        }))
+    elif not summaries:
+        print("No rejections.")
+    else:
+        print("CATEGORY\tREJECTIONS\tTASKS\tRECURRING")
+        for summary in summaries:
+            print(summary.category, summary.rejections, len(summary.tasks),
+                  "yes" if summary.recurring else "-", sep="\t")
+        if suggestions:
+            print("Suggested standing rules:")
+            for lesson in suggestions:
+                print(f"- {lesson}")
+        else:
+            print("Suggested standing rules: none")
+    if args.append_rules:
+        print(f"Added {len(suggestions)} rules to {path}", file=sys.stderr if args.json else sys.stdout)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -782,6 +842,12 @@ def main(argv: list[str] | None = None) -> int:
     stats_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
     stats_parser.add_argument("--by", choices=("profile", "tag", "profile,tag"), default="profile,tag")
     stats_parser.add_argument("--json", action="store_true")
+    rejection_parser = commands.add_parser("rejections", help="Show recurring review rejections and suggested rules")
+    rejection_parser.add_argument("project", metavar="PROJECT")
+    rejection_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
+    rejection_parser.add_argument("--min-tasks", type=int, default=2, metavar="N")
+    rejection_parser.add_argument("--json", action="store_true")
+    rejection_parser.add_argument("--append-rules", action="store_true")
     handoff = commands.add_parser("handoff", help="Render a project handoff briefing")
     handoff.add_argument("project")
     handoff.add_argument("--recent", type=int, default=5)
@@ -832,6 +898,8 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
     review.add_argument("--notes", type=Path)
+    review.add_argument("--category", action="append", metavar="NAME", help="Repeat or give comma-separated names")
+    review.add_argument("--lesson", metavar="TEXT")
     auto_parser = commands.add_parser("autopilot", help="Work through a milestone on its integration branch")
     auto_commands = auto_parser.add_subparsers(dest="autopilot_command", required=True)
     for action in ("start", "resume"):
@@ -892,6 +960,10 @@ def main(argv: list[str] | None = None) -> int:
     internal_auto.add_argument("milestone")
     commands.add_parser("_drive").add_argument("id")
     args = parser.parse_args(argv)
+    if args.command == "review" and args.pass_review and (args.category is not None or args.lesson is not None):
+        review.error("--category and --lesson require --request-changes")
+    if args.command == "rejections" and args.min_tasks < 1:
+        rejection_parser.error("--min-tasks must be at least 1")
     if args.command == "approve":
         if args.mark_merged and (args.merge or args.message is not None):
             parser.error("--mark-merged is mutually exclusive with --merge / --message")
@@ -1063,6 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
             return _planner_command(config, store, args)
         if args.command == "stats":
             return _stats_command(config, store, args)
+        if args.command == "rejections":
+            return _rejections_command(config, store, args)
         if args.command in {"progress", "handoff"}:
             progress = collect_progress(config, args.project)
             if args.command == "handoff":

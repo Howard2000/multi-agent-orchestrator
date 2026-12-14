@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 import os
@@ -8,7 +9,7 @@ from typing import Any
 import pytest
 import yaml
 
-from orch import autopilot, cli, integration, pipeline
+from orch import autopilot, cli, integration, pipeline, rejections
 from orch.cli import main
 from orch.config import Config
 from orch.quota import block_worker
@@ -80,6 +81,114 @@ def test_stats_cli_empty_and_invalid_filters(pipeline_env: PipelineEnv, capsys: 
         invoke(env, "stats", "--since", "2026-02-30")
     assert exc.value.code == 2
     assert "--since: expected a date in YYYY-MM-DD format" in capsys.readouterr().err
+
+
+def test_review_cli_records_categories(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    comments = env.root / "comments.md"
+    comments.write_text("Fix it.", encoding="utf-8")
+    monkeypatch.setattr(cli, "_launch_driver", lambda config, candidate: 12345)
+
+    before = record.events.read()
+    with pytest.raises(SystemExit) as exc:
+        invoke(env, "review", record.id, "--pass", "--category", "tests")
+    assert exc.value.code == 2
+    assert "--category and --lesson require --request-changes" in capsys.readouterr().err
+    assert invoke(env, "review", record.id, "--request-changes", str(comments), "--category", "unknown") == 2
+    assert ", ".join(rejections.CATEGORIES) in capsys.readouterr().err
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
+    assert record.events.read() == before
+
+    assert invoke(env, "review", record.id, "--request-changes", str(comments),
+                  "--category", "tests,scope", "--category", "tests", "--lesson", "x") == 0
+    event, = record.events.read({"review"})
+    assert event["categories"] == ["tests", "scope"] and event["lesson"] == "x"
+
+
+def _recurring_rejections(env: PipelineEnv) -> None:
+    spec = parse_task(env.spec)
+    for task_id, state in (("T1", State.CHANGES_REQUESTED), ("T2", State.MERGED), ("T3", State.DRAFT)):
+        record = env.store.create(replace(spec, id=task_id), "quick")
+        record.update(state=state.value, created="2026-11-02T10:00:00+08:00")
+        record.events.append("review", verdict="changes_requested", categories=["tests"], lesson="Cover edge cases.")
+
+
+def test_rejections_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    _recurring_rejections(env)
+    assert invoke(env, "rejections", "demo") == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "CATEGORY\tREJECTIONS\tTASKS\tRECURRING",
+        "tests\t2\t2\tyes",
+        "Suggested standing rules:",
+        "- Cover edge cases.",
+    ]
+
+    assert invoke(env, "rejections", "demo", "--json", "--since", "2026-11-02") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "project": "demo", "since": "2026-11-02", "min_tasks": 2,
+        "categories": [{"category": "tests", "rejections": 2, "tasks": ["T1", "T2"], "recurring": True,
+                        "lessons": ["Cover edge cases."]}],
+        "suggested_rules": ["Cover edge cases."],
+    }
+    assert invoke(env, "rejections", "demo", "--since", "2026-11-03") == 0
+    assert capsys.readouterr().out == "No rejections.\n"
+
+
+def test_rejections_cli_empty_store_and_usage(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    assert invoke(env, "rejections", "demo") == 0
+    assert capsys.readouterr().out == "No rejections.\n"
+    assert invoke(env, "rejections", "missing") == 2
+    assert "unknown project 'missing'" in capsys.readouterr().err
+    for flag, value in (("--since", "2026-02-30"), ("--min-tasks", "0")):
+        with pytest.raises(SystemExit) as exc:
+            invoke(env, "rejections", "demo", flag, value)
+        assert exc.value.code == 2
+        assert flag in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("original", [b"\xef\xbb\xbf# Rules\r\n- Keep scope.\r\n", None])
+def test_rejections_append_rules(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                 original: bytes | None) -> None:
+    env = pipeline_env
+    _recurring_rejections(env)
+    rules = env.root / "standing.md"
+    config = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    config["projects"]["demo"]["standing_rules"] = str(rules)
+    env.config.path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    if original is not None:
+        rules.write_bytes(original)
+
+    assert invoke(env, "rejections", "demo") == 0
+    assert "Cover edge cases." in capsys.readouterr().out
+    if original is None:
+        assert not rules.exists()
+        expected = b"## Learned from reviews\n- Cover edge cases.\n"
+    else:
+        assert rules.read_bytes() == original
+        expected = original + b"\r\n## Learned from reviews\r\n- Cover edge cases.\r\n"
+
+    assert invoke(env, "rejections", "demo", "--append-rules") == 0
+    assert f"Added 1 rules to {rules}" in capsys.readouterr().out
+    assert rules.read_bytes() == expected
+    assert invoke(env, "rejections", "demo", "--append-rules", "--json") == 0
+    captured = capsys.readouterr()
+    assert f"Added 0 rules to {rules}" in captured.err
+    assert json.loads(captured.out)["suggested_rules"] == []
+    assert rules.read_bytes() == expected
+
+
+def test_rejections_append_requires_config(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    _recurring_rejections(env)
+    before = sorted(env.root.rglob("*"))
+    assert invoke(env, "rejections", "demo", "--append-rules") == 2
+    assert "standing_rules is not configured" in capsys.readouterr().err
+    assert sorted(env.root.rglob("*")) == before
 
 
 def test_planner_spec_cli(planner_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
