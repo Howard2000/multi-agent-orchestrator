@@ -33,6 +33,55 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
 
 
+def test_stats_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged", tags=["core", "ui"], created="2026-11-02T10:00:00+08:00")
+    record.events.append("codex", tokens_in=100, tokens_cached_in=30, tokens_out=10)
+    record.events.append("review", verdict="pass")
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write('{"type": "state", "to": "queued", "ts": "2026-11-02T10:00:00+08:00"}\n')
+        stream.write('{"type": "state", "to": "awaiting_human", "ts": "2026-11-02T11:02:30+08:00"}\n')
+
+    assert invoke(env, "stats", "--project", "demo", "--since", "2026-11-02") == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows[0] == "PROFILE\tTAG\tTASKS\tMERGED\tREJECT%\tTOKENS/MERGED\tWALL/MERGED\tTURNS/MERGED"
+    assert rows[1].split("\t")[:7] == ["quick", "core", "1", "1", "0%", "80", "1h02m"]
+    assert rows[-1].split("\t")[:4] == ["TOTAL", "", "1", "1"]
+
+    assert invoke(env, "stats", "--by", "profile") == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert rows[0].split("\t")[:2] == ["PROFILE", "TASKS"]
+    assert rows[-1].split("\t")[:3] == ["TOTAL", "1", "1"]
+
+    assert invoke(env, "stats", "--json") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["by"] == ["profile", "tag"]
+    assert [group["key"] for group in result["groups"]] == [
+        {"profile": "quick", "tag": "core"}, {"profile": "quick", "tag": "ui"},
+    ]
+    assert result["total"]["key"] == {} and result["total"]["tasks"] == 1
+    assert result["total"]["total_tokens"] == 80
+
+
+def test_stats_cli_empty_and_invalid_filters(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    assert invoke(env, "stats") == 0
+    assert capsys.readouterr().out == "No tasks.\n"
+
+    assert invoke(env, "stats", "--json", "--by", "tag") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["by"] == ["tag"] and result["groups"] == [] and result["total"]["tasks"] == 0
+
+    assert invoke(env, "stats", "--project", "missing") == 2
+    assert "unknown project 'missing'" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        invoke(env, "stats", "--since", "2026-02-30")
+    assert exc.value.code == 2
+    assert "--since: expected a date in YYYY-MM-DD format" in capsys.readouterr().err
+
+
 def test_planner_spec_cli(planner_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
     env = planner_env
     make_plan(env)
