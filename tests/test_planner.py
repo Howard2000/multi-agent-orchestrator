@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import yaml
 
-from orch import planner
+from orch import planner, rejections
 from orch.config import PlannerConfig, load_config
 from orch.proc import ProcResult, run_streaming
 from orch.states import State
@@ -111,6 +111,35 @@ def test_spec_schema(field: str, value: object) -> None:
 def test_review_schema(verdict: str, comments: str, notes: str | None, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         planner.validate_review({"verdict": verdict, "comments": comments, "notes": notes})
+
+
+@pytest.mark.parametrize("classification", [{}, {"categories": []},
+                                            {"categories": ["tests", "scope"], "lesson": "Keep changes in scope."}])
+def test_review_schema_accepts_optional_classification(classification: dict) -> None:
+    planner.validate_review({"verdict": "changes_requested", "comments": "Fix it.", "notes": "", **classification})
+
+
+@pytest.mark.parametrize(("verdict", "classification", "error"), [
+    ("changes_requested", {"categories": ["unknown"]}, "unknown rejection category"),
+    ("changes_requested", {"categories": "tests"}, "categories must be a list of strings"),
+    ("changes_requested", {"categories": [1]}, "categories must be a list of strings"),
+    ("changes_requested", {"lesson": 1}, "lesson must be a string"),
+    ("pass", {"categories": ["tests"]}, "categories must be empty for pass"),
+])
+def test_review_schema_rejects_invalid_classification(verdict: str, classification: dict, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        planner.validate_review({"verdict": verdict, "comments": "Fix it.", "notes": "Decision.", **classification})
+
+
+def test_apply_review_records_classification(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    review = planner.PlannerReview("changes_requested", "Fix it.", "", planner.PlannerUsage(),
+                                  categories=["tests"], lesson="Cover the edge case.")
+    planner.apply_review(env.config, env.store, record.id, review)
+    event, = record.events.read({"review"})
+    assert event["categories"] == ["tests"] and event["lesson"] == "Cover the edge case."
 
 
 def test_spec_prompt_frontmatter_and_logs(planner_env: PipelineEnv) -> None:
@@ -231,6 +260,8 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     received, = history(env)
     assert received["cwd"] == str(worktree.resolve())
     prompt = received["stdin"]
+    for category, help_text in rejections.CATEGORY_HELP.items():
+        assert f"- {category}: {help_text}" in prompt
     for marker in ("Task description:", "Report:", "Billable tokens:", "diff --git",
                    "[diff truncated]", "Previous review feedback", 'Review rounds used: 1 /',
                    '"verdict": "pass" | "changes_requested"'):

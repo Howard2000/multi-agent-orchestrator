@@ -1,14 +1,21 @@
 """Derive task and group statistics from stored task metadata and event logs."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 import math
 from statistics import mean
+from typing import TypedDict
 
+from orch.rejections import CATEGORIES, UNCATEGORIZED
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
+
+
+class RejectionEvent(TypedDict):
+    categories: list[str]
+    lesson: str | None
 
 
 @dataclass
@@ -31,6 +38,9 @@ class TaskStats:
     failed_builds: int
     builds: int
     wall_s: float | None
+    rejection_categories: dict[str, int] = field(default_factory=dict)
+    lessons: list[str] = field(default_factory=list)
+    rejection_events: list[RejectionEvent] = field(default_factory=list)
 
 
 @dataclass
@@ -83,10 +93,20 @@ def _wall_time(events: list[dict]) -> float | None:
     return None
 
 
+def _rejection_event(event: dict) -> RejectionEvent:
+    values = event.get("categories")
+    categories = []
+    if isinstance(values, list) and all(isinstance(value, str) for value in values):
+        categories = list(dict.fromkeys(value for value in values if value in CATEGORIES))
+    lesson = event.get("lesson")
+    return {"categories": categories or [UNCATEGORIZED], "lesson": lesson if isinstance(lesson, str) and lesson else None}
+
+
 def task_stats(record: TaskRecord) -> TaskStats:
     events = record.events.read()
     codex = [event for event in events if event.get("type") == "codex"]
     reviews = [event for event in events if event.get("type") == "review"]
+    rejections = [_rejection_event(event) for event in reviews if event.get("verdict") == "changes_requested"]
     builds = [event for event in events if event.get("type") == "build"]
     meta = record.meta
     profile = meta["profile"]
@@ -102,7 +122,7 @@ def task_stats(record: TaskRecord) -> TaskStats:
         escalated=start_profile != profile,
         merged=meta["state"] == State.MERGED,
         reviews=len(reviews),
-        rejections=sum(event.get("verdict") == "changes_requested" for event in reviews),
+        rejections=len(rejections),
         codex_turns=len(codex),
         tokens_billable=sum(
             _number(event.get("tokens_in")) - _number(event.get("tokens_cached_in")) + _number(event.get("tokens_out"))
@@ -114,6 +134,9 @@ def task_stats(record: TaskRecord) -> TaskStats:
         failed_builds=sum(_number(event.get("exit")) != 0 or event.get("timed_out") is True for event in builds),
         builds=len(builds),
         wall_s=_wall_time(events),
+        rejection_categories=dict(Counter(category for event in rejections for category in event["categories"])),
+        lessons=[lesson for event in rejections if (lesson := event["lesson"]) is not None],
+        rejection_events=rejections,
     )
 
 
