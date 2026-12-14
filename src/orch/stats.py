@@ -1,0 +1,176 @@
+"""Derive task and group statistics from stored task metadata and event logs."""
+
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import date, datetime
+import math
+from statistics import mean
+
+from orch.states import State
+from orch.store import TaskRecord, TaskStore
+
+
+@dataclass
+class TaskStats:
+    id: str
+    project: str
+    tags: list[str]
+    state: str
+    profile: str
+    start_profile: str
+    escalated: bool
+    merged: bool
+    reviews: int
+    rejections: int
+    codex_turns: int
+    tokens_billable: int | float
+    tokens_in: int | float
+    tokens_out: int | float
+    worker_s: float
+    failed_builds: int
+    builds: int
+    wall_s: float | None
+
+
+@dataclass
+class GroupStats:
+    key: dict[str, str]
+    tasks: int
+    merged: int
+    failed: int
+    abandoned: int
+    reviewed_tasks: int
+    rejected_tasks: int
+    rejection_rate: float | None
+    rejections_per_review: float | None
+    tokens_per_merged: float | None
+    wall_s_per_merged: float | None
+    worker_s_per_merged: float | None
+    turns_per_merged: float | None
+    failed_builds_per_merged: float | None
+    escalated: int
+    total_tokens: int | float
+
+
+def _number(value: object) -> int | float:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return 0
+
+
+def _wall_time(events: list[dict]) -> float | None:
+    queued: datetime | None = None
+    for event in events:
+        if event.get("type") != "state":
+            continue
+        target = event.get("to")
+        expected = State.QUEUED if queued is None else State.AWAITING_HUMAN
+        timestamp = event.get("ts")
+        if target != expected or not isinstance(timestamp, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(timestamp)
+            if queued is None:
+                queued = parsed
+            else:
+                return (parsed - queued).total_seconds()
+        except (ValueError, TypeError):
+            # A malformed timestamp or incompatible timezone cannot bound the interval.
+            continue
+    return None
+
+
+def task_stats(record: TaskRecord) -> TaskStats:
+    events = record.events.read()
+    codex = [event for event in events if event.get("type") == "codex"]
+    reviews = [event for event in events if event.get("type") == "review"]
+    builds = [event for event in events if event.get("type") == "build"]
+    meta = record.meta
+    profile = meta["profile"]
+    first_profile = codex[0].get("profile") if codex else None
+    start_profile = first_profile if isinstance(first_profile, str) else profile
+    return TaskStats(
+        id=record.id,
+        project=meta["project"],
+        tags=list(meta.get("tags", [])),
+        state=meta["state"],
+        profile=profile,
+        start_profile=start_profile,
+        escalated=start_profile != profile,
+        merged=meta["state"] == State.MERGED,
+        reviews=len(reviews),
+        rejections=sum(event.get("verdict") == "changes_requested" for event in reviews),
+        codex_turns=len(codex),
+        tokens_billable=sum(
+            _number(event.get("tokens_in")) - _number(event.get("tokens_cached_in")) + _number(event.get("tokens_out"))
+            for event in codex
+        ),
+        tokens_in=sum(_number(event.get("tokens_in")) for event in codex),
+        tokens_out=sum(_number(event.get("tokens_out")) for event in codex),
+        worker_s=sum((_number(event.get("duration_s")) for event in codex), 0.0),
+        failed_builds=sum(_number(event.get("exit")) != 0 or event.get("timed_out") is True for event in builds),
+        builds=len(builds),
+        wall_s=_wall_time(events),
+    )
+
+
+def _group(tasks: list[TaskStats], key: dict[str, str]) -> GroupStats:
+    merged = [task for task in tasks if task.merged]
+    wall_times = [task.wall_s for task in merged if task.wall_s is not None]
+    reviewed_tasks = sum(task.reviews > 0 for task in tasks)
+    rejected_tasks = sum(task.rejections > 0 for task in tasks)
+    reviews = sum(task.reviews for task in tasks)
+    return GroupStats(
+        key=key,
+        tasks=len(tasks),
+        merged=len(merged),
+        failed=sum(task.state == State.FAILED for task in tasks),
+        abandoned=sum(task.state == State.ABANDONED for task in tasks),
+        reviewed_tasks=reviewed_tasks,
+        rejected_tasks=rejected_tasks,
+        rejection_rate=rejected_tasks / reviewed_tasks if reviewed_tasks else None,
+        rejections_per_review=sum(task.rejections for task in tasks) / reviews if reviews else None,
+        tokens_per_merged=mean(task.tokens_billable for task in merged) if merged else None,
+        wall_s_per_merged=mean(wall_times) if wall_times else None,
+        worker_s_per_merged=mean(task.worker_s for task in merged) if merged else None,
+        turns_per_merged=mean(task.codex_turns for task in merged) if merged else None,
+        failed_builds_per_merged=mean(task.failed_builds for task in merged) if merged else None,
+        escalated=sum(task.escalated for task in merged),
+        total_tokens=sum(task.tokens_billable for task in tasks),
+    )
+
+
+def aggregate(tasks: Iterable[TaskStats], by: tuple[str, ...]) -> list[GroupStats]:
+    if by not in (("profile",), ("tag",), ("profile", "tag")):
+        raise ValueError("by must be ('profile',), ('tag',), or ('profile', 'tag')")
+    groups: dict[tuple[str, ...], list[TaskStats]] = defaultdict(list)
+    for task in tasks:
+        if by == ("profile",):
+            groups[(task.profile,)].append(task)
+            continue
+        for tag in set(task.tags or ["(none)"]):
+            key = (tag,) if by == ("tag",) else (task.profile, tag)
+            groups[key].append(task)
+    return [_group(groups[key], dict(zip(by, key))) for key in sorted(groups)]
+
+
+def totals(tasks: Iterable[TaskStats]) -> GroupStats:
+    return _group(list(tasks), {})
+
+
+def collect(store: TaskStore, *, project: str | None = None, since: date | None = None) -> list[TaskStats]:
+    tasks = []
+    for record in store.list():
+        meta = record.meta
+        if meta["state"] == State.DRAFT or (project is not None and meta["project"] != project):
+            continue
+        if since is not None and datetime.fromisoformat(meta["created"]).date() < since:
+            continue
+        try:
+            tasks.append(task_stats(record))
+        except OSError:
+            continue
+    return tasks

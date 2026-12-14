@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, autopilot, integration, ops, planner
+from orch import __version__, autopilot, integration, ops, planner, stats
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -657,6 +657,51 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
     return 3 if report and any(check.status == "fail" for check in report.checks) else 0
 
 
+def _stats_date(value: str) -> date:
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a date in YYYY-MM-DD format")
+
+
+def _stats_wall_time(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    rounded = round(seconds)
+    minutes, remaining_seconds = divmod(abs(rounded), 60)
+    hours, minutes = divmod(minutes, 60)
+    duration = f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{remaining_seconds:02d}s"
+    return f"-{duration}" if rounded < 0 else duration
+
+
+def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
+    if args.project is not None:
+        config.project(args.project)
+    tasks = stats.collect(store, project=args.project, since=args.since)
+    by = tuple(args.by.split(","))
+    groups = stats.aggregate(tasks, by)
+    total = stats.totals(tasks)
+    if args.json:
+        print(json.dumps({"by": list(by), "groups": [asdict(group) for group in groups], "total": asdict(total)},
+                         ensure_ascii=False, indent=2, allow_nan=False))
+    elif not tasks:
+        print("No tasks.")
+    else:
+        print("\t".join([*(column.upper() for column in by), "TASKS", "MERGED", "REJECT%",
+                         "TOKENS/MERGED", "WALL/MERGED", "TURNS/MERGED"]))
+        for group in [*groups, total]:
+            key = [group.key[column] for column in by] if group.key else ["TOTAL"] + [""] * (len(by) - 1)
+            rate = "-" if group.rejection_rate is None else f"{group.rejection_rate:.0%}"
+            tokens = "-" if group.tokens_per_merged is None else str(round(group.tokens_per_merged))
+            turns = "-" if group.turns_per_merged is None else f"{group.turns_per_merged:.1f}"
+            print("\t".join([*key, str(group.tasks), str(group.merged), rate, tokens,
+                             _stats_wall_time(group.wall_s_per_merged), turns]))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -732,6 +777,11 @@ def main(argv: list[str] | None = None) -> int:
     progress = commands.add_parser("progress", help="Show derived project progress")
     progress.add_argument("project")
     progress.add_argument("--json", action="store_true")
+    stats_parser = commands.add_parser("stats", help="Show task statistics by profile and tag")
+    stats_parser.add_argument("--project", metavar="NAME")
+    stats_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
+    stats_parser.add_argument("--by", choices=("profile", "tag", "profile,tag"), default="profile,tag")
+    stats_parser.add_argument("--json", action="store_true")
     handoff = commands.add_parser("handoff", help="Render a project handoff briefing")
     handoff.add_argument("project")
     handoff.add_argument("--recent", type=int, default=5)
@@ -1011,6 +1061,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise autopilot.AutopilotError(str(exc)) from exc
         if args.command == "planner":
             return _planner_command(config, store, args)
+        if args.command == "stats":
+            return _stats_command(config, store, args)
         if args.command in {"progress", "handoff"}:
             progress = collect_progress(config, args.project)
             if args.command == "handoff":
