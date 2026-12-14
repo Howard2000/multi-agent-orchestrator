@@ -134,10 +134,16 @@ class AutopilotView(Horizontal):
         if not run:
             detail.update("No milestone selected")
             return
+        if _status(run) == "error":
+            detail.update(Content.assemble(f"{run['project']}\n", (f"Error: {run['error']}", "red")))
+            return
         content = Content(f"{run['milestone']} · {run.get('title', run['milestone'])}\n{run['branch']}\n"
                           f"{_status(run)} · {run.get('stop_reason') or '—'}\n"
                           f"Current task: {run.get('current_task') or '—'}\n\n" + "\n".join(budget_lines(run)))
-        lines = [content, Content("\n\nMilestone items")]
+        lines = [content]
+        if error := run.get("error"):
+            lines.append(Content.styled(f"\n\nWarning: {error}", "yellow"))
+        lines.append(Content("\n\nMilestone items"))
         for item in run.get("plan_items", []):
             symbol, style = light(item)
             lines.append(Content.assemble("\n", (symbol, style), f" {item['id']}  {item['state']}  {item['title']}"))

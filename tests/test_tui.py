@@ -849,6 +849,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     settings.plan_path.parent.mkdir(parents=True, exist_ok=True)
     settings.plan_path.write_text("project: demo\nmilestones:\n- {id: M1, title: Release}\n"
                                   "- {id: M2, title: Next}\ntasks:\n- {id: T1, milestone: M1}\n", encoding="utf-8")
+    broken_plan = config.project("other").plan_path
+    broken_plan.write_text("project: [", encoding="utf-8")
     entry = integration.create(config, "demo", "M1", by="cli")
     git(["commit", "--allow-empty", "-m", "release work"], Path(entry.worktree))
     directory = config.server.data_dir / "autopilot/demo/m1"
@@ -880,7 +882,9 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.press("u")
             await pilot.pause()
             table = app.query_one("#autopilot-runs", DataTable)
-            await until(lambda: table.row_count == 2)
+            await until(lambda: table.row_count == 3)
+            signal, project, milestone, status, merged, _ = table.get_row_at(2)
+            assert (str(signal), str(project), str(milestone), status, merged) == ("✕", "other", "", "error", "0/0")
             assert app.view.mode == "autopilot" and isinstance(app.backend, data.ServerBackend)
             detail = str(app.query_one("#run-detail", Static).content)
             assert all(s in detail for s in ("Release", entry.branch, "Current task: T1", "worker 1.2M / 3M",
@@ -922,12 +926,26 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
 
             run.update(status="running", pid=os.getpid(), pid_created=autopilot.process_created(os.getpid()))
             path.write_text(json.dumps(run), encoding="utf-8")
+            settings.plan_path.write_text("project: [", encoding="utf-8")
             app.refresh_data()
-            await until(lambda: app.runs[0]["status"] == "running")
+            await until(lambda: app.runs[0]["status"] == "running" and table.row_count == 2)
             table.focus()
+            table.move_cursor(row=1)
+            await pilot.pause()
+            assert str(broken_plan) in str(app.query_one("#run-detail", Static).content)
+            assert app.run_panel.actions() == {}
+            await pilot.press("r", "a", "s")
+            assert app.screen is app.main_screen and not app.writing
+
+            broken_plan.write_text("project: {", encoding="utf-8")
+            error = app.run_panel.selected["error"]
+            app.refresh_data()
+            await until(lambda: app.runs[-1]["error"] != error)
+            assert app.run_panel.selected["milestone"] == ""
             await pilot.press("up")
             await pilot.pause()
             assert str(bar.content) == "s Stop"
+            assert f"Warning: {settings.plan_path}" in str(app.query_one("#run-detail", Static).content)
             stop = Mock(return_value=directory)
             monkeypatch.setattr(autopilot, "stop", stop)
             await pilot.press("s")
@@ -937,7 +955,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
 
             await pilot.press("3")
             await pilot.pause()
-            assert app.project == "other" and table.row_count == 0
+            assert app.project == "other" and table.row_count == 1
             await pilot.press("1")
             await pilot.pause()
             assert app.project == "" and table.row_count == 2

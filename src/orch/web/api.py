@@ -15,7 +15,7 @@ import psutil
 from orch import __version__, autopilot, integration
 from orch.config import Config
 from orch.plan import gantt
-from orch.plan.model import load_plan
+from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.quota import WorkerBlock, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
@@ -374,10 +374,21 @@ def autopilot_runs(config: Config, *, milestones: bool = False) -> list[dict[str
     rows = {(r["project"], r["milestone"]): r for r in runs}
     store = TaskStore(config.server.data_dir)
     for project, settings in config.projects.items():
-        plan = load_plan(settings.plan_path)
-        entries = {e.milestone: e for e in integration.list_branches(config, project)}
-        goals = {m.id: m.title for m in plan.milestones}
-        ids = dict.fromkeys([*goals, *entries, *(m for p, m in rows if p == project)])
+        errors: list[str] = []
+        try:
+            plan = load_plan(settings.plan_path)
+        except PlanError as exc:
+            plan = None
+            errors.append(str(exc))
+        try:
+            entries = {e.milestone: e for e in integration.list_branches(config, project)}
+        except (integration.IntegrationError, ValueError) as exc:
+            entries = {}
+            errors.append(str(exc))
+        error = "\n".join(errors)
+        goals = {m.id: m.title for m in plan.milestones} if plan is not None else {}
+        existing = [m for p, m in rows if p == project]
+        ids = dict.fromkeys([*goals, *entries, *existing])
         for milestone in ids:
             entry = entries.get(milestone)
             key = project, milestone
@@ -387,12 +398,17 @@ def autopilot_runs(config: Config, *, milestones: bool = False) -> list[dict[str
                                  budgets=asdict(config.autopilot), usage={}, counters={}, events=[])
             row = rows[key]
             row.update(title=goals.get(milestone, milestone), registered=entry is not None,
-                       plan_items=integration.plan_items(plan, milestone, store),
+                       plan_items=integration.plan_items(plan, milestone, store) if plan is not None else [],
                        merged_count=len(entry.merges) if entry else row.get("counters", {}).get("tasks_merged", 0))
+            if errors:
+                row["error"] = error
             if entry and entry.state == "closed":
                 row["status"] = "accepted" if entry.accepted else "closed"
                 if entry.accepted:
                     row["updated"] = entry.accepted["ts"]
+        if errors and not existing:
+            rows[project, ""] = dict(project=project, milestone="", status="error", error=error, branch="",
+                                     budgets={}, usage={}, counters={}, events=[], plan_items=[], merged_count=0)
     return list(rows.values())
 
 
@@ -401,6 +417,9 @@ def milestone_acceptance(config: Config, store: TaskStore, project: str, milesto
         branch = integration.milestone_branch(config, project, milestone)
         return integration.acceptance(config, store, project, branch)
     except integration.UnknownIntegration as exc:
+        # A lookup can fail before acceptance reaches plan validation.
+        if project in config.projects:
+            load_plan(config.projects[project].plan_path)
         raise APIError(404, str(exc)) from exc
     except integration.IntegrationError as exc:
         raise APIError(500, str(exc)) from exc
