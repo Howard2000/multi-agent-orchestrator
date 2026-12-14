@@ -23,7 +23,7 @@ tasks:
   - { id: O-007, milestone: MS-0.2, title: "Release 0.2.0: docs, changelog, release notes", start: 2026-12-26, days: 1, depends_on: [O-002, O-006] }
   - { id: O-008, milestone: MS-stats, title: "orch stats: rejection rate, tokens and wall time per merged task by profile and tag", start: 2026-12-29, days: 3 }
   - { id: O-009, milestone: MS-stats, title: "Classify review rejections and feed recurring ones into standing rules", start: 2027-01-01, days: 3, depends_on: [O-008] }
-  - { id: O-010, milestone: MS-ux, title: "Status animations: 8-dot or 3x3 phases, queue breathing, approval blink, recovery spinner", start: 2026-12-29, days: 2 }
+  - { id: O-010, milestone: MS-ux, title: "Status animations: bottom-up phase dots, blinking attention, breathing queue, recovery spinner, Overview phase strip, accent-bar selection", start: 2026-12-29, days: 2 }
   - { id: O-011, milestone: MS-ux, title: "Agents mini trend charts and server heartbeat", start: 2027-01-04, days: 2, depends_on: [O-010] }
   - { id: O-012, milestone: MS-ux, title: "Compact Settings form; Codex session file path in the Overview", start: 2027-01-04, days: 1 }
   - { id: O-013, milestone: MS-ux, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour", start: 2027-01-06, days: 4 }
@@ -33,4 +33,4 @@ tasks:
   - { id: O-017, milestone: MS-0.2.1, title: "TUI Autopilot tab survives a malformed plan file in one project", start: 2026-12-12, days: 1 }
   - { id: O-018, milestone: MS-ux, title: "Clickable key hints in the TUI action and key bars", start: 2027-01-04, days: 1 }
   - { id: O-020, milestone: MS-ux, title: "Stats follow-ups: skip unreadable task metadata in orch stats/rejections; do not mark uncategorized as recurring", start: 2027-01-04, days: 1 }
-  - { id: O-019, milestone: MS-ux, title: "Tray Open TUI focuses the running TUI window instead of opening another", start: 2027-01-05, days: 2 }
+  - { id: O-019, milestone: MS-ux, title: "Tray: Open TUI focuses the running TUI instead of opening another; Restart server (tray item and orch server restart)", start: 2027-01-05, days: 2 }
