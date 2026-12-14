@@ -9,11 +9,15 @@ uv run orch --config planning/orch.yaml tui        # press g for the gantt view
 
 Dates are targets, not promises.
 
-## Next: 0.2.1
+## Next: statistics (M4)
 
-Fixes found while releasing 0.2.0: an intermittent permission error when several processes update the same task metadata on Windows, and the TUI Autopilot tab failing to refresh when one project's plan file is malformed.
+`orch stats`: rejection rate, tokens and wall time per merged task by profile and tag; recurring review rejections classified and fed back into standing rules. This is also the first milestone run end to end with Autopilot.
 
-## Released: 0.2.0 (2026-12-11)
+## Released
+
+- **0.2.1 (2026-12-14)**: shared-state reads retry transient Windows permission errors; the TUI Autopilot tab tolerates a malformed plan in one project.
+
+### 0.2.0 (2026-12-11)
 
 | Milestone | What | Why |
 |---|---|---|
@@ -24,8 +28,7 @@ Fixes found while releasing 0.2.0: an intermittent permission error when several
 
 ## Later
 
-- **Statistics and evaluation (M4)**: rejection rate, tokens and wall time per merged task by profile and tag; recurring review rejections fed back into standing rules.
-- **TUI polish**: richer status animations, agent trend charts, server heartbeat, a compact Settings form, and a project map that doubles as a guided tour of the settings.
+- **TUI polish**: richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
 
 ## Not planned yet

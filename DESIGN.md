@@ -319,7 +319,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-11）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 未开始。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：下一批是 0.2.1 修复（O-016 并发读 meta.json 偶发 PermissionError、O-017 单个计划文件损坏导致 Autopilot 标签页刷新失败），之后 M4 统计（首次用 Autopilot 实跑）、界面打磨、MCP。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 未开始。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：下一批是 M4 统计（O-008、O-009，首次用 Autopilot 实跑），之后界面打磨（含 O-018 可点击的快捷键提示、O-019 托盘聚焦已打开的 TUI）、MCP。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|

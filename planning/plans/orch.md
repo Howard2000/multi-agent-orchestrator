@@ -30,12 +30,14 @@ gantt
     O-006 actual :done, a_O_006, 2026-12-11, 1d
     section Release 0.2.0
     Release 0.2.0 due :milestone, m_MS_0_2, 2026-12-28, 0d
-    O-007 Release 0.2.0 docs, changelog, release notes :active, p_O_007, 2026-12-26, 1d
-    O-007 actual :active, a_O_007, 2026-12-11, 1d
+    O-007 Release 0.2.0 docs, changelog, release notes :done, p_O_007, 2026-12-26, 1d
+    O-007 actual :done, a_O_007, 2026-12-11, 1d
     section Release 0.2.1 fixes after 0.2.0
     Release 0.2.1 fixes after 0.2.0 due :milestone, m_MS_0_2_1, 2026-12-15, 0d
-    O-016 Intermittent PermissionError reading meta.json under concurr :p_O_016, 2026-12-12, 1d
-    O-017 TUI Autopilot tab survives a malformed plan file in one proj :p_O_017, 2026-12-12, 1d
+    O-016 Intermittent PermissionError reading meta.json under concurr :done, p_O_016, 2026-12-12, 1d
+    O-016 actual :done, a_O_016, 2026-12-11, 4d
+    O-017 TUI Autopilot tab survives a malformed plan file in one proj :done, p_O_017, 2026-12-12, 1d
+    O-017 actual :done, a_O_017, 2026-12-11, 4d
     section Statistics and evaluation (M4)
     Statistics and evaluation (M4) due :milestone, m_MS_stats, 2027-01-06, 0d
     O-008 orch stats rejection rate, tokens and wall time per merged t :p_O_008, 2026-12-29, 3d
@@ -45,6 +47,8 @@ gantt
     O-010 Status animations 8-dot or 3x3 phases, queue breathing, appr :p_O_010, 2026-12-29, 2d
     O-011 Agents mini trend charts and server heartbeat :p_O_011, 2027-01-04, 2d
     O-012 Compact Settings form Codex session file path in the Overvie :p_O_012, 2027-01-04, 1d
+    O-018 Clickable key hints in the TUI action and key bars :p_O_018, 2027-01-04, 1d
+    O-019 Tray Open TUI focuses the running TUI window instead of open :p_O_019, 2027-01-05, 2d
     O-013 Project map (planner, orch, drivers, workers, worktrees, bui :p_O_013, 2027-01-06, 4d
     section MCP server (L1 only)
     MCP server (L1 only) due :milestone, m_MS_mcp, 2027-01-14, 0d
