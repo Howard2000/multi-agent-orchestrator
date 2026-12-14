@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -106,6 +106,15 @@ class Scenario:
 @pytest.fixture
 def scenario(pipeline_env: PipelineEnv) -> Scenario:
     return Scenario(pipeline_env)
+
+
+def test_list_runs_retries_permission_error(pipeline_env: PipelineEnv) -> None:
+    config = pipeline_env.config
+    path = config.server.data_dir / "autopilot" / "demo" / "m1" / "state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"status": "done"}', encoding="utf-8")
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), path.read_text(encoding="utf-8")]):
+        assert autopilot.list_runs(config, "demo") == [{"status": "done", "dead": False}]
 
 
 def test_dependencies_and_usage(scenario: Scenario) -> None:

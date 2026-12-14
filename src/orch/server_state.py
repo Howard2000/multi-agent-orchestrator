@@ -12,6 +12,8 @@ from typing import TypeVar
 
 import psutil
 
+from orch.locks import read_text_with_retry
+
 
 class ServerError(Exception):
     """The server could not be started, inspected, or stopped."""
@@ -21,8 +23,7 @@ T = TypeVar("T")
 
 
 def _access(operation: Callable[[], T]) -> T:
-    # Windows can deny opens while a file is pending deletion, and deny
-    # replace/unlink while a status reader still has the old file open.
+    # Windows can deny replace/unlink while a status reader still has the old file open.
     deadline = time.monotonic() + 1
     while True:
         try:
@@ -60,7 +61,7 @@ class ServerState:
 def read_state(data_dir: Path) -> ServerState | None:
     path = data_dir / "server.json"
     try:
-        contents = _access(lambda: path.read_text(encoding="utf-8-sig"))
+        contents = read_text_with_retry(path)
         state = ServerState(**json.loads(contents))
         return state if state.process() is not None else None
     except (FileNotFoundError, ValueError, TypeError, OverflowError):

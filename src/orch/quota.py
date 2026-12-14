@@ -9,10 +9,10 @@ import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
-
-from orch.locks import LockError, file_write_lock
 import time
 from urllib.parse import quote
+
+from orch.locks import LockError, file_write_lock, read_text_with_retry
 
 
 BUILTIN_QUOTA_PATTERNS: tuple[str, ...] = (
@@ -155,7 +155,7 @@ def _update_file(operation: Callable[[], None]) -> None:
 
 def _read_block(path: Path) -> WorkerBlock | None:
     try:
-        fields = json.loads(path.read_text(encoding="utf-8-sig"))
+        fields = json.loads(read_text_with_retry(path))
         worker, until, message, task = (fields[key] for key in ("worker", "until", "message", "task"))
         if not all(isinstance(value, str) for value in (worker, until, message, task)):
             return None

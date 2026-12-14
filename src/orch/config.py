@@ -9,6 +9,8 @@ from typing import Any, NoReturn
 
 import yaml
 
+from orch.locks import read_text_with_retry
+
 EFFORTS = ("low", "medium", "high", "xhigh")
 AGY_MODES = ("accept-edits", "auto", "plan")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
@@ -393,7 +395,7 @@ class _Reader:
 def load_config(path: str | Path) -> Config:
     source = Path(path).expanduser()
     try:
-        data = yaml.safe_load(source.read_text(encoding="utf-8").lstrip("\ufeff"))
+        data = yaml.safe_load(read_text_with_retry(source, encoding="utf-8").lstrip("\ufeff"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"{source}: {exc}") from exc
     return parse_config(data, source)

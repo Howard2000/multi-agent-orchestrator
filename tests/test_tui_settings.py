@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path
 import subprocess
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -55,6 +55,15 @@ def path(tmp_path: Path) -> Path:
     target = tmp_path / "orch.yaml"
     target.write_bytes(SOURCE.encode("utf-8"))
     return target
+
+
+def test_config_doc_retries_permission_errors(path: Path) -> None:
+    raw = ("\ufeff" + SOURCE.replace("\n", "\r\n")).encode("utf-8")
+    path.write_bytes(raw)
+    with patch.object(Path, "read_bytes", side_effect=[PermissionError(), raw, PermissionError(), raw]):
+        doc = ConfigDoc.load(path)
+        assert doc.render().encode("utf-8") == raw
+        assert not doc.changed_on_disk()
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\n"])

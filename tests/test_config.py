@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -603,6 +604,13 @@ def test_bom_and_missing_file(tmp_path: Path) -> None:
         load_config(path)
     path.write_text('\ufeffversion: 1\ncodex: {wrapper: wrapper.cmd}\nprofiles: {default: {model: model, effort: low}}', encoding="utf-8")
     assert load_config(path).codex.wrapper == Path("wrapper.cmd")
+
+
+def test_load_config_retries_permission_error(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    text = "version: 1\ncodex: {wrapper: wrapper.cmd}\nprofiles: {default: {model: model, effort: low}}"
+    with patch.object(Path, "read_text", side_effect=[PermissionError(), text]):
+        assert load_config(path).codex.wrapper == Path("wrapper.cmd")
 
 
 @pytest.mark.parametrize("location", [
