@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Fixed: on Windows, reading task metadata (and other shared state files: autopilot run state, integration registry, quota blocks, notification state, TUI preferences, `server.json`, `orch.yaml`) could fail with a permission error while another process was replacing the file. Reads now retry briefly.
+- Fixed: one project with a malformed plan file or an unreadable integration registry no longer blanks the TUI Autopilot tab; that project shows an error row (or a warning on its runs) and the others are listed as usual. The acceptance view reports a malformed plan as HTTP 422.
+
 ## 0.2.0
 
 **Autopilot (milestone runs)**
