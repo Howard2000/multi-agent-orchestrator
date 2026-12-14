@@ -1,0 +1,142 @@
+from datetime import date
+import json
+from pathlib import Path
+
+import pytest
+
+from orch.stats import aggregate, collect, task_stats, totals
+from orch.store import TaskRecord, TaskStore
+from orch.taskspec import TaskSpec
+
+
+def make_task(
+    store: TaskStore, task_id: str, *, state: str = "queued", project: str = "demo",
+    tags: list[str] | None = None,
+) -> TaskRecord:
+    record = store.create(
+        TaskSpec(id=task_id, project=project, title=task_id, tags=tags or [], profile=None,
+                 files_hint=[], acceptance=[], body="", source=None),
+        "default",
+    )
+    record.update(state=state)
+    return record
+
+
+def test_task_stats(tmp_path: Path) -> None:
+    record = make_task(TaskStore(tmp_path), "T1", state="merged", tags=["core"])
+    record.update(tokens_billable=999)
+    record.events.append("codex", profile="default", tokens_in=100, tokens_cached_in=40, tokens_out=20, duration_s=4.5)
+    record.events.append("codex", profile="default", tokens_in=50, tokens_cached_in=5, tokens_out=10, duration_s=8)
+    record.events.append("build", exit=1)
+    record.events.append("build", exit=0)
+    record.events.append("review", verdict="changes_requested")
+    record.events.append("review", verdict="pass")
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        for target, timestamp in [
+            ("awaiting_human", "2026-11-01T09:00:00+08:00"),
+            ("queued", "2026-11-01T10:00:00+08:00"),
+            ("building", "2026-11-01T10:00:10+08:00"),
+            ("queued", "2026-11-01T10:02:00+08:00"),
+            ("awaiting_human", "2026-11-01T02:04:05+00:00"),
+            ("awaiting_human", "2026-11-01T10:05:00+08:00"),
+            ("merged", "2026-11-02T10:00:00+08:00"),
+        ]:
+            stream.write(json.dumps({"type": "state", "to": target, "ts": timestamp}) + "\n")
+
+    result = task_stats(record)
+    assert (result.id, result.project, result.tags, result.state) == ("T1", "demo", ["core"], "merged")
+    assert result.merged and not result.escalated
+    assert result.profile == result.start_profile == "default"
+    assert (result.tokens_in, result.tokens_out, result.tokens_billable) == (150, 30, 135)
+    assert (result.codex_turns, result.worker_s) == (2, 12.5)
+    assert (result.builds, result.failed_builds) == (2, 1)
+    assert (result.reviews, result.rejections) == (2, 1)
+    assert result.wall_s == 245
+
+
+def test_aggregate(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    merged = make_task(store, "T1", state="merged", tags=["ui", "core", "core"])
+    merged.events.append("codex", profile="default", tokens_in=100, duration_s=10)
+    merged.events.append("review", verdict="changes_requested")
+    merged.events.append("review", verdict="pass")
+    merged.events.append("build", exit=0, timed_out=True)
+    merged.update(profile="deep")
+    failed = make_task(store, "T2", state="failed", tags=["core"])
+    failed.update(profile="deep")
+    failed.events.append("codex", profile="deep", tokens_in=30, duration_s=90)
+    failed.events.append("review", verdict="pass")
+    abandoned = make_task(store, "T3", state="abandoned")
+    abandoned.meta.pop("tags")
+
+    tasks = [task_stats(record) for record in (merged, failed, abandoned)]
+    assert tasks[0].escalated and tasks[0].start_profile == "default" and tasks[0].profile == "deep"
+    assert tasks[2].start_profile == "default" and tasks[2].tags == []
+    deep, default = aggregate(tasks, by=("profile",))
+    assert default.key == {"profile": "default"}
+    assert (default.tasks, default.merged, default.failed, default.abandoned) == (1, 0, 0, 1)
+    assert default.reviewed_tasks == default.rejected_tasks == 0
+    assert default.rejection_rate is None and default.rejections_per_review is None
+    assert default.tokens_per_merged is None and default.wall_s_per_merged is None
+    assert default.worker_s_per_merged is None and default.turns_per_merged is None
+    assert default.failed_builds_per_merged is None
+    assert deep.key == {"profile": "deep"}
+    assert (deep.tasks, deep.merged, deep.failed, deep.abandoned) == (2, 1, 1, 0)
+    assert (deep.reviewed_tasks, deep.rejected_tasks) == (2, 1)
+    assert deep.rejection_rate == 0.5
+    assert deep.rejections_per_review == pytest.approx(1 / 3)
+    assert deep.tokens_per_merged == 100 and deep.wall_s_per_merged is None
+    assert (deep.worker_s_per_merged, deep.turns_per_merged, deep.failed_builds_per_merged) == (10, 1, 1)
+    assert (deep.escalated, deep.total_tokens) == (1, 130)
+
+    assert [(group.key, group.tasks) for group in aggregate(tasks, by=("tag",))] == [
+        ({"tag": "(none)"}, 1), ({"tag": "core"}, 2), ({"tag": "ui"}, 1),
+    ]
+    assert [(group.key, group.tasks) for group in aggregate(tasks, by=("profile", "tag"))] == [
+        ({"profile": "deep", "tag": "core"}, 2),
+        ({"profile": "deep", "tag": "ui"}, 1),
+        ({"profile": "default", "tag": "(none)"}, 1),
+    ]
+    total = totals(tasks)
+    assert total.key == {} and total.tasks == 3 and total.total_tokens == 130
+
+
+def test_malformed_events(tmp_path: Path) -> None:
+    record = make_task(TaskStore(tmp_path), "T1")
+    record.events.append("codex", tokens_in=25, tokens_out="bad", duration_s="bad")
+    record.events.append("codex", profile="deep", tokens_out=float("nan"), duration_s=float("inf"))
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write('garbage\n{"type": "state", "to": "queued"}\n')
+        stream.write('{"type": "state", "to": "queued", "ts": "bad"}\n')
+    record.events.append("state", to="awaiting_human")
+
+    result = task_stats(record)
+    assert result.start_profile == "default"
+    assert (result.codex_turns, result.tokens_billable, result.tokens_out, result.worker_s) == (2, 25, 0, 0)
+    assert result.wall_s is None
+
+
+def test_collect(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    for task_id, state, project, created in [
+        ("old", "merged", "demo", "2026-11-01"),
+        ("boundary", "merged", "demo", "2026-11-02"),
+        ("other", "failed", "other", "2026-11-03"),
+        ("draft", "draft", "demo", "2026-11-04"),
+        ("unreadable", "queued", "demo", "2026-11-05"),
+    ]:
+        record = make_task(store, task_id, state=state, project=project)
+        record.update(created=f"{created}T10:00:00+08:00")
+        if task_id == "unreadable":
+            record.events.path.unlink()
+            record.events.path.mkdir()
+
+    assert [task.id for task in collect(store)] == ["old", "boundary", "other"]
+    assert [task.id for task in collect(store, since=date(2026, 11, 2))] == ["boundary", "other"]
+    assert [task.id for task in collect(store, project="demo", since=date(2026, 11, 2))] == ["boundary"]
+
+
+@pytest.mark.parametrize("by", [(), ("state",), ("tag", "profile"), ("tag", "tag")])
+def test_invalid_grouping(by: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="by"):
+        aggregate([], by=by)

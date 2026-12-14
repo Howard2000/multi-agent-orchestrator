@@ -1,7 +1,7 @@
 """Run a headless planner through a validated JSON contract."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path, PureWindowsPath
@@ -10,7 +10,7 @@ import threading
 
 import yaml
 
-from orch import ops
+from orch import ops, rejections
 from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerConfig, Project
 from orch.pipeline import build_report
 from orch.plan.model import PlanError, load_plan
@@ -61,6 +61,8 @@ class PlannerReview:
     comments: str
     notes: str
     usage: PlannerUsage
+    categories: list[str] = field(default_factory=list)
+    lesson: str = ""
 
 
 def build_args(config: PlannerConfig, resume_session: str | None = None) -> list[str]:
@@ -163,6 +165,14 @@ def validate_review(answer: dict) -> None:
         raise ValueError("comments must be non-empty for changes_requested")
     if verdict == "pass" and not notes.strip():
         raise ValueError("notes must be non-empty for pass")
+    categories = answer.get("categories", [])
+    if not isinstance(categories, list) or not all(isinstance(category, str) for category in categories):
+        raise ValueError("categories must be a list of strings")
+    rejections.normalize_categories(categories)
+    if verdict == "pass" and categories:
+        raise ValueError("categories must be empty for pass")
+    if "lesson" in answer:
+        rejections.normalize_lesson(_string(answer, "lesson"))
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -349,9 +359,18 @@ def build_review_prompt(config: Config, record: TaskRecord, task: str, report: s
         sections.append(f"Planner instructions:\n{rules}")
     sections.append(
         'Reply with only this JSON object: {"verdict": "pass" | "changes_requested", '
-        '"comments": str, "notes": str}. For changes_requested, comments must be non-empty '
+        '"comments": str, "notes": str, "categories": [str], "lesson": str}. '
+        "For changes_requested, comments must be non-empty "
         "and include all requested changes at once. For pass, notes must be non-empty and "
-        "include decisions and reasons, dropped alternatives, and open issues."
+        "include decisions and reasons, dropped alternatives, and open issues. "
+        "Categories must be non-empty for changes_requested and empty for pass. "
+        "For changes_requested, lesson is an optional single-sentence rule (at most 300 characters), "
+        "general enough to prevent the same kind of rejection in future tasks of this project, or \"\". "
+        "Use an empty lesson for pass."
+    )
+    sections.append(
+        "Rejection categories:\n"
+        + "\n".join(f"- {category}: {rejections.CATEGORY_HELP[category]}" for category in rejections.CATEGORIES)
     )
     return "\n\n".join(sections)
 
@@ -402,15 +421,17 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         raise PlannerError(f"{task_id}: {exc}") from exc
 
     log(True, usage, answer["verdict"])
-    return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage)
+    return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
+                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""))
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
                  by: str = "planner", launch: ops.Launch | None = None) -> TaskRecord | ops.Submitted:
     try:
-        validate_review({"verdict": review.verdict, "comments": review.comments, "notes": review.notes})
+        validate_review(asdict(review))
     except ValueError as exc:
         raise PlannerError(f"{task_id}: {exc}", review.usage) from exc
     notes = review.notes if review.notes.strip() else None
     return ops.review(config, store, task_id, verdict=review.verdict,
-                      comments=review.comments, notes=notes, by=by, launch=launch)
+                      comments=review.comments, notes=notes, by=by, launch=launch,
+                      categories=review.categories or None, lesson=review.lesson or None)

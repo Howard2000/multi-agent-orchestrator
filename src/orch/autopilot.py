@@ -525,7 +525,8 @@ class _Loop:
                 review = self.planner.review_task(self.config, self.store, record.id, abort=self.abort)
             self.state.pending_planner = {
                 "cycle": cycle, "usage": asdict(review.usage),
-                "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes),
+                "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes,
+                               categories=review.categories, lesson=review.lesson),
             }
             self.account(review.usage)
         self.checkpoint(spending=review.verdict == "changes_requested")
