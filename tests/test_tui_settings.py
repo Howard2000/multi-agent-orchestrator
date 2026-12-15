@@ -173,14 +173,23 @@ def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.Monke
             await pilot.press("comma")
             assert app.view.mode == "settings" and str(app.query_one("#settings-scope", Static).content) == "Global"
             await section(app, pilot, "Limits")
+            for control in app.query(settings.FieldControl):
+                label = control.query_one(".field-label")
+                value = control.query_one(Input)
+                assert control.region.height == value.region.height == 1
+                assert label.region.y == value.region.y
+                assert not control.query_one(".field-note").display
             field = app.query_one("#field-max-parallel-workers", Input)
+            note = field.parent.parent.query_one(".field-note", Static)
             field.value = "0"
             await pilot.pause()
             assert app.query_one("#settings-save", Button).disabled
             assert "positive integer" in str(app.query_one("#settings-validation", Static).content)
             assert "•" in str(field.parent.query_one(".field-label").content)
+            assert note.display and str(note.content) == "max_parallel_workers requires an integer ≥ 1"
             field.value = "4"
             await pilot.pause()
+            assert not note.display
             field.focus()
             assert not app.query_one("#settings-save", Button).disabled, str(app.query_one("#settings-validation", Static).content)
             await pilot.press("ctrl+s")
@@ -218,7 +227,8 @@ def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.Monke
             sandbox = app.query_one("#field-sandbox", Select)
             sandbox.value = "danger-full-access"
             await pilot.pause()
-            assert "unrestricted" in str(sandbox.parent.query_one(".field-note", Static).content)
+            warning = sandbox.parent.parent.query_one(".field-note", Static)
+            assert warning.display and "unrestricted" in str(warning.content)
             await pilot.press("ctrl+z")
             await pilot.click("#settings-global")
             assert app.project == "" and app.view.mode == "settings"
@@ -273,6 +283,10 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
         async with app.run_test(size=(120, 45)) as pilot:
             await pilot.press("comma")
             await section(app, pilot, "Profiles")
+            await pilot.click("#entry-add")
+            app.screen.query_one("#field-name", Input).value = "cancelled"
+            await pilot.click("#cancel")
+            assert app.query_one("#settings-table", DataTable).row_count == 2
             await pilot.click("#entry-add")
             app.screen.query_one("#field-name", Input).value = "extra"
             app.screen.query_one("#field-model", Input).value = "new-model"
@@ -361,6 +375,13 @@ def test_worker_type_switch_to_antigravity(path: Path) -> None:
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.press("comma")
             await section(app, pilot, "Workers")
+            assert app.query_one("#field-type", Select).region.height == 1
+            preflight = app.query_one("#field-sandbox-preflight", Switch)
+            preflight.focus()
+            await pilot.pause()
+            assert preflight.region.height == 1
+            assert app.query_one("#field-common-args", TextArea).region.height == 4
+            assert app.query_one("#field-home", Input).region.height == 1
             view = app.query_one(SettingsView)
             view.change_worker_type(("codex",), "antigravity")
             await pilot.pause()

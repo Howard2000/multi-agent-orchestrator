@@ -1,6 +1,6 @@
 """Read-only projections of task files, independent of HTTP."""
 
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -15,7 +15,7 @@ from typing import Any
 import psutil
 
 from orch import __version__, autopilot, integration
-from orch.config import Config
+from orch.config import CodexConfig, Config
 from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
@@ -24,7 +24,7 @@ from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
 from orch.states import TERMINAL, State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
-from orch.workers.codex import display_command
+from orch.workers.codex import display_command, session_file
 
 
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -150,8 +150,10 @@ def task_events(store: TaskStore, task_id: str, *, after: int = 0,
     return {"events": events, "next": count}
 
 
-def task_sessions(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
+def task_sessions(store: TaskStore, task_id: str, config: Config | None = None) -> list[dict[str, Any]]:
     sessions: dict[str, dict[str, Any]] = {}
+    workers: dict[str, str] = {}
+    timestamps: defaultdict[str, list[datetime]] = defaultdict(list)
     restarted = False
     for event in task_events(store, task_id, types={"codex", "state"})["events"]:
         if event["type"] == "state":
@@ -171,22 +173,45 @@ def task_sessions(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
             entry["rounds"].append(number)
         if isinstance(profile, str) and profile not in entry["profiles"]:
             entry["profiles"].append(profile)
+        if config is not None:
+            worker, ts = event.get("worker"), event.get("ts")
+            if isinstance(worker, str) and worker:
+                workers.setdefault(session, worker)
+            if isinstance(ts, str):
+                try:
+                    timestamps[session].append(datetime.fromisoformat(ts))
+                except ValueError:
+                    pass
     # A `codex` event is only written when a turn ends; the turn running now is known from
     # meta (its session id is persisted as soon as the worker reports it).
     meta = task_record(store, task_id).meta
     current = meta.get("session")
     running = meta.get("state") in {state.value for state in RUNNING_STATES} and bool(current)
     if running and isinstance(current, str) and current not in sessions:
+        profiles = [meta["profile"]] if isinstance(meta.get("profile"), str) else []
         sessions[current] = {"session": current, "rounds": [], "first_ts": None, "last_ts": None,
-                             "profiles": [], "restarted": restarted}
+                             "profiles": profiles, "restarted": restarted}
     for session, entry in sessions.items():
         entry["running"] = running and session == current
+        first_profile = next(iter(entry["profiles"]), None)
         if entry["running"]:
             if type(meta.get("round")) is int and meta["round"] not in entry["rounds"]:
                 entry["rounds"].append(meta["round"])
             if isinstance(meta.get("profile"), str) and meta["profile"] not in entry["profiles"]:
                 entry["profiles"].append(meta["profile"])
         entry["rounds"].sort()
+        entry["path"] = None
+        if config is not None:
+            profile_config = config.profiles.get(first_profile) if isinstance(first_profile, str) else None
+            worker_config = config.workers.get(workers.get(session, profile_config.worker if profile_config else "codex"))
+            if isinstance(worker_config, CodexConfig):
+                try:
+                    home = worker_config.codex_home().absolute()
+                except (OSError, RuntimeError):
+                    continue
+                path = session_file(home, session, timestamps[session])
+                if path is not None:
+                    entry["path"] = str(path)
     return list(sessions.values())
 
 

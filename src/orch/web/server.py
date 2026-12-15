@@ -305,7 +305,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                     types = set(query["types"][0].split(",")) if "types" in query else None
                     self.respond(200, api.task_events(store, task_id, after=after, types=types))
                 elif parts[3:] == ["sessions"]:
-                    self.respond(200, api.task_sessions(store, task_id))
+                    self.respond(200, api.task_sessions(store, task_id, config))
                 elif parts[3:] == ["diff"]:
                     self.respond(200, api.task_diff(config, store, task_id, stat=query.get("stat") == ["1"]), "text/plain; charset=utf-8")
                 elif len(parts) == 6 and parts[3] == "files":

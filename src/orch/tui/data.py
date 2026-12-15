@@ -114,7 +114,7 @@ class LocalBackend:
         return api.slots(self.config, self.store)
 
     def task_sessions(self, task_id: str) -> list[Row]:
-        return api.task_sessions(self.store, task_id)
+        return api.task_sessions(self.store, task_id, self.config)
 
     def server(self) -> Row | None:
         return None

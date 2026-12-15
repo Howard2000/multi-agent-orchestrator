@@ -185,6 +185,21 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
         assert "\n" not in overview_phases(config, task, detail)[0].plain
 
 
+def test_overview_session_path(config: Config) -> None:
+    task = {"id": "T-1", "state": "coding"}
+    path = r"C:\Users\me\.codex\sessions\2026\12\15\rollout-2026-12-15T10-02-11-0199a3c4-session.jsonl"
+    session = {"session": "0199a3c4-session", "rounds": [1, 2, 3], "profiles": ["quick"],
+               "restarted": False, "running": True, "path": path}
+    detail = {"meta": {"title": "Example", "project": "demo"}, "events": [],
+              "depends_on": [], "sessions": [session]}
+    lines = overview(config, task, detail, []).splitlines()
+    expected = ["Sessions", "  0199a3c4 · r1–r3 · quick · running"]
+    assert lines[lines.index("Sessions"):] == [*expected, f"    {path}"]
+    session["path"] = None
+    lines = overview(config, task, detail, []).splitlines()
+    assert lines[lines.index("Sessions"):] == expected
+
+
 def test_filter_and_sort() -> None:
     rows = [dict(id=id_, state=state, title=title, created="2026-01-0" + created,
                  updated="2026-02-0" + updated) for id_, state, title, created, updated in [
