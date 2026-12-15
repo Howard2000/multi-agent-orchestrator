@@ -6,10 +6,66 @@ from datetime import datetime
 import json
 import re
 
+from textual.content import Content
+
+from orch.config import Config
 from orch.states import State
 from orch.tui.data import Row
 from orch.tui.view import light
 from orch.workers.codex import display_command  # re-exported for the TUI pages
+
+
+PHASE_INDEX = {"preparing": 0, "coding": 1, "fixing": 1, "building": 2, "testing": 3,
+               "auto_review": 4, "awaiting_review": 4, "review_passed": 5, "awaiting_human": 5, "approved": 5}
+
+
+def overview_phases(config: Config, task: Row, detail: Row | None) -> tuple[Content, Content]:
+    state = task["state"]
+    meta = detail["meta"] if detail else {}
+    number = task.get("round", meta.get("round"))
+    heading = f" {state}"
+    if number:
+        heading += f" · round {number}"
+    fixes = 0
+    if detail and number and number == meta.get("round"):
+        fixes = sum(event["type"] == "state" and event.get("to") == "fixing" and event.get("round") == number
+                    for event in detail["events"])
+        fixes = max(fixes, meta.get("fix_rounds", 0))
+    if state == "fixing":
+        fixes = max(1, fixes)
+    fix = f"fix {fixes}/{config.limits.max_fix_rounds}"
+    if fixes:
+        heading += f" · {fix}"
+    current = PHASE_INDEX.get(state)
+    if current is None:
+        return Content(heading), Content(heading)
+
+    project = config.projects.get(task["project"])
+    verify = meta.get("validation_mode") == "agent+verify" or (project and project.validation == "agent+verify")
+    phases = ("prepare", "code", "verify" if verify else "build", "test", "review")
+    ascii_mode = config.tui.glyphs == "ascii"
+    done, active, future, skipped = ("v", "*", "o", "-") if ascii_mode else ("✓", "●", "○", "–")
+    separator = Content(" -- " if ascii_mode else " ── ")
+
+    def render(bright: bool) -> Content:
+        parts = []
+        for index, label in enumerate(phases):
+            suffix = ""
+            if index == 2 and project and not project.build and current != index:
+                mark, style = skipped, "dim"
+            elif index < current:
+                mark, style = done, "dim green"
+            elif index == current:
+                color = "orange" if state == "fixing" else "green"
+                mark, style = active, ("bold " if bright else "dim ") + color
+                if state == "fixing":
+                    suffix = f" ({fix})"
+            else:
+                mark, style = future, "dim"
+            parts.append(Content.assemble(label + " ", (mark, style), suffix))
+        return Content.assemble(heading + "\n", separator.join(parts))
+
+    return render(True), render(False)
 
 
 @dataclass

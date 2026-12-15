@@ -10,10 +10,10 @@ from textual.widgets import DataTable, Static
 
 from orch.tui.data import Row
 from orch.tui.pages import human_duration, local_time
-from orch.tui.view import light, light_group
+from orch.tui.view import Lights, StatusTable
 
 
-COLUMNS = ("", "Task", "Project", "Phase", "Round", "Model / Effort", "Session", "Elapsed", "Tokens", "RSS")
+COLUMNS = ("Task", "Project", "Phase", "Round", "Model / Effort", "Session", "Elapsed", "Tokens", "RSS")
 
 
 def _full(slots: Row) -> bool:
@@ -93,12 +93,12 @@ class AgentsView(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(id="agent-slots", markup=False)
-        yield DataTable(id="agents", cursor_type="row", show_row_labels=False, cell_padding=0)
+        yield StatusTable("agents", cell_padding=0)
         with VerticalScroll(id="agent-info"):
             yield Static(id="agent-detail", markup=False)
 
     def on_mount(self) -> None:
-        self.table = self.query_one("#agents", DataTable)
+        self.table = self.query_one("#agents", StatusTable)
 
     @property
     def selected(self) -> Row | None:
@@ -106,7 +106,7 @@ class AgentsView(Vertical):
         return self.rows[index] if 0 <= index < len(self.rows) else None
 
     def update_rows(self, rows: list[Row], slots: Row, project: str, waiting: list[Row],
-                    frame: int, animation: bool, width: int) -> None:
+                    lights: Lights, width: int) -> None:
         selected = self.selected
         old_ids = [row["task"] for row in self.rows]
         ids = [row["task"] for row in rows]
@@ -129,33 +129,33 @@ class AgentsView(Vertical):
             self.query_one("#agent-detail", Static).update("\n".join(lines))
             return
         top.update(" · ".join((usage, *project_usage, f"waiting {waiting_count}")))
-        self._table_rows(ids, old_ids, selected, frame, animation, width)
+        self._table_rows(ids, old_ids, selected, lights, width)
         self._details()
 
     def _table_rows(self, ids: list[str], old_ids: list[str], selected: Row | None,
-                    frame: int, animation: bool, width: int) -> None:
+                    lights: Lights, width: int) -> None:
         table = self.table
         cells = []
         for agent in self.rows:
-            symbol, style = light(agent, frame, animation)
             worker = agent.get("worker")
             cycle, budget = agent["tokens_cycle"], agent["budget"]
             model = f"{agent['model']} / {agent['effort']}" if agent.get("model") else "—"
             until = agent.get("quota_until")
             phase = _quota_reason(until) if until else agent["state"]
             cells.append([
-                Content.styled(symbol, style), Content(agent["task"]), Content(agent["project"]),
+                Content(agent["task"]), Content(agent["project"]),
                 Content(phase), Content(f"r{agent['round']}"), Content(model),
                 Content((agent.get("session") or "—")[:8]), Content(human_duration((worker or agent)["elapsed_s"])),
                 Content.styled(f"{cycle}/{budget}", "red" if cycle > budget else ""), Content(_rss(worker or {})),
             ])
         widths = [max(len(name), *(row[index].cell_length for row in cells)) + 1
                   for index, name in enumerate(COLUMNS)]
-        activity_width = max(8, width - sum(widths))
+        activity_width = max(8, width - 2 - sum(widths))
         widths.append(activity_width)
         rebuild = ids != old_ids or widths != self.widths
         if rebuild:
             table.clear(columns=True)
+            table.add_status_columns()
             for index, (name, width) in enumerate(zip((*COLUMNS, "Activity"), widths)):
                 table.add_column(name, key=str(index), width=width)
             self.widths = widths
@@ -163,10 +163,12 @@ class AgentsView(Vertical):
             activity = agent.get("last_activity") or {}
             row.append(Content(activity.get("summary", "—")).truncate(activity_width, ellipsis=True))
             if rebuild:
-                table.add_row(*row, key=agent["task"])
+                table.add_row(table.bar(table.row_count), lights.cell(agent), *row, key=agent["task"])
             else:
+                table.update_light(agent["task"], lights.cell(agent))
                 for index, cell in enumerate(row):
-                    table.update_cell(agent["task"], str(index), cell)
+                    if not cell.is_same(table.get_cell(agent["task"], str(index))):
+                        table.update_cell(agent["task"], str(index), cell)
         if rebuild and selected and selected["task"] in ids:
             table.move_cursor(row=ids.index(selected["task"]))
 
@@ -187,10 +189,6 @@ class AgentsView(Vertical):
                 lines.extend(("", "Waiting tasks", *self.waiting_lines))
             self.query_one("#agent-detail", Static).update("\n".join(lines))
 
-    def update_lights(self, frame: int, animation: bool = True) -> None:
-        if not self.table.is_attached:
-            return
+    def update_lights(self, lights: Lights) -> None:
         for agent in self.rows:
-            if light_group(agent) == "running":
-                symbol, style = light(agent, frame, animation)
-                self.table.update_cell(agent["task"], "0", Content.styled(symbol, style))
+            self.table.update_light(agent["task"], lights.cell(agent))

@@ -11,7 +11,7 @@ from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
 from orch.store import StoreError, TaskStore
 from orch.tui.data import Row
 from orch.tui.dialogs import Dialog
-from orch.tui.view import light, spinner_frame
+from orch.tui.view import Lights, StatusTable, light
 from orch.web import api
 
 
@@ -19,20 +19,24 @@ def _status(run: Row) -> str:
     return "dead" if run.get("dead") and run["status"] in {"running", "stopping"} else run["status"]
 
 
-def _signal(run: Row, frame: int, animation: bool) -> Content:
+def _signal(run: Row, lights: Lights, tasks: dict[str, Row]) -> Content:
     status = _status(run)
     if status in {"running", "stopping"}:
-        return Content.styled(spinner_frame(frame, animation), "green")
+        current = tasks.get(run.get("current_task") or "")
+        return lights.cell(current or {"state": "preparing"})
+    if status == "dead":
+        return lights.cell({"state": "preparing", "driver_dead": True})
     if status in {"completed", "accepted"}:
-        return Content.styled("✓", "dim green" if status == "accepted" else "green")
+        symbol = "v" if lights.glyphs == "ascii" else "✓"
+        return Content.styled(symbol, "dim green" if status == "accepted" else "green")
     if status in {"planned", "closed"}:
-        return Content.styled("○", "dim")
+        return Content.styled("o" if lights.glyphs == "ascii" else "○", "dim")
     reason = (run.get("stop_reason") or "").partition(":")[0]
     if status == "stopped" and reason in {"budget", "task_over_budget", "blocked", "review_rounds",
                                           "integration_conflict", "awaiting_review", "awaiting_human",
                                           "stop_requested", "interrupted", "foreign_state"}:
-        return Content.styled("◆", "yellow")
-    return Content.styled("✕", "red")
+        return lights.cell({"state": "awaiting_human"})
+    return lights.cell({"state": "failed"})
 
 
 def _amount(value: int | float) -> str:
@@ -73,16 +77,17 @@ class AutopilotView(Horizontal):
     def __init__(self) -> None:
         super().__init__(id="autopilot-view")
         self.rows: list[Row] = []
+        self.tasks: dict[str, Row] = {}
         self.busy_projects: set[str] = set()
 
     def compose(self) -> ComposeResult:
-        yield DataTable(id="autopilot-runs", cursor_type="row", show_row_labels=False)
+        yield StatusTable("autopilot-runs")
         with VerticalScroll(id="run-scroll"):
             yield Static("No milestone selected", id="run-detail", markup=False)
 
     def on_mount(self) -> None:
-        self.table = self.query_one(DataTable)
-        self.table.add_column("", key="light", width=1)
+        self.table = self.query_one(StatusTable)
+        self.table.add_status_columns()
         self.table.add_columns("Project", "Milestone", "Status", "Merged / total", "Updated")
 
     @property
@@ -104,10 +109,12 @@ class AutopilotView(Horizontal):
             actions["run_accept"] = "a Accept"
         return actions
 
-    def set_runs(self, runs: list[Row], project: str, frame: int, animation: bool) -> None:
+    def set_runs(self, runs: list[Row], project: str, lights: Lights, tasks: list[Row]) -> None:
+        self.tasks = {task["id"]: task for task in tasks}
         self.busy_projects = {r["project"] for r in runs if _status(r) in {"running", "stopping"}}
         rows = [r for r in runs if not project or r["project"] == project]
         if rows == self.rows:
+            self.update_lights(lights)
             return
         previous = self.selected
         self.table.clear()
@@ -116,16 +123,15 @@ class AutopilotView(Horizontal):
             key = row["project"], row["milestone"]
             total = len(row.get("plan_items", []))
             count = row.get("merged_count", row.get("counters", {}).get("tasks_merged", 0))
-            self.table.add_row(_signal(row, frame, animation), *map(Content, key), _status(row),
-                               f"{count}/{total}", row.get("updated", "—"), key=str(index))
+            self.table.add_row(self.table.bar(index), _signal(row, lights, self.tasks), *map(Content, key),
+                               _status(row), f"{count}/{total}", row.get("updated", "—"), key=str(index))
             if previous and key == (previous["project"], previous["milestone"]):
                 self.table.move_cursor(row=index)
         self.show_detail()
 
-    def update_lights(self, frame: int, animation: bool) -> None:
+    def update_lights(self, lights: Lights) -> None:
         for index, row in enumerate(self.rows):
-            if _status(row) in {"running", "stopping"}:
-                self.table.update_cell(str(index), "light", _signal(row, frame, animation))
+            self.table.update_light(str(index), _signal(row, lights, self.tasks))
 
     @on(DataTable.RowHighlighted, "#autopilot-runs")
     def show_detail(self) -> None:
@@ -145,7 +151,7 @@ class AutopilotView(Horizontal):
             lines.append(Content.styled(f"\n\nWarning: {error}", "yellow"))
         lines.append(Content("\n\nMilestone items"))
         for item in run.get("plan_items", []):
-            symbol, style = light(item)
+            symbol, style = light(item, animation=False, glyphs=self.table.glyphs)
             lines.append(Content.assemble("\n", (symbol, style), f" {item['id']}  {item['state']}  {item['title']}"))
         lines.append(Content("\n\nRecent events"))
         for event in run.get("events", [])[-20:]:

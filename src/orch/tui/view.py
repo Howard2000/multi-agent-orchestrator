@@ -6,7 +6,12 @@ from itertools import groupby
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import time
 from typing import Any, Literal
+
+from textual.content import Content
+from textual.coordinate import Coordinate
+from textual.widgets import DataTable
 
 from orch.attention import light_group, needs_me
 from orch.config import Config
@@ -15,38 +20,108 @@ from orch.states import State
 from orch.tui.data import Row
 
 
-SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # "dots"; also the default for running states
-# One animation per running phase so a glance tells where a task is.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPINNERS = {
-    State.PREPARING: SPINNER,             # dots
-    State.CODING: "⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓",           # dots3
-    State.BUILDING: "⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀",        # fill
-    State.TESTING: "⠁⠂⠄⡀⢀⠠⠐⠈",             # bounce
-    State.FIXING: "⣾⣽⣻⢿⡿⣟⣯⣷",              # dots2
+    "preparing": ("⡀", "⢀"),
+    "coding": ("⣄", "⣠"),
+    "building": ("⣦", "⣴"),
+    "testing": ("⣷", "⣾"),
+    "fixing": ("⣄", "⣠"),
 }
+ASCII_SPINNER = "|/-\\"
+ASCII_LIGHTS = {"needs me": "!", "waiting": ".", "quota": "~", "recovering": "?", "failed": "x",
+                "merged": "v", "approved": "+", "draft": "o", "abandoned": "-"}
+BLUES = ("#285ab8", "#397adc", "#509cff", "#80bfff", "#509cff", "#397adc")
 SORTS = ("attention", "id", "updated", "created")
 GROUPS = ("needs me", "running", "waiting", "failed", "draft", "approved", "done")
 Mode = Literal["tasks", "gantt", "agents", "autopilot", "settings"]
 LIGHTS = {
-    "needs me": ("◆", "yellow"), "failed": ("✕", "red"), "running": ("●", "green"),
+    "needs me": ("◆", "bold yellow"), "failed": ("✕", "red"), "running": ("⣿", "green"),
     "waiting": ("◐", "blue"), "draft": ("○", "grey50"), "merged": ("✓", "dim green"),
     "approved": ("◇", "cyan"), "abandoned": ("–", "dim grey50"),
+    "quota": ("⧗", "blue"), "recovering": ("◜", "orange"),
 }
 
 
-def spinner_frame(frame: int, animation: bool = True, state: str | None = None) -> str:
-    if not animation:
-        return LIGHTS["running"][0]
-    frames = next((v for k, v in SPINNERS.items() if k.value == state), SPINNER) if state is not None else SPINNER
-    return frames[frame % len(frames)]
+def spinner_frame(frame: int, animation: bool = True, state: str = "", glyphs: str = "unicode") -> str:
+    frames = ASCII_SPINNER if glyphs == "ascii" else SPINNERS.get(state, LIGHTS["running"][0])
+    return frames[frame % len(frames) if animation else 0]
 
 
-def light(task: Row, frame: int = 0, animation: bool = True) -> tuple[str, str]:
-    if task["state"] == "planned":
-        return LIGHTS["draft"]
-    group = light_group(task)
+def light(task: Row, frame: int = 0, animation: bool = True, glyphs: str = "unicode",
+          *, now: float | None = None) -> tuple[str, str]:
+    state = task["state"]
+    group = "draft" if state == "planned" else light_group(task)
+    if group == "failed" and state != State.FAILED:
+        group = "recovering"
+    elif task.get("quota_until") and group in {"waiting", "running", "needs me"}:
+        group = "quota"
+    if group == "running":
+        return spinner_frame(frame, animation, state, glyphs), "orange" if state == State.FIXING else "green"
     symbol, style = LIGHTS[group]
-    return (spinner_frame(frame, animation, task["state"]) if group == "running" else symbol), style
+    if animation:
+        if group == "recovering":
+            symbol = "◜◝◞◟"[frame % 4]
+        elif group in {"needs me", "waiting"}:
+            clock = time.monotonic() if now is None else now
+            if group == "waiting":
+                style = BLUES[int(clock * 3) % len(BLUES)]
+            elif int(clock * 2) % 2:
+                style = "dim yellow"
+    return (ASCII_LIGHTS[group] if glyphs == "ascii" else symbol), style
+
+
+@dataclass(frozen=True)
+class Lights:
+    frame: int
+    animation: bool
+    glyphs: str
+    now: float = field(default_factory=lambda: time.monotonic())
+
+    def cell(self, task: Row) -> Content:
+        return Content.styled(*light(task, self.frame, self.animation, self.glyphs, now=self.now))
+
+
+class StatusTable(DataTable):
+    DEFAULT_CSS = """
+    StatusTable > .datatable--cursor, StatusTable:focus > .datatable--cursor {
+        background: transparent; color: $foreground; text-style: bold;
+    }
+    StatusTable > .datatable--hover { background: transparent; }
+    """
+
+    def __init__(self, id: str, *, show_header: bool = True, cell_padding: int = 1) -> None:
+        super().__init__(id=id, cursor_type="row", show_header=show_header, show_row_labels=False,
+                         cell_padding=cell_padding, cursor_foreground_priority="renderable")
+        self.glyphs = "unicode"
+
+    def add_status_columns(self) -> None:
+        self.add_column("", key="bar", width=1)
+        self.add_column("", key="light", width=1)
+
+    def bar(self, index: int) -> Content:
+        if index != self.cursor_row:
+            return Content(" ")
+        return Content.styled(">" if self.glyphs == "ascii" else "▌", "$accent" if self.has_focus else "dim $accent")
+
+    def _refresh_bar(self, index: int) -> None:
+        if 0 <= index < self.row_count:
+            self.update_cell_at(Coordinate(index, 0), self.bar(index))
+
+    def watch_cursor_coordinate(self, old: Coordinate, new: Coordinate) -> None:
+        super().watch_cursor_coordinate(old, new)
+        if old.row != new.row:
+            self._refresh_bar(old.row)
+            self._refresh_bar(new.row)
+
+    def watch_has_focus(self, has_focus: bool) -> None:
+        super().watch_has_focus(has_focus)
+        if self.is_mounted:
+            self._refresh_bar(self.cursor_row)
+
+    def update_light(self, key: str, cell: Content) -> None:
+        if not cell.is_same(self.get_cell(key, "light")):
+            self.update_cell(key, "light", cell)
 
 
 @dataclass
@@ -164,7 +239,6 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
         f"Project   {meta['project']}",
         f"Branch    {meta.get('branch') or '—'} → {base}",
         f"Profile   {meta.get('profile') or '—'}" + (f" ({profile.model} / {profile.effort})" if profile else ""),
-        f"Round     {meta['round']}",
         f"Reviews   {len(reviews)} · last verdict {verdict}",
         f"Tokens    {total} total · {total - meta.get('budget_base', 0)} / {budget} this cycle",
         f"Depends on   {deps or '—'}", "",

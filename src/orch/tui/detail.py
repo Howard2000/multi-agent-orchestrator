@@ -11,10 +11,12 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Button, DataTable, Label, Markdown, OptionList, SelectionList, Static, Tab, Tabs
 
+from orch.config import Config
 from orch.tui.data import LocalBackend, Row
 from orch.tui.dialogs import Dialog
 from orch.tui.pages import (DiffFile, diff_segments, filtered_events, full_event, human_duration, local_time,
-                            log_rows, parse_diff, report_names, summary, timeline_rows)
+                            log_rows, overview_phases, parse_diff, report_names, summary, timeline_rows)
+from orch.tui.view import Lights, light_group
 
 
 class TypesDialog(Dialog):
@@ -76,6 +78,7 @@ class TaskPages(Vertical):
     DEFAULT_CSS = """
     #files { height: auto; max-height: 35%; }
     #page-scroll { height: 1fr; }
+    #overview-strip { height: auto; padding: 0 2; }
     #page-text { height: auto; padding: 0 1; }
     #events { height: 1fr; }
     #page-title { height: auto; text-style: bold; }
@@ -92,6 +95,7 @@ class TaskPages(Vertical):
         self.event_count = 0
         self.final = ""
         self.backend: LocalBackend | None = None
+        self.phases: tuple[Content, Content] | None = None
 
     def compose(self) -> ComposeResult:
         yield PageTabs(*(Tab(name, id="page-" + name.lower())
@@ -99,17 +103,33 @@ class TaskPages(Vertical):
         yield Static(id="page-title", markup=False)
         yield FileList(id="files", markup=False)
         yield DataTable(id="events", cursor_type="row")
+        yield Static(id="overview-strip", markup=False)
         with VerticalScroll(id="page-scroll"):
             yield Static(id="overview", markup=False)
             yield Static(id="page-text", markup=False)
             yield Markdown(id="report-markdown", open_links=False)
 
     def on_mount(self) -> None:
+        self.strip = self.query_one("#overview-strip", Static)
         # Explicit widths: auto-width columns keep their header's width, truncating
         # "codex_event" to "code" and summaries to eight characters.
         table = self.query_one("#events", DataTable)
         for name, width in (("Line", 5), ("Time", 8), ("Type", 11), ("Round", 5), ("Summary", 100)):
             table.add_column(name, width=width)
+
+    def set_strip(self, task: Row | None, detail: Row | None, config: Config) -> None:
+        self.strip.display = task is not None
+        self.phases = overview_phases(config, task, detail) if task else None
+
+    def update_light(self, task: Row, cell: Content, lights: Lights) -> None:
+        if not self.phases:
+            return
+        timed = task["state"] == "auto_review" or light_group(task) == "needs me"
+        pulse = int(lights.now * 2) if timed else lights.frame
+        value = Content.assemble(cell, self.phases[pulse % 2 if lights.animation else 0])
+        previous = self.strip.content
+        if not isinstance(previous, Content) or not value.is_same(previous):
+            self.strip.update(value, layout=not isinstance(previous, Content) or previous.plain[1:] != value.plain[1:])
 
     def set_page(self, page: str, task_id: str, detail: Row | None, backend: LocalBackend,
                  overview: Content | str, refresh: bool) -> None:

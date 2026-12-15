@@ -254,6 +254,11 @@ class Project:
 
 
 @dataclass
+class TuiConfig:
+    glyphs: str = "unicode"
+
+
+@dataclass
 class Config:
     path: Path
     server: ServerConfig
@@ -265,6 +270,7 @@ class Config:
     projects: dict[str, Project]
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
+    tui: TuiConfig = field(default_factory=TuiConfig)
 
     @property
     def codex(self) -> WorkerConfig:
@@ -406,7 +412,7 @@ def parse_config(data: dict, source: Path) -> Config:
     source = Path(source).expanduser()
     root = _Reader(data, source)
     root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set",
-                         "routing", "limits", "projects", "planner", "autopilot"})
+                         "routing", "limits", "projects", "planner", "autopilot", "tui"})
     if type(data.get("version")) is not int or data["version"] != 1:
         root.fail("version", "must be 1")
 
@@ -418,6 +424,9 @@ def parse_config(data: dict, source: Path) -> Config:
             s.fail("notify", f"contains an unknown notification kind {kind!r}")
     server = ServerConfig(s.string("host", "127.0.0.1"), s.integer("port", 8765),
                           s.path("data_dir", "~/.orch"), tray=s.boolean("tray", True), notify=notify)
+    ui = root.section("tui")
+    ui.reject_unknown({"glyphs"})
+    tui = TuiConfig(ui.choice("glyphs", ("unicode", "ascii"), "unicode"))
     auto = root.section("autopilot")
     auto_defaults = AutopilotConfig()
     auto.reject_unknown(set(vars(auto_defaults)))
@@ -636,7 +645,8 @@ def parse_config(data: dict, source: Path) -> Config:
                 or any(not part or part.startswith(".") or part.endswith(".lock")
                        for part in branch.split("/"))):
             item.fail("branch_name", f"renders an invalid Git branch name: {branch!r}")
-    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects, planner, autopilot)
+    return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects,
+                  planner, autopilot, tui)
 
 
 def resolve_profile(config: Config, tags: list[str], explicit: str | None = None) -> Profile:
