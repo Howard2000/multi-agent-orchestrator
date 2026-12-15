@@ -99,6 +99,18 @@ class CodexConfig:
     quota_patterns: list[str] = field(default_factory=list)
     quota_builtin_patterns: bool = True
     quota_after: int = 2
+    home: Path | None = None
+
+    def codex_home(self) -> Path:
+        """Resolve the session directory root for display.
+
+        Set home when a wrapper script sets CODEX_HOME internally, where orch cannot see it.
+        """
+        if self.home is not None:
+            return self.home
+        worker_home = next((value for key, value in self.env.items()
+                            if key.casefold() == "codex_home"), None)
+        return Path(worker_home or os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
 
 
 @dataclass
@@ -360,13 +372,13 @@ class _Reader:
                 self.fail(f"{key}[{index}]", f"has an invalid regex: {exc}")
         return patterns
 
-    def path(self, key: str, default: str | None = None, *, wrapper: bool = False) -> Path:
+    def path(self, key: str, default: str | None = None, *, wrapper: bool = False, expand: bool = False) -> Path:
         try:
             text = self.string(key, default)
-            if wrapper:
-                text = expand_env(text, source=self.source, field=f"{self.prefix}.{key}")
-                if not any(char in text for char in ("/", "\\")) and not text.startswith("~"):
-                    return Path(text)
+            if wrapper or expand:
+                text = expand_env(text, source=self.source, field=".".join(filter(None, (self.prefix, key))))
+            if wrapper and not any(char in text for char in ("/", "\\")) and not text.startswith("~"):
+                return Path(text)
             value = Path(text).expanduser()
             return value if value.is_absolute() else self.source.resolve().parent / value
         except (ValueError, RuntimeError, OSError) as exc:
@@ -485,13 +497,14 @@ def parse_config(data: dict, source: Path) -> Config:
                                            "unavailable_patterns", "unavailable_after",
                                            "quota_patterns", "quota_builtin_patterns", "quota_after",
                                            "sandbox_preflight", "sandbox_preflight_cmd",
-                                           "sandbox_repair_hint", "sandbox_error_patterns"})
+                                           "sandbox_repair_hint", "sandbox_error_patterns", "home"})
             command = c.strings("sandbox_preflight_cmd") if "sandbox_preflight_cmd" in c.data else ["whoami"]
             if not command or not command[0].strip():
                 c.fail("sandbox_preflight_cmd", "must start with a nonempty command")
             hint = c.data.get("sandbox_repair_hint")
             if hint is not None and not isinstance(hint, str):
                 c.fail("sandbox_repair_hint", "must be a string or null")
+            home_reader = _Reader(c.data, c.source, "workers.codex") if legacy else c
             workers[name] = CodexConfig(
                 c.path("wrapper", wrapper=True), c.strings("common_args"),
                 c.boolean("prompt_via_stdin", True), c.string("encoding", "utf-8"), name,
@@ -504,6 +517,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 sandbox_repair_hint=hint,
                 sandbox_error_patterns=c.regexes("sandbox_error_patterns", _DEFAULT_SANDBOX_ERROR_PATTERNS),
                 env=environment,
+                home=home_reader.path("home", expand=True) if "home" in c.data else None,
             )
         elif kind == "antigravity":
             c.reject_unknown(common_keys | {"executable", "mode", "sandbox",

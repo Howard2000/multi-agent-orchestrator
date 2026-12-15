@@ -20,7 +20,7 @@ import pytest
 
 from orch import integration
 from orch.events import EventLog
-from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.config import ClaudeCodeConfig, CodexConfig, Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
 from orch.proc import command_digest
 from orch.quota import block_worker
@@ -430,14 +430,14 @@ def test_task_sessions(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     third = record.events.append("codex", round=3, session="first", profile="deep")
     record.events.append("codex", round=3, session="first", profile="deep")
     original = {"session": "first", "rounds": [1, 2, 3], "first_ts": first["ts"], "last_ts": third["ts"],
-                "profiles": ["quick", "deep"], "restarted": False, "running": False}
+                "profiles": ["quick", "deep"], "restarted": False, "running": False, "path": None}
     assert api.task_sessions(store, record.id) == [original]
     record.events.append("state", round=3, restart=True)
     record.events.append("codex", round=4, session=None, profile="quick")
     restarted = record.events.append("codex", round=5, session="second", profile="quick")
     assert api.task_sessions(store, record.id) == [original, {
         "session": "second", "rounds": [5], "first_ts": restarted["ts"], "last_ts": restarted["ts"],
-        "profiles": ["quick"], "restarted": True, "running": False}]
+        "profiles": ["quick"], "restarted": True, "running": False, "path": None}]
 
 
 def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
@@ -448,10 +448,53 @@ def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
     record.update(state=State.CODING.value, round=1, session="live-session", profile="default")
     assert api.task_sessions(store, record.id) == [{
         "session": "live-session", "rounds": [1], "first_ts": None, "last_ts": None,
-        "profiles": ["default"], "restarted": False, "running": True}]
+        "profiles": ["default"], "restarted": False, "running": True, "path": None}]
     record.events.append("codex", round=1, session="live-session", profile="default")
     record.update(state=State.AWAITING_REVIEW.value)
     assert [s["running"] for s in api.task_sessions(store, record.id)] == [False]
+
+
+def rollout_file(home: Path, session: str, start: datetime) -> Path:
+    directory = home / "sessions" / f"{start:%Y/%m/%d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"rollout-{start:%Y-%m-%dT%H-%M-%S}-{session}.jsonl"
+    path.touch()
+    return path
+
+
+@pytest.mark.parametrize(("event_worker", "profile", "expected_worker"), [
+    ("alternate", "default", "alternate"), (None, "quick", "alternate"), (None, "unknown", "codex"),
+    ("claude", "default", None),
+])
+def test_task_sessions_rollout_path(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                    event_worker: str | None, profile: str, expected_worker: str | None) -> None:
+    for name in ("codex", "alternate"):
+        config.workers[name] = CodexConfig(Path("codex"), [], name=name, home=tmp_path / name)
+    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [], env={"CODEX_HOME": str(tmp_path / "codex")})
+    config.profiles["default"] = Profile("default", "fake", "low")
+    config.profiles["quick"] = Profile("quick", "fake", "low", worker="alternate")
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    start = datetime(2026, 12, 15, 10, 2, 11).astimezone()
+    monkeypatch.setattr("orch.events.now_iso", lambda: "invalid timestamp")
+    worker = {"worker": event_worker} if event_worker else {}
+    record.events.append("codex", round=1, session="session-id", profile=profile, **worker)
+    monkeypatch.setattr("orch.events.now_iso", start.isoformat)
+    record.events.append("codex", round=2, session="session-id", profile="default")
+    assert api.task_sessions(store, record.id, config)[0]["path"] is None
+    paths = {name: rollout_file(tmp_path / name, "session-id", start) for name in ("codex", "alternate")}
+    assert api.task_sessions(store, record.id, config)[0]["path"] == (str(paths[expected_worker]) if expected_worker else None)
+    assert api.task_sessions(store, record.id, config=None)[0]["path"] is None
+
+
+def test_task_sessions_running_rollout_path(config: Config, tmp_path: Path) -> None:
+    config.workers["alternate"] = CodexConfig(Path("codex"), [], name="alternate", home=tmp_path)
+    config.profiles["default"] = Profile("default", "fake", "low", worker="alternate")
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(state=State.CODING.value, session="live-session")
+    path = rollout_file(tmp_path, "live-session", datetime.now())
+    assert api.task_sessions(store, record.id, config)[0]["path"] == str(path)
 
 
 def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> None:
@@ -460,12 +503,16 @@ def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> Non
     assert api._activity_summary(event) == '$ rg -n "x" src'
 
 
-def test_agents_slots_and_sessions_routes(config: Config) -> None:
+def test_agents_slots_and_sessions_routes(config: Config, tmp_path: Path) -> None:
     store = TaskStore(config.server.data_dir)
     record = create_task(store)
     record.transition(State.QUEUED)
     record.events.append("codex", round=1, session="session-id", profile="default")
     config.profiles["default"] = Profile("default", "fake", "low")
+    config.workers["codex"] = CodexConfig(Path("codex"), [], home=tmp_path)
+    path = rollout_file(tmp_path, "session-id", datetime.now())
+    sessions = api.task_sessions(store, record.id, config)
+    assert sessions[0]["path"] == str(path)
     until = datetime.now().astimezone() + timedelta(hours=1)
     block_worker(config.server.data_dir, "codex", until, "rate limited", record.id)
     with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
@@ -475,7 +522,7 @@ def test_agents_slots_and_sessions_routes(config: Config) -> None:
         try:
             for prefix in ("/api/v1", "/api"):
                 for route, expected in [("/agents", []), ("/autopilot", []), ("/slots", api.slots(config, store)),
-                                        (f"/tasks/{record.id}/sessions", api.task_sessions(store, record.id))]:
+                                        (f"/tasks/{record.id}/sessions", sessions)]:
                     conn.request("GET", prefix + route)
                     response = conn.getresponse()
                     assert response.status == 200 and json.loads(response.read()) == expected

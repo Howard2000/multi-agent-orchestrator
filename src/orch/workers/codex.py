@@ -1,9 +1,9 @@
 """Invoke Codex workers and normalize their version-dependent JSONL events."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from codecs import getincrementaldecoder
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 import json
 import tempfile
 from pathlib import Path
@@ -23,6 +23,48 @@ class CodexError(Exception):
 
 
 CodexTurn = WorkerTurn
+
+
+_SESSION_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z-]*")
+_session_files: dict[tuple[Path, str], Path] = {}
+_session_files_lock = threading.Lock()
+
+
+def session_file(home: Path, session: str, around: Iterable[datetime]) -> Path | None:
+    """Find a Codex rollout near the local dates of its session events."""
+    if _SESSION_ID.fullmatch(session) is None:
+        return None
+    key = home, session
+    with _session_files_lock:
+        cached = _session_files.get(key)
+        if cached is not None:
+            try:
+                if cached.is_file():
+                    return cached
+            except OSError:
+                pass
+            del _session_files[key]
+
+    try:
+        days = [(ts.astimezone().date() if ts.tzinfo is not None else ts.date()).toordinal() for ts in around]
+    except (OSError, OverflowError, ValueError):
+        return None
+    if not days:
+        days = [date.today().toordinal()]
+    last = min(date.max.toordinal(), max(days) + 1)
+    first = max(1, min(days) - 1, last - 9)
+    for ordinal in range(first, last + 1):
+        day = date.fromordinal(ordinal)
+        directory = home / "sessions" / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+        try:
+            for path in sorted(directory.glob(f"rollout-*-{session}.jsonl")):
+                if path.is_file():
+                    with _session_files_lock:
+                        _session_files[key] = path
+                    return path
+        except OSError:
+            continue
+    return None
 
 
 _SHELL_WRAPPER = re.compile(

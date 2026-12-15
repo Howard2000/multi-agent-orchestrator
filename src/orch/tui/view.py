@@ -305,6 +305,8 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
         profiles = ", ".join(session["profiles"]) or "—"
         marker = (" · restarted" if session["restarted"] else "") + (" · running" if session.get("running") else "")
         lines.append(f"  {session['session'][:8]} · {', '.join(spans) or '—'} · {profiles}{marker}")
+        if path := session.get("path"):
+            lines.append(f"    {path}")
     if not sessions:
         lines.append("  No sessions recorded")
     if len(sessions) > 1:

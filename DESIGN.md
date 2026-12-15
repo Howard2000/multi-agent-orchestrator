@@ -105,6 +105,7 @@ server:
 
 codex:
   wrapper: codex                # 或自定义 wrapper 脚本路径
+  # home: ~/.codex             # 仅用于显示会话文件路径；wrapper 内部设置 CODEX_HOME 时可指定
   common_args: [--skip-git-repo-check, --json]
   prompt_via_stdin: true       # 必须：.cmd 二次解析
   encoding: utf-8
