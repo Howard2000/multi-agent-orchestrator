@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, autopilot, integration, ops, planner, rejections, stats
+from orch import __version__, autopilot, integration, ops, planner, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -38,7 +38,7 @@ from orch.plan.progress import collect_progress
 from orch.proc import process_created
 from orch.quota import clear_worker, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
-from orch.server_state import ServerError, read_state
+from orch.server_state import ServerError, ServerState, live_process, read_state
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError
@@ -435,6 +435,20 @@ def _spawn_server(command: Sequence[str], log: BinaryIO) -> subprocess.Popen[byt
         return subprocess.Popen(command, **options)
 
 
+_RESTART_TIMEOUT = 30.0
+_SCHEDULE_INTERVAL = 5.0
+
+
+def _server_argv(config: Config, command: str, host: str, port: int, interval: float,
+                 headless: bool, *positional: str) -> list[str]:
+    argv = [console_python(), "-m", "orch.cli", "--config", str(config.path.resolve()),
+            "server", command, *positional, "--host", host, "--port", str(port),
+            "--schedule-interval", str(interval)]
+    if headless:
+        argv.append("--headless")
+    return argv
+
+
 def _start_server(config: Config, host: str, port: int, interval: float, *, headless: bool = False) -> int:
     data_dir = config.server.data_dir
     if state := read_state(data_dir):
@@ -442,11 +456,7 @@ def _start_server(config: Config, host: str, port: int, interval: float, *, head
         return 0
     log_path = data_dir / "logs" / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [console_python(), "-m", "orch.cli", "--config", str(config.path.resolve()),
-               "server", "run", "--host", host, "--port", str(port),
-               "--schedule-interval", str(interval)]
-    if headless:
-        command.append("--headless")
+    command = _server_argv(config, "run", host, port, interval, headless)
     with log_path.open("ab") as log:
         try:
             child = _spawn_server(command, log)
@@ -472,10 +482,66 @@ def _start_server(config: Config, host: str, port: int, interval: float, *, head
         if child.poll() is not None:
             break
         time.sleep(0.05)
-    print(f"orch server failed to start; last lines of {log_path}:", file=sys.stderr)
+    return 2
+
+
+def _server_failure(data_dir: Path, action: str) -> int:
+    log_path = data_dir / "logs" / "server.log"
+    print(f"orch server failed to {action}; last lines of {log_path}:", file=sys.stderr)
     with log_path.open(encoding="utf-8-sig", errors="replace") as log:
         print("".join(deque(log, maxlen=20)), end="", file=sys.stderr)
     return 2
+
+
+def spawn_restart(config: Config, state: ServerState, *, host: str | None = None, port: int | None = None,
+                  interval: float | None = None, headless: bool = False) -> subprocess.Popen[bytes]:
+    """Start the detached waiter before requesting shutdown of the current server."""
+    if port is None:
+        port = state.port
+    if interval is None:
+        interval = state.schedule_interval if state.schedule_interval is not None else _SCHEDULE_INTERVAL
+    if host is None:
+        host = state.host
+    command = _server_argv(config, "_restart", host, port, interval,
+                           headless or state.headless, str(state.pid), str(state.pid_created))
+    log_path = config.server.data_dir / "logs" / "server.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("ab") as log:
+        try:
+            return _spawn_server(command, log)
+        except OSError as exc:
+            log.write(f"Cannot launch orch restart helper: {exc}\n".encode("utf-8"))
+            raise
+
+
+def _restart_server(config: Config, pid: int, created: float, host: str, port: int,
+                    interval: float, headless: bool) -> int:
+    data_dir = config.server.data_dir
+    deadline = time.monotonic() + _RESTART_TIMEOUT
+    try:
+        while live_process(pid, created) is not None or read_state(data_dir) is not None:
+            if time.monotonic() >= deadline:
+                raise ServerError(f"timed out waiting for the old server (pid {pid}) to exit")
+            time.sleep(0.05)
+        if _start_server(config, host, port, interval, headless=headless) == 0:
+            return 0
+        raise ServerError("replacement server failed to start")
+    except (ServerError, OSError, psutil.Error) as exc:
+        reason = f"orch server restart failed: {exc}"
+        log_path = data_dir / "logs" / "server.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log:
+                print(reason, file=log)
+        finally:
+            winfocus.show_restart_error(reason, log_path)
+        return 2
+
+
+def _request_stop(data_dir: Path, state: ServerState) -> None:
+    current = read_state(data_dir)
+    if current and (current.pid, current.pid_created) == (state.pid, state.pid_created):
+        (data_dir / "server.stop").touch()
 
 
 def _stop_server(data_dir: Path, timeout: float) -> int:
@@ -487,7 +553,7 @@ def _stop_server(data_dir: Path, timeout: float) -> int:
         print("orch server is not running")
         return 0
     stop_file = data_dir / "server.stop"
-    stop_file.touch()
+    _request_stop(data_dir, state)
     deadline = time.monotonic() + timeout
     while read_state(data_dir) == state:
         remaining = deadline - time.monotonic()
@@ -552,11 +618,30 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
         return _server_status(config.server.data_dir, args.json)
     if command == "stop":
         return _stop_server(config.server.data_dir, args.timeout)
+    if command == "restart":
+        data_dir = config.server.data_dir
+        state = read_state(data_dir, restart_defaults=config.server)
+        if state is not None:
+            try:
+                helper = spawn_restart(config, state, host=args.host, port=args.port,
+                                       interval=args.schedule_interval, headless=args.headless)
+            except OSError:
+                return _server_failure(data_dir, "restart")
+            _request_stop(data_dir, state)
+            if helper.wait() == 0 and (replacement := read_state(data_dir)):
+                print(f"orch server restarted: {replacement.url} (pid {replacement.pid})")
+                return 0
+            return _server_failure(data_dir, "restart")
+        command = "start"
     host = config.server.host if args.host is None else args.host
     port = config.server.port if args.port is None else args.port
-    interval = args.schedule_interval
+    interval = _SCHEDULE_INTERVAL if args.schedule_interval is None else args.schedule_interval
+    if command == "_restart":
+        return _restart_server(config, args.old_pid, args.old_pid_created, host, port, interval, args.headless)
     if command == "start":
-        return _start_server(config, host, port, interval, headless=args.headless)
+        if _start_server(config, host, port, interval, headless=args.headless):
+            return _server_failure(config.server.data_dir, "start")
+        return 0
     if alias:
         server.serve(config, host=host, port=port, open_browser=args.open,
                      schedule_interval=0 if args.no_schedule else interval)
@@ -773,14 +858,19 @@ def main(argv: list[str] | None = None) -> int:
     web = commands.add_parser("serve", help=alias, description=alias)
     web.add_argument("--no-schedule", action="store_true")
     server = commands.add_parser("server", help="Manage the orchestrator server")
-    server_commands = server.add_subparsers(dest="server_command", required=True)
+    server_commands = server.add_subparsers(dest="server_command", required=True,
+                                            metavar="{run,start,restart,stop,status,autostart}")
     foreground = server_commands.add_parser("run", help="Run the server in the foreground")
     start = server_commands.add_parser("start", help="Start the server in the background")
-    for command in (foreground, start, web):
+    restart = server_commands.add_parser("restart", help="Restart the server in the background")
+    helper = server_commands.add_parser("_restart")
+    helper.add_argument("old_pid", type=int)
+    helper.add_argument("old_pid_created", type=float)
+    for command in (foreground, start, restart, helper, web):
         command.add_argument("--host")
         command.add_argument("--port", type=int)
-        command.add_argument("--schedule-interval", type=float, default=5.0)
-    for command in (foreground, start):
+        command.add_argument("--schedule-interval", type=float)
+    for command in (foreground, start, restart, helper):
         command.add_argument("--headless", action="store_true")
     for command in (foreground, web):
         command.add_argument("--open", action="store_true")
@@ -790,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
     server_status.add_argument("--json", action="store_true")
     autostart = server_commands.add_parser("autostart", help="Manage the Windows logon task")
     autostart.add_argument("action", choices=("enable", "disable", "status"))
-    for command in (server, foreground, start, stop, server_status, autostart, web):
+    for command in (server, foreground, start, restart, helper, stop, server_status, autostart, web):
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     project = commands.add_parser("project", help="Add a repository to the configuration")
     project_commands = project.add_subparsers(dest="project_command", required=True)

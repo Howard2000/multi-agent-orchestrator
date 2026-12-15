@@ -549,6 +549,41 @@ async def until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.025)
 
 
+def test_tray_registration_and_task_jump(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from textual.widgets import Tabs
+    from orch.tui.app import OrchApp
+
+    monkeypatch.setenv("WT_SESSION", "fake-session")
+    store = TaskStore(config.server.data_dir)
+    for task_id in ("A", "Z"):
+        store.create(parse_task(spec(config, task_id, "Task", "other")), "quick")
+    path = config.server.data_dir / "tui" / f"{os.getpid()}.json"
+    request = path.with_suffix(".request.json")
+
+    async def exercise() -> None:
+        app = OrchApp(config, project="demo")
+        async with app.run_test(size=(130, 36)) as pilot:
+            await until(lambda: app.populated)
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            assert entry["pid"] == os.getpid() and entry["pid_created"] == psutil.Process().create_time()
+            assert entry["config"] == str(config.path.resolve()) and entry["windows_terminal"] is True
+            assert entry["console_hwnd"] == 42 and datetime.fromisoformat(entry["started"])
+            await pilot.press("g")
+            assert app.view.mode == "gantt"
+            request.write_text(json.dumps(dict(project="other", task="Z", ts="now")), encoding="utf-8-sig")
+            app.refresh_data()
+            await until(lambda: app.selected_id == "Z")
+            await pilot.pause()
+            assert not request.exists()
+            assert app.project == "other" and app.query_one("#projects", Tabs).active == "project-2"
+            assert app.view.mode == "tasks" and app.query_one("#modes", Tabs).active == "mode-tasks"
+            assert app.visible_tasks[app.table.cursor_row]["id"] == "Z"
+
+    with patch("orch.winfocus.console_hwnd", return_value=42):
+        asyncio.run(exercise())
+    assert not path.exists()
+
+
 async def check_selection(pilot: Pilot, table: DataTable, color: str) -> None:
     table.focus()
     await pilot.pause()

@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from functools import partial
 import json
@@ -16,11 +16,14 @@ import threading
 from typing import Any
 import webbrowser
 
+from orch import winfocus
 from orch.attention import light_group
-from orch.config import Config
+from orch.config import Config, ConfigError, load_config
 from orch.launch import console_python
 from orch.locks import read_text_with_retry
-from orch.store import TaskStore
+from orch.proc import process_created
+from orch.server_state import live_process, read_state
+from orch.store import TaskStore, _replace_with_retry
 from orch.web import api
 
 
@@ -196,6 +199,91 @@ class NotificationTracker:
         return [notice for notice, _ in new]
 
 
+@dataclass(frozen=True)
+class TuiInstance:
+    pid: int
+    pid_created: float
+    config: str
+    console_hwnd: int | None
+    windows_terminal: bool
+    started: str
+
+
+def _write_tui_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with temp:
+            json.dump(data, temp)
+        _replace_with_retry(Path(temp.name), path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def register_tui(config: Config) -> Path:
+    pid = os.getpid()
+    path = config.server.data_dir / "tui" / f"{pid}.json"
+    created = process_created(pid)
+    if created is None:
+        raise OSError(f"{path}: cannot identify process {pid}")
+    entry = TuiInstance(pid, created, str(config.path.resolve()), winfocus.console_hwnd(),
+                        "WT_SESSION" in os.environ, datetime.now(timezone.utc).isoformat())
+    path.with_suffix(".request.json").unlink(missing_ok=True)
+    _write_tui_file(path, asdict(entry))
+    return path
+
+
+def unregister_tui(path: Path) -> None:
+    for target in (path, path.with_suffix(".request.json"), path.with_suffix(".pending")):
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def take_tui_request(path: Path) -> tuple[str, str] | None:
+    request = path.with_suffix(".request.json")
+    pending = path.with_suffix(".pending")
+    try:
+        request.replace(pending)
+        try:
+            data = json.loads(read_text_with_retry(pending))
+        finally:
+            pending.unlink(missing_ok=True)
+        if (isinstance(data, dict) and isinstance(data.get("project"), str)
+                and isinstance(data.get("task"), str)):
+            return data["project"], data["task"]
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _latest_tui(data_dir: Path, config_path: Path) -> TuiInstance | None:
+    latest = None
+    for path in (data_dir / "tui").glob("*.json"):
+        if not path.stem.isdecimal():
+            continue
+        try:
+            entry = TuiInstance(**json.loads(read_text_with_retry(path)))
+            if (str(entry.pid) != path.stem or not isinstance(entry.pid, int) or entry.pid <= 0
+                    or live_process(entry.pid, entry.pid_created) is None):
+                unregister_tui(path)
+                continue
+            if Path(entry.config) != config_path:
+                continue
+            if (not isinstance(entry.started, str) or not isinstance(entry.windows_terminal, bool)
+                    or (entry.console_hwnd is not None and not isinstance(entry.console_hwnd, int))):
+                unregister_tui(path)
+                continue
+            if latest is None or entry.started > latest.started:
+                latest = entry
+        except OSError:
+            continue
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            unregister_tui(path)
+    return latest
+
+
 def tui_command(config_path: Path, project: str | None, *,
                 which: Callable[[str], str | None] = shutil.which) -> tuple[list[str], int]:
     command = [console_python(), "-m", "orch.cli", "--config", str(config_path), "tui"]
@@ -206,7 +294,28 @@ def tui_command(config_path: Path, project: str | None, *,
     return command, getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 
 
-def open_tui(config_path: Path, project: str | None = None) -> None:
+def open_tui(config_path: Path, project: str | None = None, task: str | None = None, *,
+             data_dir: Path | None = None) -> None:
+    try:
+        if data_dir is None:
+            data_dir = load_config(config_path).server.data_dir
+        entry = _latest_tui(data_dir, config_path.resolve())
+        if entry is None:
+            reason = "no live TUI for this config"
+        elif not winfocus.focus_window(entry.pid, entry.console_hwnd, entry.windows_terminal):
+            reason = f"cannot focus TUI (pid {entry.pid}): window unavailable or foreground denied"
+        else:
+            if project and task:
+                try:
+                    _write_tui_file(data_dir / "tui" / f"{entry.pid}.request.json", {
+                        "project": project, "task": task, "ts": datetime.now(timezone.utc).isoformat(),
+                    })
+                except OSError as exc:
+                    print(f"orch tray: cannot send TUI request: {exc}", file=sys.stderr)
+            return
+    except (ConfigError, OSError, ValueError) as exc:
+        reason = str(exc)
+    print(f"orch tray: {reason}; opening a new TUI", file=sys.stderr)
     try:
         command, flags = tui_command(config_path, project)
         options: dict[str, Any] = {"creationflags": flags, "close_fds": True}
@@ -273,17 +382,31 @@ def run_tray(config: Config, *, stop: threading.Event, url: str,
         except OSError as exc:
             print(f"orch tray: cannot save notification settings: {exc}", file=sys.stderr)
 
+    def restart_server() -> None:
+        from orch.cli import spawn_restart
+
+        try:
+            state = read_state(config.server.data_dir, restart_defaults=config.server)
+            if state is None or state.pid != os.getpid():
+                print("orch tray: cannot identify the running server", file=sys.stderr)
+                return
+            spawn_restart(config, state)
+            request_stop()
+        except OSError as exc:
+            print(f"orch tray: cannot restart server: {exc}", file=sys.stderr)
+
     def menu(summary: TraySummary) -> Any:
         tasks = tuple(_MenuItem(
             f"{task['id']}  {task['state']}  {(task.get('title') or '')[:40]}",
-            partial(open_tui, config_path, task.get("project")),
+            partial(open_tui, config_path, task.get("project"), task["id"], data_dir=config.server.data_dir),
         ) for task in summary.tasks)
         items = (
-            _MenuItem("Open TUI", lambda: open_tui(config_path), default=True),
+            _MenuItem("Open TUI", partial(open_tui, config_path, data_dir=config.server.data_dir), default=True),
             _MenuItem("Open dashboard", lambda: (webbrowser.open(url), None)[1]),
             _MenuItem(f"Needs you ({summary.failed + summary.needs_me})",
                       tasks or (_MenuItem("Nothing needs you", lambda: None, enabled=False),)),
             _MenuItem("Notifications", toggle_notifications, checked=lambda: not tracker.muted),
+            _MenuItem("Restart server", restart_server),
             _MenuItem("Stop server", request_stop),
         )
         return _native_menu(items, pystray) if native else items

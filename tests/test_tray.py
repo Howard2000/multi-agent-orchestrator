@@ -2,16 +2,19 @@
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from orch import tray
+from orch import cli, tray, winfocus
 from orch.config import parse_config
+from orch.proc import process_created
 from orch.tray import Notification, NotificationTracker, TraySummary, icon_color, summarize, tooltip
 
 
@@ -160,6 +163,53 @@ def test_tui_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         [*python, "--project", "demo"], 0)
 
 
+def test_terminal_pid_walks_ancestors() -> None:
+    with patch.object(winfocus.psutil, "Process") as process:
+        process.return_value.parents.return_value = [
+            SimpleNamespace(pid=12, name=lambda: "python.exe"),
+            SimpleNamespace(pid=34, name=lambda: "pwsh.exe"),
+            SimpleNamespace(pid=56, name=lambda: "WindowsTerminal.exe"),
+        ]
+        assert winfocus.terminal_pid(42) == 56
+        process.assert_called_once_with(42)
+
+
+def test_open_tui_registry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = tmp_path / "orch.yaml"
+    registry = tmp_path / "tui"
+    registry.mkdir()
+    pid = os.getpid()
+    path = registry / f"{pid}.json"
+    entry = dict(pid=pid, pid_created=process_created(pid), config=str(config.resolve()),
+                 console_hwnd=42, windows_terminal=False, started="2026-01-01T01:00:00+00:00")
+    with (patch.object(winfocus, "focus_window", return_value=True) as focus,
+          patch.object(subprocess, "Popen") as spawn):
+        tray.open_tui(config, data_dir=tmp_path)
+        spawn.assert_called_once()
+        assert "no live TUI" in capsys.readouterr().err
+        path.write_text(json.dumps(dict(entry, pid_created=0)), encoding="utf-8")
+        tray.open_tui(config, data_dir=tmp_path)
+        assert not path.exists()
+        path.write_text(json.dumps(dict(entry, config=str(tmp_path / "other.yaml"))), encoding="utf-8")
+        tray.open_tui(config, data_dir=tmp_path)
+        assert path.exists() and spawn.call_count == 3
+        focus.assert_not_called()
+        spawn.reset_mock()
+        path.write_text(json.dumps(entry), encoding="utf-8-sig")
+        older = dict(entry, pid=os.getppid(), pid_created=process_created(os.getppid()),
+                     started="2025-01-01T00:00:00+00:00")
+        (registry / f"{older['pid']}.json").write_text(json.dumps(older), encoding="utf-8")
+        tray.open_tui(config, data_dir=tmp_path)
+        focus.assert_called_once_with(pid, 42, False)
+        spawn.assert_not_called()
+        focus.return_value = False
+        tray.open_tui(config, "demo", "T-1", data_dir=tmp_path)
+        spawn.assert_called_once()
+        assert spawn.call_args.args[0][-2:] == ["--project", "demo"]
+        assert "cannot focus TUI" in capsys.readouterr().err
+        assert not path.with_suffix(".request.json").exists()
+
+
 def test_open_tui_launch_failure_is_logged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                           capsys: pytest.CaptureFixture[str]) -> None:
     command = ["wt.exe"]
@@ -214,9 +264,9 @@ def test_run_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytes
     monkeypatch.setattr(tray, "TaskStore", lambda _: fake_store)
     monkeypatch.setattr(tray, "render_icon", icon_color)
     monkeypatch.setattr(tray.api, "quota_status", lambda _: [])
-    opened_tui: list[tuple[Path, str | None]] = []
     opened_dashboards: list[str] = []
-    monkeypatch.setattr(tray, "open_tui", lambda path, project=None: opened_tui.append((path, project)))
+    registry = tray.register_tui(config)
+    monkeypatch.setattr(winfocus, "focus_window", lambda *args: True)
     monkeypatch.setattr(tray.webbrowser, "open", opened_dashboards.append)
     refresh_count = 0
     title = "Attention " * 5
@@ -242,6 +292,10 @@ def test_run_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytes
         return icon
 
     stop, requested = threading.Event(), threading.Event()
+    state = SimpleNamespace(pid=os.getpid())
+    restarts = []
+    monkeypatch.setattr(tray, "read_state", lambda directory, **kwargs: state)
+    monkeypatch.setattr(cli, "spawn_restart", lambda active, old: restarts.append((active, old, requested.is_set())))
     url = "http://127.0.0.1:8765/"
     thread = threading.Thread(target=tray.run_tray, args=(config,), kwargs={
         "stop": stop, "url": url, "request_stop": requested.set, "interval": 0.001, "icon_factory": factory,
@@ -257,21 +311,27 @@ def test_run_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytes
         assert icon.initial_menu[2].text == "Needs you (0)"
         empty = icon.initial_menu[2].action[0]
         assert empty.text == "Nothing needs you" and empty.enabled is False
-        tui, dashboard, needs_you, notifications, stop_server = icon.menu
+        tui, dashboard, needs_you, notifications, restart_server, stop_server = icon.menu
         assert [item.text for item in icon.menu] == [
-            "Open TUI", "Open dashboard", "Needs you (1)", "Notifications", "Stop server",
+            "Open TUI", "Open dashboard", "Needs you (1)", "Notifications", "Restart server", "Stop server",
         ]
         assert tui.default
         tui.action()
+        request = registry.with_suffix(".request.json")
+        assert not request.exists()
         dashboard.action()
         entry = needs_you.action[0]
         assert entry.text == f"O-001  awaiting_human  {title[:40]}"
         entry.action()
-        assert opened_tui == [(config.path, None), (config.path, "demo")]
+        jump = json.loads(request.read_text(encoding="utf-8"))
+        assert jump["project"] == "demo" and jump["task"] == "O-001" and jump["ts"]
         assert opened_dashboards == [url]
         assert notifications.checked()
         notifications.action()
         assert not notifications.checked()
+        restart_server.action()
+        assert restarts == [(config, state, False)] and requested.is_set()
+        requested.clear()
         stop_server.action()
         assert requested.is_set()
     finally:

@@ -3,15 +3,16 @@
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
-import math
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
 from typing import TypeVar
+from urllib.parse import urlsplit
 
 import psutil
 
+from orch.config import ServerConfig
 from orch.locks import read_text_with_retry
 
 
@@ -34,6 +35,16 @@ def _access(operation: Callable[[], T]) -> T:
             time.sleep(0.01)
 
 
+def live_process(pid: int, created: float) -> psutil.Process | None:
+    try:
+        process = psutil.Process(pid)
+        if process.create_time() == created and process.status() != psutil.STATUS_ZOMBIE:
+            return process
+    except (OSError, psutil.Error):
+        pass
+    return None
+
+
 @dataclass(frozen=True)
 class ServerState:
     pid: int
@@ -45,24 +56,25 @@ class ServerState:
     started: str
     version: str
     config: str
-    schedule_interval: float
+    schedule_interval: float | None = None
+    headless: bool = False
 
     def process(self) -> psutil.Process | None:
-        try:
-            process = psutil.Process(self.pid)
-            if (math.isclose(process.create_time(), self.pid_created, rel_tol=0, abs_tol=1)
-                    and process.status() != psutil.STATUS_ZOMBIE):
-                return process
-        except (OSError, psutil.Error):
-            pass
-        return None
+        return live_process(self.pid, self.pid_created)
 
 
-def read_state(data_dir: Path) -> ServerState | None:
+def read_state(data_dir: Path, *, restart_defaults: ServerConfig | None = None) -> ServerState | None:
+    """Use a legacy URL for connections, but config defaults for missing restart settings."""
     path = data_dir / "server.json"
     try:
-        contents = read_text_with_retry(path)
-        state = ServerState(**json.loads(contents))
+        fields = json.loads(read_text_with_retry(path))
+        if not isinstance(fields, dict):
+            return None
+        if "host" not in fields or "port" not in fields:
+            endpoint = urlsplit(fields.get("url", ""))
+            fields.setdefault("host", restart_defaults.host if restart_defaults else endpoint.hostname)
+            fields.setdefault("port", restart_defaults.port if restart_defaults else endpoint.port)
+        state = ServerState(**fields)
         return state if state.process() is not None else None
     except (FileNotFoundError, ValueError, TypeError, OverflowError):
         return None
