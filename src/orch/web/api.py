@@ -1,12 +1,14 @@
 """Read-only projections of task files, independent of HTTP."""
 
-from collections import Counter
-from dataclasses import asdict
+from collections import Counter, deque
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
-from os import SEEK_END
+import math
+from os import SEEK_END, fstat
 from pathlib import Path
 import re
+from threading import Lock
 import time
 from typing import Any
 
@@ -29,6 +31,7 @@ TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 FILE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 FILE_LIMIT = 2 * 1024 * 1024
 ACTIVITY_TAIL = 64 * 1024
+MAX_TURNS = 20
 TRUNCATED = "\n[truncated at 2 MB]\n"
 
 
@@ -320,7 +323,7 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
             size = stream.seek(0, SEEK_END)
             stream.seek(max(0, size - ACTIVITY_TAIL))
             lines = stream.read(min(size, ACTIVITY_TAIL)).split(b"\n")
-    except FileNotFoundError:
+    except OSError:
         return None
     for line in reversed(lines):
         try:
@@ -334,8 +337,63 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
     return None
 
 
+@dataclass
+class _TurnHistory:
+    identity: tuple[int, int]
+    offset: int = 0
+    turns: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_TURNS))
+
+
+_turn_cache: dict[Path, _TurnHistory] = {}
+_turn_lock = Lock()
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _duration(value: Any) -> float | None:
+    if type(value) in (int, float):
+        try:
+            if math.isfinite(value) and value >= 0:
+                return float(value)
+        except OverflowError:
+            pass
+    return None
+
+
+def _read_turns(path: Path) -> list[dict[str, Any]]:
+    # The caller holds _turn_lock while reading and pruning the cache.
+    try:
+        with path.open("rb") as stream:
+            stat = fstat(stream.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            history = _turn_cache.get(path)
+            if history is None or history.identity != identity or stat.st_size < history.offset:
+                history = _turn_cache[path] = _TurnHistory(identity)
+            stream.seek(history.offset)
+            while (line := stream.readline()).endswith(b"\n"):
+                history.offset += len(line)
+                try:
+                    event = json.loads(line.decode("utf-8-sig"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and event.get("type") == "codex":
+                    tokens = _count(event.get("tokens_in")) - _count(event.get("tokens_cached_in"))
+                    ok = event.get("ok")
+                    history.turns.append({"round": _count(event.get("round")),
+                                          "tokens": tokens + _count(event.get("tokens_out")),
+                                          "duration_s": _duration(event.get("duration_s")),
+                                          "ok": ok if isinstance(ok, bool) else None})
+            return [turn.copy() for turn in history.turns]
+    except OSError:
+        _turn_cache.pop(path, None)
+        return []
+
+
 def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
     agents = []
+    event_paths = []
     blocks = {block.worker: block for block in worker_blocks(config.server.data_dir, datetime.now().astimezone())}
     for record in store.list():
         if not driver_alive(record):
@@ -364,6 +422,12 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
             pass
         agent.update(worker=_worker(record), last_activity=_last_activity(record))
         agents.append(agent)
+        event_paths.append(record.events.path)
+    with _turn_lock:
+        for path in _turn_cache.keys() - set(event_paths):
+            del _turn_cache[path]
+        for agent, path in zip(agents, event_paths):
+            agent["turns"] = _read_turns(path)
     return agents
 
 

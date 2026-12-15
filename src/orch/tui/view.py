@@ -29,6 +29,8 @@ SPINNERS = {
     "fixing": ("⣄", "⣠"),
 }
 ASCII_SPINNER = "|/-\\"
+SPARKLINE_RAMP = "▁▂▃▄▅▆▇█"
+ASCII_SPARKLINE_RAMP = "._-~=+*#"
 ASCII_LIGHTS = {"needs me": "!", "waiting": ".", "quota": "~", "recovering": "?", "failed": "x",
                 "merged": "v", "approved": "+", "draft": "o", "abandoned": "-"}
 BLUES = ("#285ab8", "#397adc", "#509cff", "#80bfff", "#509cff", "#397adc")
@@ -41,6 +43,36 @@ LIGHTS = {
     "approved": ("◇", "cyan"), "abandoned": ("–", "dim grey50"),
     "quota": ("⧗", "blue"), "recovering": ("◜", "orange"),
 }
+
+
+def sparkline(values: list[float | None], width: int, glyphs: str = "unicode") -> str:
+    if width <= 0:
+        return ""
+    shown = values[-width:]
+    ramp = ASCII_SPARKLINE_RAMP if glyphs == "ascii" else SPARKLINE_RAMP
+    maximum = max((value for value in shown if value is not None and value > 0), default=1)
+    bars = [" " if value is None else ramp[int(max(0, value) / maximum * (len(ramp) - 1))] for value in shown]
+    return "".join(bars).rjust(width)
+
+
+def heartbeat(info: Row | None, *, now: datetime, since_tick_s: float | None, animation: bool,
+              glyphs: str) -> tuple[str, str, str]:
+    ascii_glyphs = glyphs == "ascii"
+    if info is None:
+        return ("o" if ascii_glyphs else "○"), "dim", "not running"
+    interval = info.get("schedule_interval", 0)
+    if interval == 0:
+        return ("." if ascii_glyphs else "●"), "dim", "scheduler off"
+    timestamp = info.get("last_tick") or info.get("started")
+    age = max(0, (now - datetime.fromisoformat(timestamp)).total_seconds()) if timestamp else 0
+    if age > max(3 * interval, interval + 10):
+        return ("X" if ascii_glyphs else "●"), "bold red", f"stalled {int(age)}s"
+    pulse = animation and since_tick_s is not None and since_tick_s < 0.6
+    symbol = ("*" if pulse else ".") if ascii_glyphs else "●"
+    error = info.get("last_tick_error") is not None
+    style = f"{'bold' if pulse else 'dim'} {'orange' if error else 'green'}"
+    label = f"tick {int(age)}s ago" + (" · tick error" if error else "")
+    return symbol, style, label
 
 
 def spinner_frame(frame: int, animation: bool = True, state: str = "", glyphs: str = "unicode") -> str:

@@ -131,14 +131,20 @@ def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.Monke
         assert status == {"pid": state.pid, "version": state.version, "started": state.started,
                           "uptime_s": status["uptime_s"], "url": state.url, "schedule_interval": 0.05,
                           "last_tick": status["last_tick"], "last_tick_duration_s": status["last_tick_duration_s"],
-                          "last_tick_error": None, "launched_total": 1, "quota": []}
+                          "last_tick_error": None, "tick_count": status["tick_count"], "launched_total": 1, "quota": []}
         assert status["last_tick"] and status["last_tick_duration_s"] >= 0 and status["uptime_s"] >= 0
+        assert status["tick_count"] >= 1
 
         def fail(*args: Any, **kwargs: Any) -> list[str]:
             raise RuntimeError("tick failure")
 
         monkeypatch.setattr(server.scheduler, "schedule", fail)
-        assert wait_for(lambda: get(state, "/api/v1/server")["last_tick_error"]) == "tick failure"
+        def failed_status() -> dict[str, Any] | None:
+            info = get(state, "/api/v1/server")
+            return info if info["last_tick_error"] else None
+
+        failed = wait_for(failed_status)
+        assert failed["last_tick_error"] == "tick failure" and failed["tick_count"] > status["tick_count"]
         assert get(state, "/api/tasks")[0]["id"] == task.id
     finally:
         (data_dir / "server.stop").touch()
