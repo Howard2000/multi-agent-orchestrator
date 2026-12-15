@@ -44,16 +44,20 @@ gantt
     O-008 actual :done, a_O_008, 2026-12-14, 1d
     O-009 Classify review rejections and feed recurring ones into stan :done, p_O_009, 2027-01-01, 3d
     O-009 actual :done, a_O_009, 2026-12-14, 1d
-    section TUI polish and project map
-    TUI polish and project map due :milestone, m_MS_ux, 2027-01-11, 0d
+    section TUI polish status animations and tray
+    TUI polish status animations and tray due :milestone, m_MS_ux, 2026-12-15, 0d
     O-010 Status animations bottom-up phase dots, blinking attention,  :done, p_O_010, 2026-12-29, 2d
     O-010 actual :done, a_O_010, 2026-12-14, 2d
-    O-011 Agents mini trend charts and server heartbeat :p_O_011, 2027-01-04, 2d
-    O-012 Compact Settings form Codex session file path in the Overvie :p_O_012, 2027-01-04, 1d
-    O-018 Clickable key hints in the TUI action and key bars :p_O_018, 2027-01-04, 1d
-    O-020 Stats follow-ups skip unreadable task metadata in orch stats :p_O_020, 2027-01-04, 1d
     O-019 Tray Open TUI focuses the running TUI instead of opening ano :done, p_O_019, 2027-01-05, 2d
     O-019 actual :done, a_O_019, 2026-12-14, 2d
+    section TUI polish, part 2 (autopilot run)
+    TUI polish, part 2 (autopilot run) due :milestone, m_MS_polish, 2027-01-11, 0d
+    O-011 Agents view sparklines (tokens and duration per worker turn, :p_O_011, 2027-01-04, 2d
+    O-012 Compact Settings form (label and value on one line, fewer bl :p_O_012, 2027-01-04, 1d
+    O-018 Clickable key hints in the TUI action and key bars (a click  :p_O_018, 2027-01-04, 1d
+    O-020 Stats follow-ups skip unreadable task metadata in orch stats :p_O_020, 2027-01-04, 1d
+    section Project map as a Settings tour (design to be discussed)
+    Project map as a Settings tour (design to be discussed) due :milestone, m_MS_map, 2027-01-20, 0d
     O-013 Project map (planner, orch, drivers, workers, worktrees, bui :p_O_013, 2027-01-06, 4d
     section MCP server (L1 only)
     MCP server (L1 only) due :milestone, m_MS_mcp, 2027-01-14, 0d
