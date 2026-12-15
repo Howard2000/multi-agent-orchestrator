@@ -203,7 +203,7 @@ class TimelineRow:
 IDLE_STATES = {"queued", "changes_requested", "awaiting_review", "review_passed", "awaiting_human"}
 
 
-def human_duration(seconds: float | None) -> str:
+def human_duration(seconds: float | None, *, separator: str = "") -> str:
     if seconds is None:
         return ""
     seconds = int(round(seconds))
@@ -211,12 +211,12 @@ def human_duration(seconds: float | None) -> str:
         return f"{seconds}s"
     minutes, seconds = divmod(seconds, 60)
     if minutes < 60:
-        return f"{minutes}m{seconds:02d}s" if minutes < 10 and seconds else f"{minutes}m"
+        return f"{minutes}m{separator}{seconds:02d}s" if minutes < 10 and seconds else f"{minutes}m"
     hours, minutes = divmod(minutes, 60)
     if hours < 24:
-        return f"{hours}h{minutes:02d}m"
+        return f"{hours}h{separator}{minutes:02d}m"
     days, hours = divmod(hours, 24)
-    return f"{days}d{hours:02d}h"
+    return f"{days}d{separator}{hours:02d}h"
 
 
 def timeline_rows(events: list[Row], width: int) -> list[TimelineRow]:

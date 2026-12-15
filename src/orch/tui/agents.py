@@ -10,10 +10,45 @@ from textual.widgets import DataTable, Static
 
 from orch.tui.data import Row
 from orch.tui.pages import human_duration, local_time
-from orch.tui.view import Lights, StatusTable
+from orch.tui.view import Lights, StatusTable, sparkline
 
 
-COLUMNS = ("Task", "Project", "Phase", "Round", "Model / Effort", "Session", "Elapsed", "Tokens", "RSS")
+COLUMNS = ("Task", "Project", "Phase", "Round", "Model / Effort", "Session", "Elapsed", "Tokens",
+           "Tok/turn", "Time/turn", "RSS")
+
+
+def _turn_cell(turns: list[Row], key: str, glyphs: str) -> Content:
+    if not turns:
+        return Content("—")
+    shown = turns[-8:]
+    bars = sparkline([turn[key] for turn in shown], 8, glyphs)
+    padding = 8 - len(shown)
+    return Content.assemble(bars[:padding], *(
+        (bar, "red" if bar != " " and turn["ok"] is False else "")
+        for bar, turn in zip(bars[padding:], shown)
+    ))
+
+
+def _compact_tokens(tokens: int) -> str:
+    if abs(tokens) >= 1_000_000:
+        return f"{tokens / 1_000_000:.1f}M"
+    if abs(tokens) >= 1_000:
+        return f"{tokens / 1_000:.1f}k"
+    return str(tokens)
+
+
+def _turn_lines(turns: list[Row], glyphs: str) -> list[str]:
+    tokens = [turn["tokens"] for turn in turns]
+    durations = [turn["duration_s"] for turn in turns]
+    token_summary = [f"last {_compact_tokens(tokens[-1])}"]
+    time_summary = [f"last {human_duration(durations[-1], separator=' ') or '—'}"]
+    if len(turns) > 1:
+        token_summary.append(f"max {_compact_tokens(max(tokens))}")
+        longest = max((duration for duration in durations if duration is not None), default=None)
+        time_summary.append(f"max {human_duration(longest, separator=' ') or '—'}")
+    token_summary.extend((f"total {_compact_tokens(sum(tokens))}", f"{len(turns)} {'turn' if len(turns) == 1 else 'turns'}"))
+    return [f"Tokens/turn  {sparkline(tokens, 20, glyphs)}  {' · '.join(token_summary)}",
+            f"Time/turn    {sparkline(durations, 20, glyphs)}  {' · '.join(time_summary)}"]
 
 
 def _full(slots: Row) -> bool:
@@ -142,11 +177,14 @@ class AgentsView(Vertical):
             model = f"{agent['model']} / {agent['effort']}" if agent.get("model") else "—"
             until = agent.get("quota_until")
             phase = _quota_reason(until) if until else agent["state"]
+            turns = agent.get("turns", [])
             cells.append([
                 Content(agent["task"]), Content(agent["project"]),
                 Content(phase), Content(f"r{agent['round']}"), Content(model),
                 Content((agent.get("session") or "—")[:8]), Content(human_duration((worker or agent)["elapsed_s"])),
-                Content.styled(f"{cycle}/{budget}", "red" if cycle > budget else ""), Content(_rss(worker or {})),
+                Content.styled(f"{cycle}/{budget}", "red" if cycle > budget else ""),
+                _turn_cell(turns, "tokens", table.glyphs), _turn_cell(turns, "duration_s", table.glyphs),
+                Content(_rss(worker or {})),
             ])
         widths = [max(len(name), *(row[index].cell_length for row in cells)) + 1
                   for index, name in enumerate(COLUMNS)]
@@ -181,6 +219,8 @@ class AgentsView(Vertical):
                 description = " · ".join(filter(None, (local_time(activity), activity["kind"] or activity["type"],
                                                         activity["summary"])))
                 lines.append(f"Activity  {description}")
+            if turns := agent.get("turns"):
+                lines.extend(_turn_lines(turns, self.table.glyphs))
             if worker:
                 lines.extend((f"Process tree · {worker['role']}", *_process_lines(agent, worker)))
             else:

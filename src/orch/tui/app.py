@@ -35,7 +35,8 @@ from orch.tui.detail import TaskPages
 from orch.tui.dialogs import ApproveDialog, GroupsDialog, HelpDialog, MergeDialog, ProjectDialog, TaskDialog
 from orch.tui.settings import SettingsView
 from orch.tui.view import (
-    SORTS, Lights, Mode, StatusTable, View, filter_tasks, load_preferences, needs_me, overview, save_views, sort_tasks,
+    SORTS, Lights, Mode, StatusTable, View, filter_tasks, heartbeat, load_preferences, needs_me, overview,
+    save_views, sort_tasks,
 )
 
 
@@ -113,6 +114,7 @@ class OrchApp(App[None]):
         self.runs: list[Row] = []
         self.slot_data: Row = {"global": {"limit": config.limits.max_parallel_workers, "used": 0}, "projects": {}}
         self.server_info: Row | None = None
+        self.last_tick_seen: float | None = None
         self.visible_tasks: list[Row] = []
         self.details: Row | None = None
         self.loading_detail: str | None = None
@@ -173,6 +175,7 @@ class OrchApp(App[None]):
         except OSError as exc:
             self.log.error(f"Cannot register TUI: {exc}")
         self.table = self.query_one("#tasks", StatusTable)
+        self.header_widget = self.query_one("#header", Static)
         self.selector = self.query_one("#selector", Static)
         self.task_pages = self.query_one(TaskPages)
         for table in self.query(StatusTable):
@@ -186,6 +189,7 @@ class OrchApp(App[None]):
                                    and self.size.width >= 100 else self._view_target()).focus()
         self.refresh_data()
         self.set_interval(0.5, self._due_poll)
+        self.set_interval(0.25, self._header_status)
         self.set_interval(0.1, self.advance_spinners)
 
     def save_preferences(self) -> None:
@@ -289,6 +293,7 @@ class OrchApp(App[None]):
     @work
     async def _poll(self) -> None:
         read_runs = self.view.mode == "autopilot"
+        tick_before_read = self.last_tick_seen
 
         def read(backend: LocalBackend) -> tuple[LocalBackend, list[Row], list[Row], Row, Row | None, list[Row]]:
             return (backend, backend.list_tasks(), backend.list_agents(), backend.slots(), backend.server(),
@@ -303,7 +308,7 @@ class OrchApp(App[None]):
                     raise
                 return read(LocalBackend(self.config, self.store))
         try:
-            backend, self.tasks, self.agents, self.slot_data, self.server_info, runs = await asyncio.to_thread(snapshot)
+            backend, self.tasks, self.agents, self.slot_data, info, runs = await asyncio.to_thread(snapshot)
             if read_runs:
                 self.runs = runs
             if not self.table.is_attached:
@@ -313,10 +318,19 @@ class OrchApp(App[None]):
                 if isinstance(old, ServerBackend):
                     old.stop_stream()
                 self.backend = backend
+                self.last_tick_seen = None
                 self.live = False
                 self.next_poll = monotonic() + 2
                 if isinstance(backend, ServerBackend):
                     self._listen(backend)
+            elif info is not None and self.server_info is not None:
+                count, previous = info.get("tick_count", 0), self.server_info.get("tick_count", 0)
+                if count < previous and self.last_tick_seen != tick_before_read:
+                    # The stream may have delivered a newer tick while the snapshot was in flight.
+                    info = self.server_info
+                elif count != previous:
+                    self.last_tick_seen = monotonic()
+            self.server_info = info
             if self.view.mode == "gantt" and self.size.width >= 60:
                 self.main_screen.query_one(ProjectChart).load(self.backend, self.project)
             if self.view.mode == "autopilot":
@@ -376,6 +390,12 @@ class OrchApp(App[None]):
             self.next_poll = monotonic() + (2 if self.view.mode in {"agents", "autopilot"} else 15)
             self._header()
             self.refresh_selected = True  # Close the snapshot-to-subscription gap.
+        elif kind == "tick":
+            self.last_tick_seen = monotonic()
+            if self.server_info is not None:
+                self.server_info.update(data)
+            self._header_status()
+            return
         elif kind == "task-event":
             journal = self.journals.get(data["task"])
             if journal is not None and data["line"] == journal.cursor + 1:
@@ -424,27 +444,35 @@ class OrchApp(App[None]):
         for i, project in enumerate(self.projects):
             self.main_screen.query_one(f"#project-{i}", Tab).label = Content(
                 f"{project or 'All'} {counts[project] if project else len(self.tasks)}")
-        rows = self._project_tasks()
         global_slots = self.slot_data["global"]
         label = Content(f"Agents {global_slots['used']}/{global_slots['limit']}")
         tab = self.main_screen.query_one("#mode-agents", Tab)
         if tab.label != label:
             tab.label = label
+        self._header_status()
+
+    def _header_status(self) -> None:
+        header = self.header_widget
+        screens = self.screen_stack
+        if not header.is_attached or not screens or screens[-1] is not self.main_screen:
+            return
+        global_slots = self.slot_data["global"]
         project_slots = self.slot_data["projects"].get(self.project, global_slots)
         running, limit = project_slots["used"], global_slots["limit"]
         if project_slots["limit"] is not None:
             limit = min(project_slots["limit"], limit)
-        server = "○ not running"
-        if self.server_info is not None:
-            server = "● running · " + ("live" if self.live else "reconnecting")
-            if tick := self.server_info.get("last_tick"):
-                elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(tick)
-                server += f" · {max(0, int(elapsed.total_seconds()))}s"
+        glyphs = self.config.tui.glyphs
+        age = monotonic() - self.last_tick_seen if self.last_tick_seen is not None else None
+        symbol, style, label = heartbeat(self.server_info, now=datetime.now(timezone.utc), since_tick_s=age,
+                                         animation=self.view.animation, glyphs=glyphs)
+        connection = "" if self.server_info is None else (" live · " if self.live else " reconnecting · ")
         project_name = f"p {self.project or 'All'}    " if self.size.width < 100 else ""
-        attention = "!" if self.config.tui.glyphs == "ascii" else "◆"
-        self.main_screen.query_one("#header", Static).update(
-            f"orch    {project_name}server {server}    needs me {attention}{sum(map(needs_me, rows))}"
-            f"    running {running}/{limit}")
+        attention = "!" if glyphs == "ascii" else "◆"
+        value = Content.assemble(f"orch    {project_name}server ", Content.styled(symbol, style),
+                                 f"{connection or ' '}{label}    needs me "
+                                 f"{attention}{sum(map(needs_me, self._project_tasks()))}    running {running}/{limit}")
+        if not isinstance(header.content, Content) or not value.is_same(header.content):
+            header.update(value, layout=False)
 
     def _project_tasks(self) -> list[Row]:
         return [t for t in self.tasks if not self.project or t["project"] == self.project]

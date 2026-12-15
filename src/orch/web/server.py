@@ -42,6 +42,7 @@ MISSING_ASSETS = b"<!doctype html><html><head><title>orch</title></head><body><p
 
 @dataclass
 class _TickStats:
+    tick_count: int = 0
     last_tick: str | None = None
     last_tick_duration_s: float | None = None
     last_tick_error: str | None = None
@@ -100,6 +101,11 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
     start_clock = time.monotonic()
     ticks = _TickStats()
     tick_lock = threading.Lock()
+
+    def tick_snapshot() -> dict[str, Any]:
+        with tick_lock:
+            return {**asdict(ticks), "schedule_interval": schedule_interval}
+
     if state_dir is not None and state_dir != config.server.data_dir:
         config = replace(config, server=replace(config.server, data_dir=state_dir))
     store = TaskStore(config.server.data_dir)
@@ -254,13 +260,10 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
             url = urlsplit(self.path)
             path = unquote(url.path)
             if path == "/api/v1/server":
-                with tick_lock:
-                    stats = asdict(ticks)
                 self.respond(200, {"pid": os.getpid(), "version": __version__, "started": started,
                                    "uptime_s": time.monotonic() - start_clock,
                                    "url": _url(host, server.server_port),
-                                   "schedule_interval": schedule_interval, "quota": api.quota_status(config),
-                                   **stats})
+                                   "quota": api.quota_status(config), **tick_snapshot()})
                 return
             if path.startswith("/api/v1/"):
                 path = "/api/" + path.removeprefix("/api/v1/")
@@ -288,7 +291,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 self.end_headers()
                 if self.command != "HEAD":
                     self.connection.settimeout(5)
-                    sse.write_stream(self, stream, server.stop)
+                    sse.write_stream(self, stream, server.stop, ticks=tick_snapshot)
             elif len(parts) >= 3 and parts[:2] == ["api", "tasks"]:
                 task_id = parts[2]
                 api.task_record(store, task_id)
@@ -348,6 +351,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                     error = str(exc)
                     print(f"orch serve scheduler: {exc}", file=sys.stderr, flush=True)
                 with tick_lock:
+                    ticks.tick_count += 1
                     ticks.last_tick = datetime.now(timezone.utc).isoformat()
                     ticks.last_tick_duration_s = time.monotonic() - before
                     ticks.last_tick_error = error
