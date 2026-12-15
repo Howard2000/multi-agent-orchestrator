@@ -118,7 +118,9 @@ The server schedules waiting tasks, recovers dead drivers and serves a JSON API 
 
 The TUI has five views. **Tasks** shows a filterable list with status lights and task details (Overview / Timeline / Diff / Log / Report / Events). **Gantt** compares planned and actual progress by milestone. **Agents** shows workers, sessions, tokens, process trees, and slot usage. **Autopilot** shows milestone runs, budgets, and acceptance. **Settings** provides global and project configuration, doctor, and *Add project*. Press `?` for keys.
 
-Install the Windows tray and notifications with `uv sync --extra app`, then choose **Open TUI** from the server's tray icon.
+Use `orch server restart` or **Restart server** in the Windows tray to restart with the current settings without interrupting task drivers or autopilot runs.
+
+Install the Windows tray and notifications with `uv sync --extra app`, then choose **Open TUI** from the server's tray icon. If a TUI for this config is already open, the tray brings its window to the front instead of opening another one.
 
 When a Codex or Antigravity worker runs out of quota, affected tasks pause until the window resets, then reuse their existing session.
 

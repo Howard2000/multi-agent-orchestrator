@@ -411,7 +411,7 @@ def run_server(config: Config, *, host: str, port: int, open_browser: bool = Fal
         try:
             state = ServerState(pid, created, host, server.server_port, _url(host, server.server_port),
                                 token, started, __version__,
-                                str(config.path.resolve()), schedule_interval)
+                                str(config.path.resolve()), schedule_interval, headless=not tray)
             server.service_actions = poll_stop  # type: ignore[method-assign]
             write_state(data_dir, state)
             if tray:

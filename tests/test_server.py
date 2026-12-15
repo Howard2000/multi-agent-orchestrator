@@ -1,7 +1,7 @@
 """Per-directory server discovery, lifecycle, and CLI integration."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 import http.client
 from http.server import ThreadingHTTPServer
 import json
@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from typing import Any, TypeVar
+from unittest.mock import patch
 
 import psutil
 import pytest
@@ -165,12 +166,79 @@ def test_detached_cli(config: Config) -> None:
         info = json.loads(status.stdout)
         assert info["pid"] == state.pid and info["config"] == str(config.path.resolve())
         assert info["url"] == state.url and "last_tick_error" in info
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as driver:
+            restart = command("restart")
+            assert restart.returncode == 0, restart.stderr
+            replacement = read_state(config.server.data_dir)
+            assert replacement and replacement.pid != state.pid
+            assert f"{replacement.url} (pid {replacement.pid})" in restart.stdout
+            assert replacement.host == state.host and replacement.port == state.port
+            assert replacement.schedule_interval == 0.1 and replacement.headless is True
+            assert driver.poll() is None
     finally:
         stop = command("stop", "--timeout", "5")
     assert stop.returncode == 0 and "stopped" in stop.stdout, stop.stderr
     assert command("status").returncode == 3
     stop = command("stop")
     assert stop.returncode == 0 and "orch server is not running" in stop.stdout
+
+
+def test_restart_when_stopped(config: Config) -> None:
+    with patch.object(cli, "_start_server", return_value=0) as start:
+        assert cli.main(["server", "restart", "--config", str(config.path), "--port", "0", "--headless"]) == 0
+        start.assert_called_once_with(config, config.server.host, 0, 5.0, headless=True)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_restart_settings(config: Config, legacy: bool) -> None:
+    data_dir = config.server.data_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
+    state = state_for(os.getpid())
+    contents = asdict(state)
+    if legacy:
+        for key in ("host", "port", "schedule_interval", "headless"):
+            del contents[key]
+    (data_dir / "server.json").write_text(json.dumps(contents), encoding="utf-8")
+    current = read_state(data_dir)
+    assert current and current.host == state.host and current.port == state.port
+    options = [] if legacy else ["--host", "127.0.0.1", "--port", "0", "--schedule-interval", "1.5", "--headless"]
+    with patch.object(cli, "_spawn_server") as spawn:
+        spawn.return_value.wait.return_value = 0
+        assert cli.main(["--config", str(config.path), "server", "restart", *options]) == 0
+        spawn.return_value.wait.assert_called_once()
+        assert (data_dir / "server.stop").exists()
+        expected = (["--host", config.server.host, "--port", str(config.server.port), "--schedule-interval", "5.0"]
+                    if legacy else options)
+        assert spawn.call_args.args[0] == [
+            cli.console_python(), "-m", "orch.cli", "--config", str(config.path.resolve()),
+            "server", "_restart", str(state.pid), str(state.pid_created), *expected,
+        ]
+
+
+def test_restart_spawn_failure_leaves_server_running(config: Config, capsys: pytest.CaptureFixture[str]) -> None:
+    data_dir = config.server.data_dir
+    state = state_for(os.getpid())
+    write_state(data_dir, state)
+    with patch.object(cli, "_spawn_server", side_effect=OSError("helper unavailable")):
+        assert cli.main(["--config", str(config.path), "server", "restart"]) == 2
+    assert not (data_dir / "server.stop").exists() and read_state(data_dir) == state
+    assert "helper unavailable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_restart_helper_failure(config: Config, monkeypatch: pytest.MonkeyPatch, timeout: bool) -> None:
+    state = state_for(os.getpid())
+    monkeypatch.setattr(cli, "_RESTART_TIMEOUT", 0)
+    created = state.pid_created if timeout else state.pid_created - 10
+    args = ["--config", str(config.path), "server", "_restart", str(state.pid), str(created)]
+    with (patch.object(cli.winfocus, "show_restart_error") as message,
+          patch.object(cli, "_start_server", return_value=2) as start):
+        assert cli.main(args) == 2
+        assert start.call_count == (0 if timeout else 1)
+        log = config.server.data_dir / "logs" / "server.log"
+        reason = log.read_text(encoding="utf-8").strip()
+        assert ("timed out" if timeout else "failed to start") in reason
+        message.assert_called_once_with(reason, log)
 
 
 def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatch,

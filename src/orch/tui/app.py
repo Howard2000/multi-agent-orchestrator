@@ -26,6 +26,7 @@ from orch.web import api
 from orch.config import Config, load_config
 from orch.states import State, TERMINAL
 from orch.store import TaskStore
+from orch.tray import register_tui, take_tui_request, unregister_tui
 from orch.tui.agents import AgentsView
 from orch.tui.autopilot import AutopilotView, MilestoneDialog
 from orch.tui.chart import ProjectChart
@@ -102,6 +103,7 @@ class OrchApp(App[None]):
         self.backend = LocalBackend(config, self.store)
         self.projects = ["", *self.backend.projects()]
         self.state_path = config.server.data_dir / "tui-state.json"
+        self.registry_path: Path | None = None
         previous, self.views, self.commit_after_save = load_preferences(self.state_path)
         if project is not None:
             config.project(project)
@@ -166,6 +168,10 @@ class OrchApp(App[None]):
 
     def on_mount(self) -> None:
         self.main_screen = self.screen
+        try:
+            self.registry_path = register_tui(self.config)
+        except OSError as exc:
+            self.log.error(f"Cannot register TUI: {exc}")
         self.table = self.query_one("#tasks", StatusTable)
         self.selector = self.query_one("#selector", Static)
         self.task_pages = self.query_one(TaskPages)
@@ -186,6 +192,8 @@ class OrchApp(App[None]):
         save_views(self.state_path, self.project, self.views, commit_after_save=self.commit_after_save)
 
     def on_unmount(self) -> None:
+        if self.registry_path:
+            unregister_tui(self.registry_path)
         if isinstance(self.backend, ServerBackend):
             self.backend.stop_stream()
         try:
@@ -265,7 +273,8 @@ class OrchApp(App[None]):
             event.stop()
 
     def _due_poll(self) -> None:
-        if monotonic() >= self.next_poll:
+        if (monotonic() >= self.next_poll or
+                (self.registry_path and self.registry_path.with_suffix(".request.json").exists())):
             self.refresh_data()
 
     def status(self, message: str) -> None:
@@ -313,9 +322,17 @@ class OrchApp(App[None]):
             if self.view.mode == "autopilot":
                 self.run_panel.set_runs(self.runs, self.project, self.lights, self.tasks)
             self.populated = True
+            requested_task = None
+            if self.registry_path and (request := take_tui_request(self.registry_path)):
+                project, task_id = request
+                if project in self.projects:
+                    self.action_jump(self.projects.index(project))
+                    self._switch_project(project)
+                    self._set_mode("tasks")
+                    requested_task = task_id
             self._header()
             self._update_agents()
-            self._rows(refresh_detail=True)
+            self._rows(refresh_detail=True, requested_task=requested_task)
             if self.read_warning:
                 self.status("")
                 self.read_warning = False
@@ -449,7 +466,7 @@ class OrchApp(App[None]):
             self.main_screen.query_one(self._view_target()).focus()
         self._actions()
 
-    def _rows(self, *, refresh_detail: bool = False) -> None:
+    def _rows(self, *, refresh_detail: bool = False, requested_task: str | None = None) -> None:
         view = self.view
         rows = sort_tasks(filter_tasks(self._project_tasks(), view), view.sort)
         if self.opened_task:
@@ -459,6 +476,8 @@ class OrchApp(App[None]):
             if extra and extra not in rows:
                 rows.append(extra)
         ids = [t["id"] for t in rows]
+        if requested_task in ids:
+            view.selected = requested_task
         selected = view.selected if view.selected in ids else next(iter(ids), None)
         if rows != self.visible_tasks or self.list_project != self.project:
             cells = [[task["id"], task["state"], f"r{task['round']}" if task.get("round") else "-"]
@@ -629,16 +648,14 @@ class OrchApp(App[None]):
     @on(Tabs.TabActivated, "#projects")
     def change_project(self, event: Tabs.TabActivated) -> None:
         assert event.tab.id is not None
+        if event.tab.id != event.tabs.active:
+            return
         project = self.projects[int(event.tab.id.removeprefix("project-"))]
         if project != self.project:
-            self.opened_task = None
-            self.planned = None
-            self.drawer = False
             mode = self.view.mode
-            self.project = project
+            self._switch_project(project)
             if mode in {"settings", "autopilot"}:
                 self.view.mode = mode
-            self.main_screen.query_one("#filter", Input).value = self.view.text
             self._header()
             self._rows(refresh_detail=True)
             self._layout_panes()
@@ -646,6 +663,13 @@ class OrchApp(App[None]):
                 self.main_screen.query_one(ProjectChart).load(self.backend, project)
             if self.view.mode != "tasks":
                 self.main_screen.query_one(self._view_target()).focus()
+
+    def _switch_project(self, project: str) -> None:
+        self.opened_task = None
+        self.planned = None
+        self.drawer = False
+        self.project = project
+        self.main_screen.query_one("#filter", Input).value = self.view.text
 
     @on(Tabs.TabActivated, "#modes")
     def change_mode(self, event: Tabs.TabActivated) -> None:

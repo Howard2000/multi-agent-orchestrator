@@ -118,7 +118,9 @@ server 负责调度排队中的任务、恢复死掉的驱动，并提供 JSON A
 
 TUI 有五个视图。**Tasks** 提供可筛选的任务列表、状态灯和任务详情（概览、时间线、Diff、日志、报告和事件）。**Gantt** 按里程碑对比计划与实际进度。**Agents** 显示 Worker、会话、token、进程树和槽位占用。**Autopilot** 显示里程碑运行情况、预算和验收信息。**Settings** 提供全局和项目配置、doctor 以及新增项目功能。按 `?` 查看按键。
 
-用 `uv sync --extra app` 安装 Windows 托盘和通知功能，再从服务的托盘图标菜单中选择 **Open TUI**。
+用 `orch server restart` 或 Windows 托盘菜单中的 **Restart server** 按当前设置重启服务，不会中断正在运行的任务驱动进程或自动驾驶流程。
+
+用 `uv sync --extra app` 安装 Windows 托盘和通知功能，再从服务的托盘图标菜单中选择 **Open TUI**。如果已打开使用同一配置的 TUI，托盘会将其窗口切到前台，而不会另开一个窗口。
 
 Codex 或 Antigravity Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
 
