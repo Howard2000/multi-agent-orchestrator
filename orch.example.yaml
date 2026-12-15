@@ -7,6 +7,9 @@ server:
   # tray: true  # Show the tray with orch[app] installed.
   # notify: [awaiting_review, awaiting_human, failed, driver_dead, quota, autopilot]  # [] disables notifications.
 
+# tui:
+#   glyphs: unicode  # Use ascii for status lights and selection bars on limited terminals.
+
 workers:
   codex:
     type: codex

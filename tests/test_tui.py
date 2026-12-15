@@ -19,8 +19,12 @@ import pytest
 # textual is the optional extra orch[tui]; without it these tests are skipped.
 pytest.importorskip("textual")
 
+from textual.pilot import Pilot
+from textual.style import Style
+from textual.widgets import DataTable
+
 from orch import cli, ops
-from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.config import BuildSpec, Config, ConfigError, Limits, Profile, Project, Routing, ServerConfig, load_config
 from orch.quota import block_worker, clear_worker
 from orch.server_state import ServerState, remove_state, write_state
 from orch.states import State
@@ -28,9 +32,9 @@ from orch.store import TaskStore
 from orch.taskspec import parse_task
 from orch.tui import data
 from orch.tui.pages import (diff_segments, display_command, filtered_events, human_duration, log_rows,
-                            parse_diff, timeline_rows)
+                            overview_phases, parse_diff, timeline_rows)
 from orch.scheduler import RUNNING_STATES
-from orch.tui.view import SPINNER, View, filter_tasks, light, load_views, needs_me, overview, sort_tasks, spinner_frame
+from orch.tui.view import View, filter_tasks, light, load_views, needs_me, overview, sort_tasks, spinner_frame
 from orch.web import api, server
 from orch.worktree import git
 from test_worktree import init_repo
@@ -54,36 +58,92 @@ def spec(config: Config, task_id: str, title: str, project: str = "demo") -> Pat
 
 
 @pytest.mark.parametrize(("states", "symbol", "style"), [
-    (["draft"], "○", "grey50"), (["awaiting_human", "awaiting_review"], "◆", "yellow"),
-    (["preparing", "coding", "auto_review"], SPINNER[0], "green"),
-    (["building"], "⡀", "green"), (["testing"], "⠁", "green"), (["fixing"], "⣾", "green"),
+    (["draft"], "○", "grey50"), (["awaiting_human", "awaiting_review"], "◆", "bold yellow"),
+    (["preparing"], "⡀", "green"), (["coding"], "⣄", "green"), (["auto_review"], "⣿", "green"),
+    (["building"], "⣦", "green"), (["testing"], "⣷", "green"), (["fixing"], "⣄", "orange"),
     (["queued", "changes_requested", "review_passed"], "◐", "blue"), (["failed"], "✕", "red"),
     (["merged"], "✓", "dim green"), (["abandoned"], "–", "dim grey50"),
     (["approved"], "◇", "cyan"),
 ])
 def test_lights(states: list[str], symbol: str, style: str) -> None:
     for state in states:
-        assert light({"state": state}) == (symbol, style)
+        assert light({"state": state}, animation=False) == (symbol, style)
         for alert in ("over_budget", "budget", "audit", "driver_dead"):
             dead = alert == "driver_dead" and state in RUNNING_STATES
-            expected = ("red" if state == "failed" or dead
-                        else style if state in {"approved", "merged", "abandoned"} else "yellow")
-            assert light({"state": state, "alerts": [alert]})[1] == expected
+            expected = ("orange" if dead else style if state in {"failed", "approved", "merged", "abandoned"}
+                        else "bold yellow")
+            assert light({"state": state, "alerts": [alert]}, animation=False)[1] == expected
 
 
 def test_spinner_and_dead_driver() -> None:
-    assert "".join(spinner_frame(n) for n in range(10)) == "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    assert spinner_frame(10) == spinner_frame(0)
-    assert light({"state": "coding"}, frame=3) == (spinner_frame(3, state="coding"), "green")
-    # One animation per running phase (agreed with the user).
-    phases = {"preparing": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏", "coding": "⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓",
-              "building": "⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀", "testing": "⠁⠂⠄⡀⢀⠠⠐⠈", "fixing": "⣾⣽⣻⢿⡿⣟⣯⣷"}
+    phases = {"preparing": "⡀⢀", "coding": "⣄⣠", "building": "⣦⣴", "testing": "⣷⣾", "fixing": "⣄⣠",
+              "auto_review": "⣿⣿"}
     for state, frames in phases.items():
-        assert "".join(light({"state": state}, frame=n)[0] for n in range(len(frames))) == frames
-        assert light({"state": state}, frame=len(frames))[0] == frames[0]
-    assert light({"state": "coding"}, animation=False) == ("●", "green")
-    assert light({"state": "coding", "driver_dead": True, "alerts": ["stalled"]}) == ("✕", "red")
+        task = {"state": state}
+        assert "".join(light(task, frame)[0] for frame in range(4)) == frames * 2
+        assert spinner_frame(3, False, state) == frames[0]
+        assert "".join(light(task, frame, glyphs="ascii")[0] for frame in range(4)) == "|/-\\"
+    assert light({"state": "fixing"}, 3, False, "ascii") == ("|", "orange")
+    dead = {"state": "coding", "driver_dead": True, "alerts": ["stalled"]}
+    assert "".join(light(dead, frame)[0] for frame in range(5)) == "◜◝◞◟◜"
+    assert light(dead, 3, False) == ("◜", "orange")
+    assert light(dead, glyphs="ascii") == ("?", "orange")
+    for state in ("queued", "coding"):
+        paused = {"state": state, "quota_until": "2026-12-15T00:00:00+00:00"}
+        assert light(paused, 3) == ("⧗", "blue")
+        assert light(paused, glyphs="ascii") == ("~", "blue")
     assert light({"state": "draft", "alerts": ["stalled"]})[0] == "○"
+    for state, symbol in {"awaiting_review": "!", "queued": ".", "failed": "x", "merged": "v", "approved": "+",
+                          "draft": "o", "abandoned": "-"}.items():
+        assert light({"state": state}, glyphs="ascii")[0] == symbol
+
+
+def test_timed_lights() -> None:
+    attention = {"state": "awaiting_human"}
+    waiting = {"state": "queued"}
+    with patch("orch.tui.view.time.monotonic") as clock:
+        shades = []
+        for index in range(9):
+            clock.return_value = index / 4
+            expected = "dim yellow" if index % 4 >= 2 else "bold yellow"
+            assert light(attention, 7) == ("◆", expected)
+            symbol, shade = light(waiting, 7)
+            assert symbol == "◐"
+            shades.append(shade)
+            assert light(attention, animation=False) == ("◆", "bold yellow")
+            assert light(waiting, animation=False) == ("◐", "blue")
+        assert 3 <= len(set(shades)) <= 4 and shades[0] == shades[-1]
+
+
+def test_glyph_config(tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    base = "version: 1\ncodex: {wrapper: codex}\nprofiles: {quick: {model: model, effort: high}}\n"
+    path.write_text(base, encoding="utf-8")
+    assert load_config(path).tui.glyphs == "unicode"
+    for glyphs in ("ascii", "unicode"):
+        path.write_text(base + f"tui: {{glyphs: {glyphs}}}\n", encoding="utf-8")
+        assert load_config(path).tui.glyphs == glyphs
+    path.write_text(base + "tui: {glyphs: emoji}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"tui\.glyphs"):
+        load_config(path)
+
+
+def test_overview_review_and_skipped_phases(config: Config) -> None:
+    task = {"project": "demo", "state": "testing", "round": 2}
+    detail = {"meta": {"round": 2}, "events": [
+        {"type": "state", "round": number, "to": "fixing"} for number in (1, 2, 2)]}
+    bright, dim = overview_phases(config, task, detail)
+    assert "round 2 · fix 2/4" in bright.plain and "build – ── test ● ── review ○" in bright.plain
+    assert bright.plain == dim.plain and not bright.is_same(dim)
+    config.project("demo").build = BuildSpec("build")
+    for state in ("auto_review", "awaiting_review", "review_passed", "awaiting_human", "approved"):
+        task["state"] = state
+        phases = overview_phases(config, task, detail)[0]
+        marker = "●" if state in {"auto_review", "awaiting_review"} else "✓"
+        assert phases.plain.endswith(f"build ✓ ── test ✓ ── review {marker}")
+    for state in ("merged", "failed", "draft"):
+        task["state"] = state
+        assert "\n" not in overview_phases(config, task, detail)[0].plain
 
 
 def test_filter_and_sort() -> None:
@@ -275,8 +335,8 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
         saved = json.loads(app.state_path.read_text(encoding="utf-8"))
         assert saved["project"] == "demo"
         restored = OrchApp(config)
-        async with restored.run_test(size=(120, 34)) as pilot:
-            await pilot.pause()
+        async with restored.run_test(size=(120, 34)):
+            await until(lambda: restored.populated and not restored.reading)
             assert restored.view == View(selected="D-1", text="draft", sort="id", show_done=True, animation=False)
             assert restored.query_one(DataTable).row_count == 1
 
@@ -489,6 +549,96 @@ async def until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.025)
 
 
+async def check_selection(pilot: Pilot, table: DataTable, color: str) -> None:
+    table.focus()
+    await pilot.pause()
+    for focused in (True, False):
+        assert table.has_focus == focused
+        row = table.get_row_at(table.cursor_row)
+        assert str(row[0]) == "▌"
+        line = table.render_line(int(table.show_header) + table.cursor_row)
+        bar = next(segment.style for segment in line if "▌" in segment.text)
+        signal = next(segment.style for segment in line if str(row[1]) in segment.text)
+        label = next(segment.style for segment in line if str(row[2]) in segment.text)
+        assert bar.color == Style.parse("$accent").rich_style.color and bool(bar.dim) != focused
+        assert signal.color == Style.parse(color).rich_style.color
+        assert label.bold and label.bgcolor == table.rich_style.bgcolor
+        if focused:
+            table.blur()
+            await pilot.pause()
+    table.focus()
+    await pilot.pause()
+
+
+def test_phase_strip_and_animation(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    from textual.containers import VerticalScroll
+    from textual.widgets import Static
+    from orch.tui.app import OrchApp
+
+    config.project("demo").validation = "agent+verify"
+    store = TaskStore(config.server.data_dir)
+    store.create(parse_task(spec(config, "A", "Coding task")), "quick").update(state="coding", round=2)
+    store.create(parse_task(spec(config, "B", "Draft")), "quick")
+    fixing = store.create(parse_task(spec(config, "F", "Fixing task")), "quick")
+    fixing.update(state="fixing", round=2)
+    for number in (1, 2):
+        fixing.events.append("state", round=number, to="fixing")
+    monkeypatch.setattr(api, "driver_alive", lambda task: task.id in {"A", "F"})
+    monkeypatch.setattr(data.LocalBackend, "list_agents", lambda self: [])
+
+    async def exercise() -> None:
+        app = OrchApp(config)
+        app.view.sort = "id"
+        async with app.run_test(size=(120, 24)) as pilot:
+            await until(lambda: app.details is not None or app.read_warning)
+            assert app.details is not None, app.query_one("#status", Static).content
+            table = app.query_one("#tasks", DataTable)
+            await check_selection(pilot, table, "green")
+            assert str(table.get_cell("B", "bar")) == " "
+            strip = app.query_one("#overview-strip", Static)
+            body = app.query_one("#overview", Static)
+            scroll = app.query_one("#page-scroll", VerticalScroll)
+            assert "coding · round 2\nprepare ✓ ── code ● ── verify –" in str(strip.content)
+            scroll.scroll_to(y=3, animate=False, immediate=True)
+            await pilot.pause()
+            offset = scroll.scroll_y
+            assert offset > 0
+            with patch.object(body, "update", wraps=body.update) as update, \
+                    patch.object(table, "update_cell", wraps=table.update_cell) as cells:
+                first = str(table.get_cell("A", "light"))
+                assert str(strip.content).startswith(first)
+                for _ in range(2):
+                    app.advance_spinners()
+                    second = str(table.get_cell("A", "light"))
+                    assert {first, second} == {"⣄", "⣠"} and str(strip.content).startswith(second)
+                    first = second
+                await pilot.pause()
+                assert scroll.scroll_y == offset
+                update.assert_not_called()
+                assert {call.args[:2] for call in cells.call_args_list} == {("A", "light"), ("F", "light")}
+            await pilot.press("v")
+            assert not app.view.animation and str(strip.content).startswith("⣄")
+            await pilot.press("[")
+            await app.workers.wait_for_complete()
+            assert app.details is not None and app.details["meta"]["id"] == "F"
+            assert "code ● (fix 1/4)" in str(strip.content)
+            assert str(strip.content).startswith("⣄ fixing · round 2 · fix 1/4")
+            await pilot.press("v")
+            assert app.view.animation
+            await pilot.resize_terminal(80, 28)
+            selector = app.query_one("#selector", Static)
+            assert selector.display
+            frames = set()
+            for _ in range(2):
+                app.advance_spinners()
+                symbol = str(table.get_cell("F", "light"))
+                frames.add(symbol)
+                assert symbol in str(selector.content) and str(strip.content).startswith(symbol)
+            assert frames == {"⣄", "⣠"}
+
+    asyncio.run(exercise())
+
+
 def test_detail_pages_and_gantt(config: Config) -> None:
     from textual.widgets import DataTable, Markdown, OptionList, SelectionList, Static, Tabs
     from orch.tui.app import OrchApp
@@ -591,7 +741,7 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
             body = app.query_one("#page-text", Static)
             await until(lambda: "live command" in str(body.content))
             row = app.query_one("#tasks", DataTable).get_row("A")
-            assert list(map(str, row[1:4])) == ["A", "coding", "r2"]
+            assert list(map(str, row[2:5])) == ["A", "coding", "r2"]
             assert str(body.content).count("live command") == 1
             assert "live" in str(app.query_one("#header", Static).content)
             remove_state(config.server.data_dir)
@@ -650,11 +800,12 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             app.refresh_data()
             await until(lambda: table.row_count == 1)
             assert str(badge.label) == "Agents 1/2" and table.has_focus
+            await check_selection(pilot, table, "green")
             assert "slots 1/2 · demo 1/1 (full) · waiting 0" in str(app.query_one("#agent-slots", Static).content)
             row = table.get_row("A")
-            assert list(map(str, row[1:10])) == [
+            assert list(map(str, row[2:11])) == [
                 "A", "demo", "coding", "r4", "gpt-model / high", "session2", "1m05s", "150/100", "63.5 MB"]
-            assert row[8].spans[0].style == "red"
+            assert row[9].spans[0].style == "red"
             assert str(row[-1]).startswith("Compile the project") and str(row[-1]).endswith("…")
             for value in (activity, "session2-restarted", "codex.exe 4120", "└─ node 4188", "   └─ rg 5090"):
                 assert value in str(detail.content)
@@ -670,7 +821,8 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             rows[0]["quota_until"] = reset.isoformat()
             app.refresh_data()
             await until(lambda: f"C · {reason}" in str(detail.content))
-            assert str(table.get_row("A")[3]) == reason
+            assert str(table.get_row("A")[4]) == reason
+            assert str(table.get_cell("A", "light")) == "⧗"
             assert clear_worker(config.server.data_dir, "codex")
             del rows[0]["quota_until"]
             config.limits.max_parallel_workers = 2
@@ -741,6 +893,7 @@ def test_narrow_layout(config: Config, width: int) -> None:
     from textual.widgets import Static
     from orch.tui.app import OrchApp
 
+    config.tui.glyphs = "ascii"
     store = TaskStore(config.server.data_dir)
     for name in ("A", "B"):
         store.create(parse_task(spec(config, name, "Task " + name)), "quick")
@@ -750,11 +903,15 @@ def test_narrow_layout(config: Config, width: int) -> None:
         async with app.run_test(size=(width, 30 if width == 80 else 20)) as pilot:
             await until(lambda: app.details is not None)
             first = app.view.selected
+            assert str(app.table.get_cell(first, "bar")) == ">"
+            assert str(app.table.get_cell(first, "light")) == "o"
             assert not app.query_one("#projects").display and not app.query_one("#left").display
             assert app.query_one("#overview").display and app.query_one("#actions").display
             assert app.query_one("#right").size.width == width
             await pilot.press("]")
             assert app.view.selected != first
+            assert str(app.table.get_cell(first, "bar")) == " "
+            assert str(app.table.get_cell(app.view.selected, "bar")) == ">"
             await pilot.press("[")
             assert app.view.selected == first
             if width == 80:
@@ -889,7 +1046,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.pause()
             table = app.query_one("#autopilot-runs", DataTable)
             await until(lambda: table.row_count == 3)
-            signal, project, milestone, status, merged, _ = table.get_row_at(2)
+            await check_selection(pilot, table, "yellow")
+            _, signal, project, milestone, status, merged, _ = table.get_row_at(2)
             assert (str(signal), str(project), str(milestone), status, merged) == ("✕", "other", "", "error", "0/0")
             assert app.view.mode == "autopilot" and isinstance(app.backend, data.ServerBackend)
             detail = str(app.query_one("#run-detail", Static).content)

@@ -34,7 +34,7 @@ from orch.tui.detail import TaskPages
 from orch.tui.dialogs import ApproveDialog, GroupsDialog, HelpDialog, MergeDialog, ProjectDialog, TaskDialog
 from orch.tui.settings import SettingsView
 from orch.tui.view import (
-    SORTS, Mode, View, filter_tasks, light, light_group, load_preferences, needs_me, overview, save_views, sort_tasks,
+    SORTS, Lights, Mode, StatusTable, View, filter_tasks, load_preferences, needs_me, overview, save_views, sort_tasks,
 )
 
 
@@ -77,7 +77,7 @@ class OrchApp(App[None]):
     BINDINGS = [
         ("slash", "filter", "Filter"), ("escape", "task_focus", "Tasks"),
         ("f", "groups", "State groups"), ("h", "done", "Show done"), ("o", "sort", "Sort"),
-        ("A", "animation", "Animation"), ("p", "project", "Next project"),
+        ("v,A", "animation", "Animation"), ("p", "project", "Next project"),
         *((str(n), f"jump({n - 1})", "Project") for n in range(1, 10)),
         ("s", "submit", "Submit"), ("x", "abort", "Abort"), ("r", "reopen", "Reopen"),
         ("a", "approve", "Approve"), ("S", "start_server", "Start server"),
@@ -137,6 +137,10 @@ class OrchApp(App[None]):
     def view(self) -> View:
         return self.views.setdefault(self.project, View())
 
+    @property
+    def lights(self) -> Lights:
+        return Lights(self.frame, self.view.animation, self.config.tui.glyphs)
+
     def compose(self) -> ComposeResult:
         yield Static("orch", id="header", markup=False)
         yield Tabs(*(Tab(Content(f"{p or 'All'} 0"), id=f"project-{i}") for i, p in enumerate(self.projects)),
@@ -149,8 +153,7 @@ class OrchApp(App[None]):
             with Vertical(id="left"):
                 yield Input(value=self.view.text, placeholder="/ filter by id or title", id="filter")
                 yield Static(id="ordering", markup=False)
-                yield DataTable(id="tasks", cursor_type="row", show_header=False, show_row_labels=False,
-                                cell_padding=1)
+                yield StatusTable("tasks", show_header=False)
             with Vertical(id="right"):
                 yield TaskPages()
                 yield ProjectChart()
@@ -163,10 +166,14 @@ class OrchApp(App[None]):
 
     def on_mount(self) -> None:
         self.main_screen = self.screen
-        self.table = self.query_one("#tasks", DataTable)
+        self.table = self.query_one("#tasks", StatusTable)
+        self.selector = self.query_one("#selector", Static)
+        self.task_pages = self.query_one(TaskPages)
+        for table in self.query(StatusTable):
+            table.glyphs = self.config.tui.glyphs
         self.agent_panel = self.query_one(AgentsView)
         self.run_panel = self.query_one(AutopilotView)
-        self.table.add_column("Light", key="light", width=2)
+        self.table.add_status_columns()
         self.table.add_column("Task", key="task")
         self._layout_panes()
         self.main_screen.query_one("#tasks" if self.view.mode == "tasks" and self.view.sidebar
@@ -188,7 +195,7 @@ class OrchApp(App[None]):
 
     def on_resize(self, event: events.Resize) -> None:
         if hasattr(self, "table"):
-            self._layout_panes()
+            self.call_later(self._layout_panes)
 
     def _layout_panes(self) -> None:
         narrow = self.size.width < 100
@@ -223,7 +230,7 @@ class OrchApp(App[None]):
         self.agent_panel.display = agents
         screen.query_one(TaskPages).display = not chart and not agents and not settings and not runs
         if runs:
-            self.run_panel.set_runs(self.runs, self.project, self.frame, self.view.animation)
+            self.run_panel.set_runs(self.runs, self.project, self.lights, self.tasks)
             self._actions()
         if agents or runs:
             self.next_poll = min(self.next_poll, monotonic() + 2)
@@ -304,7 +311,7 @@ class OrchApp(App[None]):
             if self.view.mode == "gantt" and self.size.width >= 60:
                 self.main_screen.query_one(ProjectChart).load(self.backend, self.project)
             if self.view.mode == "autopilot":
-                self.run_panel.set_runs(self.runs, self.project, self.frame, self.view.animation)
+                self.run_panel.set_runs(self.runs, self.project, self.lights, self.tasks)
             self.populated = True
             self._header()
             self._update_agents()
@@ -381,6 +388,8 @@ class OrchApp(App[None]):
             if backend is self.backend and self.table.is_attached:
                 self.tasks = rows
                 self.slot_data = slots
+                if self.view.mode == "autopilot":
+                    self.run_panel.set_runs(self.runs, self.project, self.lights, self.tasks)
                 self._header()
                 self._update_agents()
                 self._rows(refresh_detail=selected)
@@ -415,8 +424,10 @@ class OrchApp(App[None]):
                 elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(tick)
                 server += f" · {max(0, int(elapsed.total_seconds()))}s"
         project_name = f"p {self.project or 'All'}    " if self.size.width < 100 else ""
+        attention = "!" if self.config.tui.glyphs == "ascii" else "◆"
         self.main_screen.query_one("#header", Static).update(
-            f"orch    {project_name}server {server}    needs me ◆{sum(map(needs_me, rows))}    running {running}/{limit}")
+            f"orch    {project_name}server {server}    needs me {attention}{sum(map(needs_me, rows))}"
+            f"    running {running}/{limit}")
 
     def _project_tasks(self) -> list[Row]:
         return [t for t in self.tasks if not self.project or t["project"] == self.project]
@@ -425,12 +436,14 @@ class OrchApp(App[None]):
         if self.view.mode != "agents":
             return
         panel = self.agent_panel
-        rows = [agent for agent in self.agents if not self.project or agent["project"] == self.project]
-        waiting = [task for task in self._project_tasks() if task.get("waiting")]
+        tasks = {task["id"]: task for task in self._project_tasks()}
+        rows = [tasks.get(agent["task"], {}) | agent for agent in self.agents
+                if not self.project or agent["project"] == self.project]
+        waiting = [task for task in tasks.values() if task.get("waiting")]
         focus_changed = ((bool(panel.rows) != bool(rows))
                          and (panel.table.has_focus or panel.query_one("#agent-info").has_focus))
         sidebar_width = 37 if self.size.width >= 100 and self.main_screen.query_one("#left").display else 0
-        panel.update_rows(rows, self.slot_data, self.project, waiting, self.frame, self.view.animation,
+        panel.update_rows(rows, self.slot_data, self.project, waiting, self.lights,
                           self.size.width - sidebar_width - 1)
         if focus_changed:
             self.main_screen.query_one(self._view_target()).focus()
@@ -458,19 +471,20 @@ class OrchApp(App[None]):
                        or any(self.table.columns[ColumnKey(n.lower())].width < w for n, w in zip(names, widths)))
             if rebuild:
                 self.table.clear(columns=True)
-                self.table.add_column("Light", key="light", width=1)
+                self.table.add_status_columns()
                 for name, width in zip(names, widths):
                     self.table.add_column(name, key=name.lower(), width=width)
+            lights = self.lights
             for index, (task, row) in enumerate(zip(rows, cells)):
                 if not rebuild and task == self.visible_tasks[index]:
                     continue
-                symbol, style = light(task, self.frame, view.animation)
-                values = [Content.styled(symbol, style), *map(Content, row)]
                 if rebuild:
-                    self.table.add_row(*values, key=task["id"])
+                    self.table.add_row(self.table.bar(index), lights.cell(task), *map(Content, row), key=task["id"])
                 else:
-                    for column, value in zip(["Light", *names], values):
-                        self.table.update_cell(task["id"], column.lower(), value)
+                    self.table.update_light(task["id"], lights.cell(task))
+                    for column, value in zip(names, row):
+                        if self.table.get_cell(task["id"], column.lower()) != value:
+                            self.table.update_cell(task["id"], column.lower(), Content(value))
             self.list_project = self.project
             self.visible_tasks = rows
         if selected:
@@ -565,20 +579,38 @@ class OrchApp(App[None]):
 
     def _overview(self, *, refresh: bool = False) -> None:
         task = self.task
-        pages = self.main_screen.query_one(TaskPages)
+        pages = self.task_pages
         page = pages.query_one("#pages", Tabs).active or "page-overview"
-        value: Content | str = "Loading…" if task else "No task selected"
-        selector: Content | str = "No task selected"
+        value = "Loading…" if task else "No task selected"
+        pages.set_strip(task if page == "page-overview" else None, self.details, self.config)
         if task:
-            symbol, style = light(task, self.frame, self.view.animation)
-            selector = Content.assemble("◀ ", (symbol, style), f" {task['id']}  {task['state']} ▶")
+            self._selected_lights(task, self.table.get_cell(task["id"], "light"), self.lights)
             if self.planned and task["id"] == self.planned["id"]:
                 value = f"{task['id']} · {task['title']}\n{task['project']} · Planned, awaiting submission"
             elif self.details and page == "page-overview":
-                value = Content.assemble((symbol, style), " ", task["state"], "\n",
-                                         overview(self.config, task, self.details, self.tasks))
-        self.main_screen.query_one("#selector", Static).update(selector)
+                value = overview(self.config, task, self.details, self.tasks)
+        else:
+            self.selector.update("No task selected")
         pages.set_page(page.removeprefix("page-"), self.view.selected or "", self.details, self.backend, value, refresh)
+
+    def _selected_lights(self, task: Row, cell: Content, lights: Lights) -> None:
+        if self.selector.display:
+            value = Content.assemble("◀ ", cell, f" {task['id']}  {task['state']} ▶")
+            if not isinstance(self.selector.content, Content) or not value.is_same(self.selector.content):
+                self.selector.update(value, layout=False)
+        self.task_pages.update_light(task, cell, lights)
+
+    def _refresh_lights(self) -> None:
+        lights = self.lights
+        if self.view.mode == "autopilot":
+            self.run_panel.update_lights(lights)
+        if self.view.mode == "agents":
+            self.agent_panel.update_lights(lights)
+        for task in self.visible_tasks:
+            cell = lights.cell(task)
+            self.table.update_light(task["id"], cell)
+            if task["id"] == self.selected_id:
+                self._selected_lights(task, cell, lights)
 
     def advance_spinners(self) -> None:
         if not self.view.animation or not self.table.is_attached:
@@ -587,18 +619,7 @@ class OrchApp(App[None]):
         if not screens or screens[-1] is not self.main_screen:
             return
         self.frame += 1
-        if self.view.mode == "autopilot":
-            self.run_panel.update_lights(self.frame, True)
-            return
-        if self.view.mode == "agents":
-            self.agent_panel.update_lights(self.frame)
-        for task in self.visible_tasks:
-            if light_group(task) == "running":
-                symbol, style = light(task, self.frame)
-                self.table.update_cell(task["id"], "light", Content.styled(symbol, style))
-                if self.view.mode != "agents" and task["id"] == self.selected_id and 60 <= self.size.width < 100:
-                    self.main_screen.query_one("#selector", Static).update(
-                        Content.assemble("◀ ", (symbol, style), f" {task['id']}  {task['state']} ▶"))
+        self._refresh_lights()
 
     @on(Tabs.TabActivated, "#pages")
     def change_page(self) -> None:
@@ -839,14 +860,7 @@ class OrchApp(App[None]):
 
     def action_animation(self) -> None:
         self.view.animation = not self.view.animation
-        if self.view.mode == "autopilot":
-            self.run_panel.update_lights(self.frame, self.view.animation)
-        for task in self.visible_tasks:
-            symbol, style = light(task, self.frame, self.view.animation)
-            self.table.update_cell(task["id"], "light", Content.styled(symbol, style))
-        self._overview()
-        if self.view.mode == "agents":
-            self.agent_panel.update_lights(self.frame, self.view.animation)
+        self._refresh_lights()
 
     def action_groups(self) -> None:
         def apply(groups: list[str] | None) -> None:
