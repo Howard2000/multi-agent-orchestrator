@@ -9,6 +9,7 @@ milestones:
   - { id: MS-stats, title: "Statistics and evaluation (M4)", due: 2027-01-06 }
   - { id: MS-ux, title: "TUI polish: status animations and tray", due: 2026-12-15 }
   - { id: MS-polish, title: "TUI polish, part 2 (autopilot run)", due: 2027-01-11 }
+  - { id: MS-autopilot2, title: "Autopilot fixes from the MS-polish run", due: 2027-01-13 }
   - { id: MS-map, title: "Project map as a Settings tour (design to be discussed)", due: 2027-01-20 }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
 tasks:
@@ -36,3 +37,6 @@ tasks:
   - { id: O-018, milestone: MS-polish, title: "Clickable key hints in the TUI action and key bars (a click runs the same action with the same enablement as the key); the help dialog lists every binding, including v", start: 2027-01-04, days: 1 }
   - { id: O-020, milestone: MS-polish, title: "Stats follow-ups: skip unreadable task metadata in orch stats/rejections; do not mark uncategorized as recurring", start: 2027-01-04, days: 1 }
   - { id: O-019, milestone: MS-ux, title: "Tray: Open TUI focuses the running TUI instead of opening another; Restart server (tray item and orch server restart)", start: 2027-01-05, days: 2 }
+  # Found in the MS-polish run (2026-12-15): stale TUI config, resume keeps old budgets, timed-out tests
+  # counted as passed by default, planner asking Codex to run the full suite, merged-to-base items = foreign.
+  - { id: O-021, milestone: MS-autopilot2, title: "Autopilot fixes: TUI start/resume reloads config; resume refreshes budgets from config; items already merged to base and contained in the integration branch count as done; planner prompt never asks Codex to run the full suite; tests default to timeout_is_pass false", start: 2027-01-12, days: 2 }
