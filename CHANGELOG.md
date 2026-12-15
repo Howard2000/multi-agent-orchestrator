@@ -7,6 +7,13 @@
 - Review rejections can carry categories and a lesson: `orch review --request-changes FILE --category tests,scope --lesson "..."`; the headless planner fills them in its reviews.
 - `orch rejections PROJECT [--since] [--min-tasks N] [--json] [--append-rules]`: recurring rejection categories and suggested standing rules; `--append-rules` appends new lessons under `## Learned from reviews` in the project's standing rules file.
 
+**TUI and tray**
+- Status lights show the phase: braille dots fill from the bottom up (prepare, code, build/verify, test; fixing in orange); tasks that need you blink; queued tasks breathe; `⧗` for a quota pause; rotating arrows while a dead driver is recovered. `v` toggles animation; `tui.glyphs: ascii` for fonts without braille.
+- The Overview starts with a live phase strip (`prepare ✓ ── code ● ── build ○ …`, round and fix count).
+- The selected row is marked by an accent bar and keeps its colours.
+- The tray brings an already open TUI to the front instead of opening another, and task items jump to that task.
+- `orch server restart` and **Restart server** in the tray restart the server with its current settings; task drivers and autopilot runs keep running.
+
 ## 0.2.1
 
 - Fixed: on Windows, reading task metadata (and other shared state files: autopilot run state, integration registry, quota blocks, notification state, TUI preferences, `server.json`, `orch.yaml`) could fail with a permission error while another process was replacing the file. Reads now retry briefly.
