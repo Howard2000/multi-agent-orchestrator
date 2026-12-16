@@ -118,7 +118,7 @@ def test_write_guards(config: Config) -> None:
 
 def test_l2_routes_absent(config: Config, spec: Path) -> None:
     with running(config, token="secret", launch=launch) as server:
-        assert post(server, "/api/v1/tasks", {"spec": str(spec), "ignore_deps": True})[0] == 201
+        assert post(server, "/api/v1/tasks", {"spec": str(spec), "ignore_deps": True}, timeout=30)[0] == 201
         for action in ("approve", "merge", "mark-merged", "clean"):
             assert post(server, f"/api/v1/tasks/T-1/{action}", {})[0] == 404
 

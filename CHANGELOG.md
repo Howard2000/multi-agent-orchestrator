@@ -6,6 +6,7 @@
 - `orch stats [--project] [--since] [--by profile|tag|profile,tag] [--json]`: tasks, merged, rejection rate, tokens, wall time and Codex turns per merged task, derived from the event logs only.
 - Review rejections can carry categories and a lesson: `orch review --request-changes FILE --category tests,scope --lesson "..."`; the headless planner fills them in its reviews.
 - `orch rejections PROJECT [--since] [--min-tasks N] [--json] [--append-rules]`: recurring rejection categories and suggested standing rules; `--append-rules` appends new lessons under `## Learned from reviews` in the project's standing rules file.
+- Fixed: `orch stats` and `orch rejections` skip tasks with unreadable metadata and name them in a warning on stderr, instead of failing; `uncategorized` rejections are never marked recurring or turned into suggested rules.
 
 **TUI and tray**
 - Status lights show the phase: braille dots fill from the bottom up (prepare, code, build/verify, test; fixing in orange); tasks that need you blink; queued tasks breathe; `⧗` for a quota pause; rotating arrows while a dead driver is recovered. `v` toggles animation; `tui.glyphs: ascii` for fonts without braille.
