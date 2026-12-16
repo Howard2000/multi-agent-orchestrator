@@ -71,7 +71,8 @@ def summarize(tasks: list["TaskStats"], *, min_tasks: int = 2) -> list[CategoryS
                     lessons.append(lesson)
     for summary in summaries.values():
         summary.tasks.sort()
-        summary.recurring = len(summary.tasks) >= min_tasks
+        # "uncategorized" means no category was given, not a pattern.
+        summary.recurring = summary.category != UNCATEGORIZED and len(summary.tasks) >= min_tasks
     return sorted(summaries.values(), key=lambda s: (not s.recurring, -len(s.tasks), -s.rejections, s.category))
 
 
@@ -80,7 +81,7 @@ def suggest_rules(summaries: Iterable[CategorySummary], existing_rules: str) -> 
     suggestions = []
     seen: set[str] = set()
     for summary in summaries:
-        if not summary.recurring:
+        if not summary.recurring or summary.category == UNCATEGORIZED:
             continue
         for lesson in summary.lessons:
             key = " ".join(lesson.lower().split())

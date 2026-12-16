@@ -3,14 +3,14 @@
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import math
 from statistics import mean
 from typing import TypedDict
 
 from orch.rejections import CATEGORIES, UNCATEGORIZED
 from orch.states import State
-from orch.store import TaskRecord, TaskStore
+from orch.store import StoreError, TaskRecord, TaskStore
 
 
 class RejectionEvent(TypedDict):
@@ -110,12 +110,13 @@ def task_stats(record: TaskRecord) -> TaskStats:
     builds = [event for event in events if event.get("type") == "build"]
     meta = record.meta
     profile = meta["profile"]
+    tags = meta.get("tags")
     first_profile = codex[0].get("profile") if codex else None
     start_profile = first_profile if isinstance(first_profile, str) else profile
     return TaskStats(
         id=record.id,
         project=meta["project"],
-        tags=list(meta.get("tags", [])),
+        tags=[tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else [],
         state=meta["state"],
         profile=profile,
         start_profile=start_profile,
@@ -184,16 +185,34 @@ def totals(tasks: Iterable[TaskStats]) -> GroupStats:
     return _group(list(tasks), {})
 
 
-def collect(store: TaskStore, *, project: str | None = None, since: date | None = None) -> list[TaskStats]:
-    tasks = []
-    for record in store.list():
-        meta = record.meta
-        if meta["state"] == State.DRAFT or (project is not None and meta["project"] != project):
-            continue
-        if since is not None and datetime.fromisoformat(meta["created"]).date() < since:
+def collect(
+    store: TaskStore, *, project: str | None = None, since: date | None = None, skipped: list[str] | None = None,
+) -> list[TaskStats]:
+    if not store.tasks_dir.exists():
+        return []
+
+    tasks: list[tuple[datetime, TaskStats]] = []
+    for path in sorted(store.tasks_dir.iterdir()):
+        if not path.is_dir():
             continue
         try:
-            tasks.append(task_stats(record))
-        except OSError:
-            continue
-    return tasks
+            record = store.load(path.name)
+            meta = record.meta
+            if not isinstance(meta, dict) or not all(
+                isinstance(meta.get(key), str) for key in ("state", "project", "created", "profile")
+            ):
+                raise ValueError("invalid task metadata")
+            created = datetime.fromisoformat(meta["created"])
+            if meta["state"] == State.DRAFT or (project is not None and meta["project"] != project):
+                continue
+            if since is not None and created.date() < since:
+                continue
+            # Treat timestamps without an offset as UTC for sorting.
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            tasks.append((created, task_stats(record)))
+        except (StoreError, OSError, KeyError, TypeError, ValueError):
+            if skipped is not None:
+                skipped.append(path.name)
+    tasks.sort(key=lambda entry: entry[0])
+    return [task for _, task in tasks]

@@ -1,5 +1,7 @@
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -136,6 +138,29 @@ def test_rejections_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture
     }
     assert invoke(env, "rejections", "demo", "--since", "2026-11-03") == 0
     assert capsys.readouterr().out == "No rejections.\n"
+
+
+def test_stats_and_rejections_cli_skip_unreadable_metadata(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    _recurring_rejections(env)
+    commands = [("stats",), ("rejections", "demo"), ("stats", "--json"), ("rejections", "demo", "--json")]
+    expected = []
+    for args in commands:
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            assert invoke(env, *args) == 0
+        expected.append(stdout.getvalue())
+        assert stderr.getvalue() == ""
+
+    bad = env.store.create(replace(parse_task(env.spec), id="bad"), "quick")
+    (bad.dir / "meta.json").write_text("{", encoding="utf-8")
+    for args, baseline in zip(commands, expected, strict=True):
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            assert invoke(env, *args) == 0
+        output = stdout.getvalue()
+        assert output == baseline
+        assert stderr.getvalue() == "warning: skipped 1 task(s) with unreadable metadata: bad\n"
+        if "--json" in args:
+            assert isinstance(json.loads(output), dict)
 
 
 def test_rejections_cli_empty_store_and_usage(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:

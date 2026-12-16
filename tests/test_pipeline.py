@@ -725,23 +725,24 @@ def test_abort_during_validation(pipeline_env: PipelineEnv, step: str) -> None:
     else:
         project.tests = [CommandTest("hanging", command, timeout_sec=9)]
     abort = threading.Event()
+    finished = threading.Event()
 
     def cancel() -> None:
-        deadline = time.monotonic() + 6
-        while time.monotonic() < deadline:
+        while not finished.wait(0.02):
             if ready.exists() and ready.read_text(encoding="utf-8").strip():
                 abort.set()
                 return
-            time.sleep(0.02)
 
     thread = threading.Thread(target=cancel)
     thread.start()
     try:
         record = env.run(RunOptions(abort=abort))
     finally:
-        thread.join(timeout=7)
+        finished.set()
+        thread.join()
     assert abort.is_set() and record.state == State.ABANDONED
-    assert not record.events.read({step})[0]["ok"]
+    validation, = record.events.read({step})
+    assert not validation["ok"] and not validation["timed_out"]
     assert record.meta["pid"] is None
     assert_dead(int(ready.read_text(encoding="utf-8")))
 

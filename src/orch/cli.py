@@ -769,10 +769,18 @@ def _stats_wall_time(seconds: float | None) -> str:
     return f"-{duration}" if rounded < 0 else duration
 
 
+def _warn_skipped(skipped: list[str]) -> None:
+    if skipped:
+        print(f"warning: skipped {len(skipped)} task(s) with unreadable metadata: {', '.join(skipped)}",
+              file=sys.stderr)
+
+
 def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
     if args.project is not None:
         config.project(args.project)
-    tasks = stats.collect(store, project=args.project, since=args.since)
+    skipped: list[str] = []
+    tasks = stats.collect(store, project=args.project, since=args.since, skipped=skipped)
+    _warn_skipped(skipped)
     by = tuple(args.by.split(","))
     groups = stats.aggregate(tasks, by)
     total = stats.totals(tasks)
@@ -810,7 +818,9 @@ def _rejections_command(config: Config, store: TaskStore, args: argparse.Namespa
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
-    tasks = stats.collect(store, project=project.name, since=args.since)
+    skipped: list[str] = []
+    tasks = stats.collect(store, project=project.name, since=args.since, skipped=skipped)
+    _warn_skipped(skipped)
     summaries = rejections.summarize(tasks, min_tasks=args.min_tasks)
     suggestions = rejections.suggest_rules(summaries, existing)
     if args.append_rules and path is not None:
