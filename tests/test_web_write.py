@@ -21,12 +21,13 @@ from test_web_server import running
 
 
 def post(server: Any, path: str, body: object, *, token: str | None = "secret",
-         content_type: str = "application/json", **headers: str) -> tuple[int, dict[str, str], dict]:
+         content_type: str = "application/json", timeout: float = 3,
+         **headers: str) -> tuple[int, dict[str, str], dict]:
     headers["Content-Type"] = content_type
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     data = body if isinstance(body, bytes) else json.dumps(body).encode()
-    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
     try:
         connection.request("POST", path, data, headers)
         response = connection.getresponse()
@@ -80,7 +81,10 @@ def test_write_attribution_header(config: Config, store: TaskStore, spec: Path,
     with running(config, token="secret", launch=launch) as server:
         config.limits.max_parallel_workers = 0
         headers = {} if claimed is None else {"X-Orch-By": claimed}
-        assert post(server, "/api/v1/tasks", {"spec": str(spec), "ignore_deps": True}, **headers)[0] == 201
+        # The response waits for Git and task-store writes, which can be slow on Windows.
+        status, _, _ = post(server, "/api/v1/tasks", {"spec": str(spec), "ignore_deps": True},
+                            timeout=30, **headers)
+        assert status == 201
         assert store.load("T-1").events.read({"human"})[-1]["by"] == recorded
 
 

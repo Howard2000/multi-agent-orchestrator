@@ -1,5 +1,6 @@
 """Status lights, list ordering, overview formatting and viewer preferences."""
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from itertools import groupby
@@ -11,6 +12,7 @@ from typing import Any, Literal
 
 from textual.content import Content
 from textual.coordinate import Coordinate
+from textual.style import Style
 from textual.widgets import DataTable
 
 from orch.attention import light_group, needs_me
@@ -43,6 +45,14 @@ LIGHTS = {
     "approved": ("◇", "cyan"), "abandoned": ("–", "dim grey50"),
     "quota": ("⧗", "blue"), "recovering": ("◜", "orange"),
 }
+
+
+def key_hints(hints: Iterable[tuple[str, str]], separator: str = "   ") -> Content:
+    """Join literal labels with click actions on the labels that have one."""
+    return Content(separator).join(
+        Content.styled(label, Style.from_meta({"@click": f"app.{action}"})) if action else Content(label)
+        for action, label in hints
+    )
 
 
 def sparkline(values: list[float | None], width: int, glyphs: str = "unicode") -> str:

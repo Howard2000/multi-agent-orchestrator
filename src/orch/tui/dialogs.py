@@ -245,40 +245,62 @@ class GroupsDialog(Dialog):
         self.dismiss(self.query_one(SelectionList).selected)
 
 
+HELP_KEYS: list[tuple[str, str]] = [
+    ("p / 1–9", "Next project / jump to tab"),
+    ("/", "Filter by task id or title"),
+    ("Enter / Esc", "Leave filter"),
+    ("f", "Choose state groups"),
+    ("h", "Show or hide completed tasks"),
+    ("o", "Cycle sort order"),
+    ("v / A", "Toggle animation"),
+    ("g", "Switch Tasks / Gantt view"),
+    ("w", "Open Agents view"),
+    ("u", "Open Autopilot view"),
+    (",", "Open Settings"),
+    ("b", "Show or hide the task list"),
+    ("+ / =", "Gantt: zoom in"),
+    ("-", "Gantt: zoom out"),
+    ("← / →", "Gantt: pan earlier / later"),
+    ("Home", "Gantt: fit"),
+    ("Enter", "Gantt / Agents: open the selected task"),
+    ("l", "Agents: open the selected task log"),
+    ("[ / ]", "Previous / next task"),
+    ("t", "Events page: filter by type"),
+    ("↓ / Enter", "Focus detail page content"),
+    ("j / k", "Next / previous file on detail pages"),
+    ("↑ / ↓", "Select task"),
+    ("Tab", "Next control / switch narrow pane"),
+    ("← / →", "Change focused tab"),
+    ("s", "Tasks: submit a task spec"),
+    ("x", "Abort task"),
+    ("r", "Tasks: reopen failed task"),
+    ("a", "Tasks: approve task"),
+    ("m", "Merge approved task"),
+    ("S", "Start server"),
+    ("s", "Autopilot: Stop the selected run"),
+    ("r", "Autopilot: Start or Resume the selected run"),
+    ("a", "Autopilot: Accept the selected run"),
+    ("n", "Settings (All): add project"),
+    ("R", "Settings: restart server"),
+    ("C", "Settings: commit config"),
+    ("Ctrl+S", "Settings: review & save"),
+    ("Ctrl+Z", "Settings: discard edits"),
+    ("Esc", "Settings: abort the running doctor"),
+    ("?", "Open help"),
+    ("Esc", "Close dialog"),
+    ("q", "Quit"),
+]
+
+
 class HelpDialog(Dialog):
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             yield Label("Keyboard shortcuts", classes="heading")
-            yield Static(
-                "p / 1–9   Next project / jump to tab\n"
-                "/         Filter by task id or title\n"
-                "Enter/Esc Leave filter\n"
-                "f         Choose state groups\n"
-                "h         Show or hide completed tasks\n"
-                "o         Cycle sort order\n"
-                "A         Toggle animation\n"
-                "g         Switch Tasks / Gantt view\n"
-                "w         Open Agents view\n"
-                ",         Edit settings (Ctrl+S review, Ctrl+Z discard)\n"
-                "b         Show or hide the task list\n"
-                "+ / -     Gantt: zoom    ← / →  pan    Home  fit\n"
-                "Enter     Gantt / Agents: open the selected task\n"
-                "l         Agents: open the selected task log\n"
-                "[ / ]     Previous / next task\n"
-                "t         Events page: filter by type\n"
-                "↑ / ↓     Select task\n"
-                "Tab       Next control / switch narrow pane\n"
-                "← / →     Change focused tab\n"
-                "s         Submit a task spec\n"
-                "x         Abort task\n"
-                "r         Reopen failed task\n"
-                "a         Approve task\n"
-                "m         Merge approved task\n"
-                "S         Start server\n"
-                "? / Esc   Help / close dialog\n"
-                "q         Quit"
-            )
+            rows = [f"{keys:<12}{description}" for keys, description in HELP_KEYS]
+            rows.append("Click a key hint in the bottom bars to run it.")
+            yield Static("\n".join(rows), markup=False)
             yield Button("Close", id="cancel")
+
 
 class ConfigDiffDialog(Dialog):
     DEFAULT_CSS = """
