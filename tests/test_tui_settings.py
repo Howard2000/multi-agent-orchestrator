@@ -198,6 +198,10 @@ def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.Monke
             assert load_config(path).limits.max_parallel_workers == 4
             hints = str(app.query_one("#settings-hints", Static).content)
             assert "press R" in hints and "press C" in hints
+            content = app.query_one("#settings-hints", Static).content
+            assert [span.style.meta for span in content.spans] == [
+                {"@click": "app.settings_restart"}, {"@click": "app.settings_commit"},
+            ]
             stage.assert_not_called()
             app.query_one("#settings-sections").focus()
             await pilot.press("R")

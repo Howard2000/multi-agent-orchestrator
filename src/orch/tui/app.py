@@ -35,7 +35,7 @@ from orch.tui.detail import TaskPages
 from orch.tui.dialogs import ApproveDialog, GroupsDialog, HelpDialog, MergeDialog, ProjectDialog, TaskDialog
 from orch.tui.settings import SettingsView
 from orch.tui.view import (
-    SORTS, Lights, Mode, StatusTable, View, filter_tasks, heartbeat, load_preferences, needs_me, overview,
+    SORTS, Lights, Mode, StatusTable, View, filter_tasks, heartbeat, key_hints, load_preferences, needs_me, overview,
     save_views, sort_tasks,
 )
 
@@ -56,7 +56,13 @@ class Journal:
 
 class OrchApp(App[None]):
     TITLE = "orch"
-    NAV_KEYS = "p project   g tasks/gantt   w agents   u autopilot   , settings   ? help   q quit"
+    NAV_HINTS = (
+        ("project", "p project"), ("gantt", "g tasks/gantt"), ("agents", "w agents"),
+        ("autopilot", "u autopilot"), ("settings", ", settings"), ("help", "? help"), ("quit", "q quit"),
+    )
+    TASK_HINTS = (
+        ("filter", "/ filter"), ("groups", "f state"), ("sort", "o sort"), ("sidebar", "b task list"),
+    )
     CSS = """
     Screen { background: $background; }
     #header { height: 1; background: $primary-background; color: $text; text-style: bold; padding: 0 1; }
@@ -166,7 +172,7 @@ class OrchApp(App[None]):
                 yield SettingsView(self.config)
         yield Static(id="actions", markup=False)
         yield Static(id="status", markup=False)
-        yield Static(id="keys")
+        yield Static(id="keys", markup=False)
 
     def on_mount(self) -> None:
         self.main_screen = self.screen
@@ -236,7 +242,7 @@ class OrchApp(App[None]):
         screen.query_one("#header").display = not tiny
         keys = screen.query_one("#keys", Static)
         keys.display = not tiny and not settings
-        keys.update(self.NAV_KEYS if runs else "/ filter   f state   o sort   b task list   " + self.NAV_KEYS)
+        keys.update(key_hints(self.NAV_HINTS if runs else self.TASK_HINTS + self.NAV_HINTS))
         screen.query_one("#pages").display = not tiny
         screen.query_one(ProjectChart).display = chart
         self.agent_panel.display = agents
@@ -838,6 +844,10 @@ class OrchApp(App[None]):
             self.main_screen.query_one(ProjectChart).load(self.backend, self.project)
         self.main_screen.query_one(self._view_target()).focus()
 
+    def action_agent_overview(self) -> None:
+        if agent := self.agent_panel.selected:
+            self._open_task(agent["task"])
+
     def action_agent_log(self) -> None:
         if agent := self.agent_panel.selected:
             self._open_task(agent["task"], "page-log")
@@ -928,7 +938,9 @@ class OrchApp(App[None]):
         if self.view.mode == "autopilot":
             return self.run_panel.actions()
         if self.view.mode == "agents":
-            actions = {"agent_log": "Enter overview   l log"} if self.agent_panel.selected else {}
+            actions = {}
+            if self.agent_panel.selected:
+                actions = {"agent_overview": "Enter overview", "agent_log": "l log"}
             if self._abort_target():
                 actions["abort"] = "x abort"
             return actions
@@ -945,7 +957,7 @@ class OrchApp(App[None]):
         return actions
 
     def _actions(self) -> None:
-        self.main_screen.query_one("#actions", Static).update("   ".join(self._allowed().values()))
+        self.main_screen.query_one("#actions", Static).update(key_hints(self._allowed().items()))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if hasattr(self, "main_screen") and self.screen is not self.main_screen:
@@ -969,7 +981,7 @@ class OrchApp(App[None]):
             return False
         if action in {"submit", "reopen", "abort", "approve", "merge"}:
             return not self.writing and action in self._allowed()
-        if action == "agent_log":
+        if action in {"agent_overview", "agent_log"}:
             return self.view.mode == "agents" and self.agent_panel.selected is not None
         if action == "start_server":
             return not self.writing and self.server_info is None

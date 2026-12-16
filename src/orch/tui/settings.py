@@ -24,7 +24,7 @@ from orch.doctor import DoctorReport, run_doctor
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
 from orch.tui.dialogs import CommitDialog, ConfigDiffDialog, Dialog
-from orch.tui.view import SPINNER
+from orch.tui.view import SPINNER, key_hints
 
 
 GLOBAL = ("Workers", "Profiles", "Routing", "Limits", "Server")
@@ -667,12 +667,12 @@ class SettingsView(Vertical):
         self.app.push_screen(ConfigDiffDialog(self.doc.diff(text)), save)
 
     def hints(self) -> None:
-        lines = []
+        hints = []
         if self.restart_dir:
-            lines.append("Server uses the old config — press R to restart it")
+            hints.append(("settings_restart", "Server uses the old config — press R to restart it"))
         if self.commit_needed:
-            lines.append("Planning repo: orch.yaml has uncommitted changes — press C to commit")
-        self.query_one("#settings-hints", Static).update("\n".join(lines))
+            hints.append(("settings_commit", "Planning repo: orch.yaml has uncommitted changes — press C to commit"))
+        self.query_one("#settings-hints", Static).update(key_hints(hints, separator="\n"))
 
     def commit_dialog(self) -> None:
         if self.commit_needed:

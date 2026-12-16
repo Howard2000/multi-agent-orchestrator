@@ -34,11 +34,51 @@ from orch.tui import data
 from orch.tui.pages import (diff_segments, display_command, filtered_events, human_duration, log_rows,
                             overview_phases, parse_diff, timeline_rows)
 from orch.scheduler import RUNNING_STATES
-from orch.tui.view import (View, filter_tasks, heartbeat, light, load_views, needs_me, overview, sort_tasks,
+from orch.tui.view import (View, filter_tasks, heartbeat, key_hints, light, load_views, needs_me, overview, sort_tasks,
                            sparkline, spinner_frame)
 from orch.web import api, server
 from orch.worktree import git
 from test_worktree import init_repo
+
+
+def test_key_hints() -> None:
+    hints = [("submit", "s submit"), ("abort", "x abort")]
+    content = key_hints(hints)
+    assert str(content) == "s submit   x abort"
+    assert [(span.start, span.end, span.style.meta) for span in content.spans] == [
+        (0, 8, {"@click": "app.submit"}), (11, 18, {"@click": "app.abort"}),
+    ]
+
+    content = key_hints([("", "[ / ]"), ("move_task(1)", "] next")], separator="\n")
+    assert content.plain == "[ / ]\n] next"
+    assert [(span.start, span.end, span.style.meta) for span in content.spans] == [
+        (6, 12, {"@click": "app.move_task(1)"}),
+    ]
+
+
+def test_help_covers_bindings() -> None:
+    from textual.binding import Binding
+    from orch.tui.app import OrchApp
+    from orch.tui.chart import ProjectChart
+    from orch.tui.detail import FileList, PageTabs
+    from orch.tui.dialogs import HELP_KEYS
+
+    display_forms = {
+        "slash": "/", "comma": ",", "question_mark": "?",
+        "left_square_bracket": "[", "right_square_bracket": "]", "escape": "Esc",
+        "ctrl+s": "Ctrl+S", "ctrl+z": "Ctrl+Z", "plus": "+", "equals_sign": "=", "minus": "-",
+        "left": "←", "right": "→", "home": "Home", "down": "↓", "enter": "Enter",
+        **{str(digit): "1–9" for digit in range(1, 10)},
+    }
+    tokens = {token for keys, _ in HELP_KEYS for token in keys.replace("/", " ").split()}
+    if any(keys == "/" or keys.startswith("/ ") for keys, _ in HELP_KEYS):
+        tokens.add("/")
+    assert {"v", "A"} <= tokens
+    for widget in (OrchApp, ProjectChart, PageTabs, FileList):
+        for binding in widget.BINDINGS:
+            keys = binding.key if isinstance(binding, Binding) else binding[0]
+            for key in keys.split(","):
+                assert display_forms.get(key, key) in tokens, (widget.__name__, key)
 
 
 @pytest.fixture
@@ -323,6 +363,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("textual")
     from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, Tab
     from orch.tui.app import OrchApp
+    from orch.tui.dialogs import HelpDialog
 
     store = TaskStore(config.server.data_dir)
     for task_id, title, state, project in [
@@ -349,6 +390,22 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             assert table.row_count == 3 and app.view.selected == "T-2"
             bar = str(app.query_one("#actions", Static).content)
             assert "a approve" in bar and "r reopen" not in bar
+            approve_offset = (1 + bar.index("a approve"), 0)
+            app.writing = True
+            await pilot.click("#actions", offset=approve_offset)
+            assert app.screen is app.main_screen
+            app.writing = False
+
+            await pilot.press("?")
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.click(app.main_screen.query_one("#actions"), offset=approve_offset)
+            assert app.check_action("approve", ()) is False
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.press("escape")
+
+            await pilot.click("#actions", offset=approve_offset)
+            assert app.screen.query_one("#approve", Button)
+            await pilot.press("escape")
             await pilot.press("a")
             await pilot.pause()
             button = app.screen.query_one("#approve", Button)
@@ -879,6 +936,7 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
 def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     from textual.widgets import DataTable, Input, Label, Static, Tab, Tabs
     from orch.tui.app import OrchApp
+    from orch.tui.dialogs import HelpDialog
 
     config.limits.max_parallel_workers = 2
     config.projects["demo"].max_parallel_tasks = 1
@@ -899,8 +957,13 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             badge = app.query_one("#mode-agents", Tab)
             pages = app.query_one("#pages", Tabs)
             left = app.query_one("#left")
-            await pilot.press("w")
+            keys = str(app.query_one("#keys", Static).content)
+            await pilot.click("#keys", offset=(1 + keys.index("w agents"), 0))
             assert app.view.mode == "agents" and not left.display
+            await pilot.click("#keys", offset=(1 + keys.index("? help"), 0))
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.press("escape")
+            table.focus()
             assert str(badge.label) == "Agents 0/2"
             assert "No agents running · slots 0/2 · waiting 0" in str(detail.content)
 
@@ -966,7 +1029,11 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
                 assert value in str(overview.content)
             assert await pilot.click("#mode-agents")
             await until(lambda: app.view.mode == "agents")
-            await pilot.press("l")
+            bar = str(app.query_one("#actions", Static).content)
+            assert "Enter overview   l log" in bar
+            await pilot.click("#actions", offset=(1 + bar.index("Enter overview"), 0))
+            assert app.view.mode == "tasks" and app.view.selected == "A" and pages.active == "page-overview"
+            await pilot.press("w", "l")
             assert app.view.mode == "tasks" and app.view.selected == "A" and pages.active == "page-log"
             await until(lambda: activity in str(app.query_one("#page-text", Static).content))
 
