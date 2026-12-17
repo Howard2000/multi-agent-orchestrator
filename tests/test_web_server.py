@@ -2,11 +2,13 @@
 
 from contextlib import contextmanager
 import http.client
+from io import BytesIO
 import json
 from pathlib import Path
 import threading
 import time
 from typing import Any, Iterator
+from unittest.mock import Mock
 
 import pytest
 
@@ -208,6 +210,26 @@ def test_stream_initial_partial_and_malformed(config: Config) -> None:
     assert len(messages) == 1 and messages[0][1]["line"] == 3
     resumed = sse.EventStream(store.tasks_dir, messages[0][0])
     assert list(resumed.poll()) == []
+
+
+@pytest.mark.parametrize(("counts", "changes"), [([1, 1, 2, 2, 3], [2, 3]), ([4] * 5, []), (None, [])])
+def test_stream_tick_frames(tmp_path: Path, counts: list[int] | None, changes: list[int]) -> None:
+    stream = sse.EventStream(tmp_path)
+    out = BytesIO()
+    handler = Mock(wfile=out)
+    stop = Mock(spec=threading.Event)
+    stop.wait.side_effect = [False] * 4 + [True]
+    stats = {"last_tick": "2026-12-15T00:00:00+00:00", "last_tick_duration_s": 0.1,
+             "last_tick_error": None, "schedule_interval": 5}
+    ticks = Mock(side_effect=[dict(stats, tick_count=count) for count in counts]) if counts is not None else None
+    sse.write_stream(handler, stream, stop, ticks=ticks)
+    ready, *frames = out.getvalue().decode("utf-8").strip().split("\n\n")
+    assert ready.splitlines() == [f"id: {stream.token}", "event: ready", f'data: {{"token": "{stream.token}"}}']
+    assert len(frames) == len(changes)
+    for frame, count in zip(frames, changes):
+        event, payload = frame.splitlines()
+        assert event == "event: tick"
+        assert json.loads(payload.removeprefix("data: ")) == dict(stats, tick_count=count)
 
 
 def test_scheduler_tick_and_close(config: Config) -> None:

@@ -1,6 +1,7 @@
 """Complete-line event cursors and resumable server-sent events."""
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 import json
@@ -82,7 +83,8 @@ class EventStream:
                 continue
 
 
-def write_stream(handler: BaseHTTPRequestHandler, stream: EventStream, stop: threading.Event) -> None:
+def write_stream(handler: BaseHTTPRequestHandler, stream: EventStream, stop: threading.Event,
+                 ticks: Callable[[], dict[str, Any]] | None = None) -> None:
     def emit(kind: str, data: dict[str, Any], token: str | None = None) -> None:
         message = (f"id: {token}\n" if token is not None else "")
         message += f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -90,11 +92,19 @@ def write_stream(handler: BaseHTTPRequestHandler, stream: EventStream, stop: thr
         handler.wfile.flush()
 
     try:
+        tick_count = ticks()["tick_count"] if ticks is not None else None
         emit("ready", {"token": stream.token}, stream.token)
         heartbeat = time.monotonic()
         while not stop.wait(0.5):
             for token, event in stream.poll():
                 emit("task-event", event, token)
+            if ticks is not None:
+                stats = ticks()
+                if stats["tick_count"] != tick_count:
+                    tick_count = stats["tick_count"]
+                    emit("tick", {key: stats.get(key) for key in (
+                        "tick_count", "last_tick", "last_tick_duration_s", "last_tick_error", "schedule_interval",
+                    )})
             if time.monotonic() - heartbeat >= 15:
                 emit("heartbeat", {})
                 heartbeat = time.monotonic()

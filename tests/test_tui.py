@@ -5,7 +5,7 @@ import asyncio
 import builtins
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -34,10 +34,51 @@ from orch.tui import data
 from orch.tui.pages import (diff_segments, display_command, filtered_events, human_duration, log_rows,
                             overview_phases, parse_diff, timeline_rows)
 from orch.scheduler import RUNNING_STATES
-from orch.tui.view import View, filter_tasks, light, load_views, needs_me, overview, sort_tasks, spinner_frame
+from orch.tui.view import (View, filter_tasks, heartbeat, key_hints, light, load_views, needs_me, overview, sort_tasks,
+                           sparkline, spinner_frame)
 from orch.web import api, server
 from orch.worktree import git
 from test_worktree import init_repo
+
+
+def test_key_hints() -> None:
+    hints = [("submit", "s submit"), ("abort", "x abort")]
+    content = key_hints(hints)
+    assert str(content) == "s submit   x abort"
+    assert [(span.start, span.end, span.style.meta) for span in content.spans] == [
+        (0, 8, {"@click": "app.submit"}), (11, 18, {"@click": "app.abort"}),
+    ]
+
+    content = key_hints([("", "[ / ]"), ("move_task(1)", "] next")], separator="\n")
+    assert content.plain == "[ / ]\n] next"
+    assert [(span.start, span.end, span.style.meta) for span in content.spans] == [
+        (6, 12, {"@click": "app.move_task(1)"}),
+    ]
+
+
+def test_help_covers_bindings() -> None:
+    from textual.binding import Binding
+    from orch.tui.app import OrchApp
+    from orch.tui.chart import ProjectChart
+    from orch.tui.detail import FileList, PageTabs
+    from orch.tui.dialogs import HELP_KEYS
+
+    display_forms = {
+        "slash": "/", "comma": ",", "question_mark": "?",
+        "left_square_bracket": "[", "right_square_bracket": "]", "escape": "Esc",
+        "ctrl+s": "Ctrl+S", "ctrl+z": "Ctrl+Z", "plus": "+", "equals_sign": "=", "minus": "-",
+        "left": "←", "right": "→", "home": "Home", "down": "↓", "enter": "Enter",
+        **{str(digit): "1–9" for digit in range(1, 10)},
+    }
+    tokens = {token for keys, _ in HELP_KEYS for token in keys.replace("/", " ").split()}
+    if any(keys == "/" or keys.startswith("/ ") for keys, _ in HELP_KEYS):
+        tokens.add("/")
+    assert {"v", "A"} <= tokens
+    for widget in (OrchApp, ProjectChart, PageTabs, FileList):
+        for binding in widget.BINDINGS:
+            keys = binding.key if isinstance(binding, Binding) else binding[0]
+            for key in keys.split(","):
+                assert display_forms.get(key, key) in tokens, (widget.__name__, key)
 
 
 @pytest.fixture
@@ -55,6 +96,44 @@ def spec(config: Config, task_id: str, title: str, project: str = "demo") -> Pat
     path = directory / f"spec-{task_id}.md"
     path.write_text(f"---\nid: {task_id}\nproject: {project}\ntitle: {title}\n---\n", encoding="utf-8-sig")
     return path
+
+
+@pytest.mark.parametrize(("values", "width", "unicode", "ascii"), [
+    ([0, 0, 0], 3, "▁▁▁", "..."),
+    ([0, 1, 2, 3, 4, 5, 6, 7], 8, "▁▂▃▄▅▆▇█", "._-~=+*#"),
+    ([0, None, 7], 3, "▁ █", ". #"),
+    ([7], 3, "  █", "  #"),
+    ([100, 1, 7], 2, "▂█", "_#"),
+])
+def test_sparkline(values: list[float | None], width: int, unicode: str, ascii: str) -> None:
+    assert sparkline(values, width) == unicode
+    assert sparkline(values, width, "ascii") == ascii
+
+
+def test_heartbeat() -> None:
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    recent = (now - timedelta(seconds=2.9)).isoformat()
+    old = (now - timedelta(seconds=16)).isoformat()
+    data = {"schedule_interval": 5, "last_tick": recent, "started": old}
+
+    def status(info: dict | None, since: float | None = None, animation: bool = True,
+               glyphs: str = "unicode") -> tuple[str, str, str]:
+        return heartbeat(info, now=now, since_tick_s=since, animation=animation, glyphs=glyphs)
+
+    assert status(None) == ("○", "dim", "not running")
+    assert status(None, glyphs="ascii") == ("o", "dim", "not running")
+    assert status({"schedule_interval": 0}) == ("●", "dim", "scheduler off")
+    assert status(data, 0.59) == ("●", "bold green", "tick 2s ago")
+    assert status(data, 0.59, glyphs="ascii") == ("*", "bold green", "tick 2s ago")
+    assert status(data, 0.6, glyphs="ascii") == (".", "dim green", "tick 2s ago")
+    assert status(data, 0.1, animation=False) == ("●", "dim green", "tick 2s ago")
+    assert status(dict(data, last_tick_error="failure"), 0.2) == ("●", "bold orange", "tick 2s ago · tick error")
+    assert status(dict(data, last_tick_error="failure")) == ("●", "dim orange", "tick 2s ago · tick error")
+    assert status(dict(data, last_tick=old), 0.1) == ("●", "bold red", "stalled 16s")
+    assert status(dict(data, last_tick=None), animation=False, glyphs="ascii") == ("X", "bold red", "stalled 16s")
+    assert status(dict(data, last_tick=(now + timedelta(seconds=4)).isoformat())) == ("●", "dim green", "tick 0s ago")
+    assert status(dict(data, schedule_interval=10, last_tick=old)) == ("●", "dim green", "tick 16s ago")
+    assert status(dict(data, schedule_interval=1, last_tick=old)) == ("●", "bold red", "stalled 16s")
 
 
 @pytest.mark.parametrize(("states", "symbol", "style"), [
@@ -144,6 +223,21 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
     for state in ("merged", "failed", "draft"):
         task["state"] = state
         assert "\n" not in overview_phases(config, task, detail)[0].plain
+
+
+def test_overview_session_path(config: Config) -> None:
+    task = {"id": "T-1", "state": "coding"}
+    path = r"C:\Users\me\.codex\sessions\2026\12\15\rollout-2026-12-15T10-02-11-0199a3c4-session.jsonl"
+    session = {"session": "0199a3c4-session", "rounds": [1, 2, 3], "profiles": ["quick"],
+               "restarted": False, "running": True, "path": path}
+    detail = {"meta": {"title": "Example", "project": "demo"}, "events": [],
+              "depends_on": [], "sessions": [session]}
+    lines = overview(config, task, detail, []).splitlines()
+    expected = ["Sessions", "  0199a3c4 · r1–r3 · quick · running"]
+    assert lines[lines.index("Sessions"):] == [*expected, f"    {path}"]
+    session["path"] = None
+    lines = overview(config, task, detail, []).splitlines()
+    assert lines[lines.index("Sessions"):] == expected
 
 
 def test_filter_and_sort() -> None:
@@ -269,6 +363,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("textual")
     from textual.widgets import Button, Checkbox, DataTable, Input, Select, Static, Tab
     from orch.tui.app import OrchApp
+    from orch.tui.dialogs import HelpDialog
 
     store = TaskStore(config.server.data_dir)
     for task_id, title, state, project in [
@@ -295,6 +390,22 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             assert table.row_count == 3 and app.view.selected == "T-2"
             bar = str(app.query_one("#actions", Static).content)
             assert "a approve" in bar and "r reopen" not in bar
+            approve_offset = (1 + bar.index("a approve"), 0)
+            app.writing = True
+            await pilot.click("#actions", offset=approve_offset)
+            assert app.screen is app.main_screen
+            app.writing = False
+
+            await pilot.press("?")
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.click(app.main_screen.query_one("#actions"), offset=approve_offset)
+            assert app.check_action("approve", ()) is False
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.press("escape")
+
+            await pilot.click("#actions", offset=approve_offset)
+            assert app.screen.query_one("#approve", Button)
+            await pilot.press("escape")
             await pilot.press("a")
             await pilot.pause()
             button = app.screen.query_one("#approve", Button)
@@ -759,7 +870,8 @@ def test_detail_pages_and_gantt(config: Config) -> None:
     asyncio.run(exercise())
 
 
-def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBackend) -> None:
+def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBackend,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
     from textual.widgets import DataTable, Static, Tabs
     from orch.tui.app import OrchApp
 
@@ -785,7 +897,38 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
             assert not app.live
             write_state(config.server.data_dir, live_server.state)
             app.refresh_data()
-            await until(lambda: app.live)
+            await until(lambda: app.live and not app.live_refresh_pending)
+            backend = app.backend
+            assert isinstance(backend, data.ServerBackend)
+            header = app.query_one("#header", Static)
+            assert "server ● live · scheduler off" in str(header.content)
+            schedule_refresh = Mock()
+            monkeypatch.setattr(app, "_schedule_live_rows", schedule_refresh)
+            app._frame(backend, "tick", {"tick_count": 1, "schedule_interval": 1,
+                                         "last_tick": datetime.now(timezone.utc).isoformat(),
+                                         "last_tick_duration_s": 0.01, "last_tick_error": None})
+            assert app.last_tick_seen is not None and app.server_info is not None
+            assert app.server_info["tick_count"] == 1
+            assert "server ● live · tick 0s ago" in str(header.content)
+            assert any(span.style == "bold green" for span in header.content.spans)
+            assert not app.rows_dirty
+            schedule_refresh.assert_not_called()
+
+            app.view.animation = False
+            app.server_info["last_tick"] = (datetime.now(timezone.utc) - timedelta(seconds=12)).isoformat()
+            await until(lambda: "server ● live · stalled" in str(header.content))
+            assert any(span.style == "bold red" for span in header.content.spans)
+            schedule_refresh.assert_not_called()
+
+            previous_seen = app.last_tick_seen
+            snapshot = dict(app.server_info, tick_count=2, last_tick=datetime.now(timezone.utc).isoformat())
+            monkeypatch.setattr(data.ServerBackend, "server", lambda self: snapshot)
+            app.refresh_data()
+            await until(lambda: app.server_info is not None and app.server_info["tick_count"] == 2)
+            assert app.last_tick_seen is not None and app.last_tick_seen > previous_seen
+            assert any(span.style == "dim green" for span in header.content.spans)
+            await header.remove()
+            app._header_status()
 
     asyncio.run(exercise())
 
@@ -793,6 +936,7 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
 def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     from textual.widgets import DataTable, Input, Label, Static, Tab, Tabs
     from orch.tui.app import OrchApp
+    from orch.tui.dialogs import HelpDialog
 
     config.limits.max_parallel_workers = 2
     config.projects["demo"].max_parallel_tasks = 1
@@ -813,8 +957,13 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             badge = app.query_one("#mode-agents", Tab)
             pages = app.query_one("#pages", Tabs)
             left = app.query_one("#left")
-            await pilot.press("w")
+            keys = str(app.query_one("#keys", Static).content)
+            await pilot.click("#keys", offset=(1 + keys.index("w agents"), 0))
             assert app.view.mode == "agents" and not left.display
+            await pilot.click("#keys", offset=(1 + keys.index("? help"), 0))
+            assert isinstance(app.screen, HelpDialog)
+            await pilot.press("escape")
+            table.focus()
             assert str(badge.label) == "Agents 0/2"
             assert "No agents running · slots 0/2 · waiting 0" in str(detail.content)
 
@@ -838,12 +987,22 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             await check_selection(pilot, table, "green")
             assert "slots 1/2 · demo 1/1 (full) · waiting 0" in str(app.query_one("#agent-slots", Static).content)
             row = table.get_row("A")
-            assert list(map(str, row[2:11])) == [
-                "A", "demo", "coding", "r4", "gpt-model / high", "session2", "1m05s", "150/100", "63.5 MB"]
+            assert list(map(str, row[2:-1])) == [
+                "A", "demo", "coding", "r4", "gpt-model / high", "session2", "1m05s", "150/100", "—", "—", "63.5 MB"]
             assert row[9].spans[0].style == "red"
             assert str(row[-1]).startswith("Compile the project") and str(row[-1]).endswith("…")
             for value in (activity, "session2-restarted", "codex.exe 4120", "└─ node 4188", "   └─ rg 5090"):
                 assert value in str(detail.content)
+            rows[0]["turns"] = [{"round": 3, "tokens": 40100, "duration_s": 362.0, "ok": True},
+                                {"round": 4, "tokens": 12300, "duration_s": 130.0, "ok": False}]
+            app.refresh_data()
+            await until(lambda: "Tokens/turn" in str(detail.content))
+            assert [str(column.label) for column in table.columns.values()][9:12] == ["Tokens", "Tok/turn", "Time/turn"]
+            for cell in table.get_row("A")[10:12]:
+                assert str(cell) == "      █▃"
+                assert [(span.start, span.end, span.style) for span in cell.spans] == [(7, 8, "red")]
+            assert "last 12.3k · max 40.1k · total 52.4k · 2 turns" in str(detail.content)
+            assert "Time/turn" in str(detail.content) and "last 2m 10s · max 6m 02s" in str(detail.content)
             store.create(parse_task(spec(config, "C", "Queued task")), "quick").transition(State.QUEUED)
             app.refresh_data()
             await until(lambda: "C · project limit" in str(detail.content))
@@ -870,7 +1029,11 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
                 assert value in str(overview.content)
             assert await pilot.click("#mode-agents")
             await until(lambda: app.view.mode == "agents")
-            await pilot.press("l")
+            bar = str(app.query_one("#actions", Static).content)
+            assert "Enter overview   l log" in bar
+            await pilot.click("#actions", offset=(1 + bar.index("Enter overview"), 0))
+            assert app.view.mode == "tasks" and app.view.selected == "A" and pages.active == "page-overview"
+            await pilot.press("w", "l")
             assert app.view.mode == "tasks" and app.view.selected == "A" and pages.active == "page-log"
             await until(lambda: activity in str(app.query_one("#page-text", Static).content))
 
@@ -1049,8 +1212,16 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
                                   "- {id: M2, title: Next}\ntasks:\n- {id: T1, milestone: M1}\n", encoding="utf-8")
     broken_plan = config.project("other").plan_path
     broken_plan.write_text("project: [", encoding="utf-8")
-    entry = integration.create(config, "demo", "M1", by="cli")
-    git(["commit", "--allow-empty", "-m", "release work"], Path(entry.worktree))
+    entry = integration.IntegrationBranch("demo", "M1", "dev/m1", "main", "a" * 40,
+                                          str(settings.worktree_root), "2026-12-15T00:00:00+00:00", "cli")
+    with integration._registry(config, settings) as (registry, branches):
+        branches[entry.branch] = entry
+        integration._save(registry, branches)
+    preview = Mock(return_value=dict(project="demo", milestone="M1", branch=entry.branch, base_branch="main",
+                                     state="active", tasks=[], commits=[dict(sha="b" * 40, subject="release work")],
+                                     truncated=False, files_changed=0, diffstat="", ready=False, blocking=[],
+                                     incomplete=["T1"]))
+    monkeypatch.setattr(integration, "acceptance", preview)
     directory = config.server.data_dir / "autopilot/demo/m1"
     directory.mkdir(parents=True)
     run = dict(project="demo", milestone="M1", branch=entry.branch, status="stopped", current_task="T1",
@@ -1092,6 +1263,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             assert "r Resume" in str(bar.content) and "a Accept" in str(bar.content) and "Stop" not in str(bar.content)
             await pilot.press("a")
             await until(lambda: app.screen is not app.main_screen)
+            preview.assert_called_once()
+            assert preview.call_args.args[2:] == ("demo", entry.branch)
             await pilot.pause()
             button = app.screen.query_one("#confirm", Button)
             app.screen.query_one(Input).value = "m1"

@@ -105,6 +105,7 @@ server:
 
 codex:
   wrapper: codex                # 或自定义 wrapper 脚本路径
+  # home: ~/.codex             # 仅用于显示会话文件路径；wrapper 内部设置 CODEX_HOME 时可指定
   common_args: [--skip-git-repo-check, --json]
   prompt_via_stdin: true       # 必须：.cmd 二次解析
   encoding: utf-8
@@ -223,6 +224,7 @@ acceptance:
 技术（M2 定稿）：`orch serve` 用标准库 `ThreadingHTTPServer` 提供只读 JSON API + SSE + 静态页，不引入 Web 框架依赖；前端单页（原生 JS，无构建、无第三方库，时间线/甘特用内联 SVG 绘制，离线可用）。仅监听 127.0.0.1，校验 `Host` 头防 DNS rebinding，无 CORS。
 
 - 数据源：只读 `~/.orch/tasks/*`（meta/events/rounds/reviews）与 `collect_progress`；SSE 由服务端轮询各 `events.jsonl` 的增量行推送。
+- SSE 在调度计数变化时发送 `tick` 帧，帧无 `id`，续传令牌保持原值。
 - **M2 看板只读**：abort/重试仍走 CLI；approve 永不进 Web（否则 Claude 可经 HTTP 绕过 CLI 的拦截）。后续若加写操作，须要求只有人能拿到的一次性确认码。
 
 | 视图 | 内容 | 用途 |
@@ -248,9 +250,11 @@ acceptance:
 - **职责**：监控全部项目、任务、agent 进程；常驻时每隔数秒 `schedule`（含 R-01 `reconcile`），消除"无人 wait 时驱动死亡无人发现"的空窗；配置 agent/wrapper、项目环境、doctor、规则、计划；`/api/v1` JSON + SSE；托盘图标显示"需要我处理"数量，`awaiting_review`/`awaiting_human`/`failed`/告警时发系统通知。
 - **单实例**：启动写 `~/.orch/server.json`（pid、pid_created、端口、会话令牌）；已在运行时再次启动只唤出窗口。TUI/CLI 经此文件发现 server。
 - **命令（M5-01）**：`orch server run|start|stop|status|autostart enable|disable|status`。`start` 以隐藏控制台脱离启动 `run --headless`，日志到 `<data_dir>/logs/server.log`；`stop` 写停止文件请求干净退出，超时只杀 server 自身 pid（绝不动驱动）；`autostart` 用当前用户的任务计划程序"登录时"运行 `pythonw -m orch.cli server start`（无控制台闪窗、无需管理员）。`orch serve` 保留为 `server run --headless` 的别名。现有 `/api/*` 同时以 `/api/v1/*` 提供，新增 `GET /api/v1/server`（运行状态与最近一次调度 tick）。
+- `GET /api/v1/server` 的 `tick_count` 是自本次服务启动以来完成的调度次数，包含出错的调度。
 - **操作层与写接口（M5-02）**：L1 操作（submit / reopen（可换 profile）/ abort / schedule）集中在 `orch/ops.py`，CLI、API、TUI 共用，事件记 `by`。写接口只在 `/api/v1/` 下、只接受 `POST` JSON：`Authorization: Bearer <server.json token>`、`Content-Type: application/json`、`Origin`（若有）须为本服务、64 KiB 上限。L2 路由不存在（测试保证）。
-- **TUI（M5-03）**：左侧任务列表（状态灯：◆ 需要我处理 / ✕ 失败 / 运行中 = 绿色盲文点阵动画，按阶段区分：preparing `dots ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、coding `dots3 ⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓`、building `fill ⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀`、testing `bounce ⠁⠂⠄⡀⢀⠠⠐⠈`、fixing `dots2 ⣾⣽⣻⢿⡿⣟⣯⣷`，可关闭（退回 ●） / ◐ 排队 / ○ 草稿 / ✓ 合入；可按任务号/标题筛选、按状态组筛选、四种排序），顶部项目标签（含"全部"），右侧主区域标签页（概览/时间线/Diff/日志/报告/事件），底栏只显示当前状态可用的操作。server 在则经 API（L1 写带令牌），不在则直接读文件 + 本地 ops；**approve 始终在 TUI 进程内调用 `ops.approve`**，确认时须输入完整任务号（与 CLI 一致）。每个项目的筛选/排序/选中任务记在 `<data_dir>/tui-state.json`。M5-03a = 框架、列表、概览、操作；M5-03b = 其余标签页、项目甘特视图（项目标签下的视图标签 `Tasks | Gantt`，`g` 或点击切换；甘特默认铺满、左侧任务列表收起，`b` 展开/收起，两个视图各自记住；计划 `░` 与实际 `█` 叠放、颜色随状态、半格表示不足一天、依赖以 `⇠` 标注、按里程碑分组、日/周/月缩放，数据同 `orch gantt --format json`）、SSE、窄终端。
+- **TUI（M5-03）**：左侧任务列表（状态灯：◆ 需要我处理 / ✕ 失败 / 运行中 = 绿色盲文点阵动画，按阶段区分：preparing `dots ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、coding `dots3 ⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓`、building `fill ⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀`、testing `bounce ⠁⠂⠄⡀⢀⠠⠐⠈`、fixing `dots2 ⣾⣽⣻⢿⡿⣟⣯⣷`，可关闭（退回 ●） / ◐ 排队 / ○ 草稿 / ✓ 合入；可按任务号/标题筛选、按状态组筛选、四种排序），顶部项目标签（含"全部"），右侧主区域标签页（概览/时间线/Diff/日志/报告/事件），底栏只显示当前状态可用的操作。server 在则经 API（L1 写带令牌），不在则直接读文件 + 本地 ops；**approve 始终在 TUI 进程内调用 `ops.approve`**，确认时须输入完整任务号（与 CLI 一致）。每个项目的筛选/排序/选中任务记在 `<data_dir>/tui-state.json`。M5-03a = 框架、列表、概览、操作；M5-03b = 其余标签页、项目甘特视图（项目标签下的视图标签 `Tasks | Gantt`，`g` 或点击切换；甘特默认铺满、左侧任务列表收起，`b` 展开/收起，两个视图各自记住；计划 `░` 与实际 `█` 叠放、颜色随状态、半格表示不足一天、依赖以 `⇠` 标注、按里程碑分组、日/周/月缩放，数据同 `orch gantt --format json`）、SSE、窄终端。操作栏、按键栏和设置提示栏中的提示均可点击，点击与按键调用同一个 App 动作并通过 `check_action` 检查，因此启用条件相同，帮助对话框由 `HELP_KEYS` 生成并覆盖所有按键绑定。
 - **任务 / 会话 / agent（M5-04a）**：任务从提交到合入；通常只有 **1 个 Worker 会话**，所有轮次与返工都 `exec resume` 续用（仅无会话重启时新开）；**agent** = 某一轮正在运行的 Worker 进程（meta `children` 中 `role: worker`），由该任务的驱动进程拉起。TUI 视图标签 `Tasks | Gantt | Agents n/limit`：Agents 视图列出运行中的驱动与 Worker（模型/强度、会话、耗时、本周期 token、内存、当前动作、进程树）与槽位占用；概览里显示该任务的会话历史。
+- `GET /api/v1/agents` 的每行包含 `turns`，从 `codex` 事件提取最近 20 次 Worker 执行的轮次、计费 token、耗时与成功状态，按时间从早到晚排列。
 - **配置编辑（M5-04b，计划）**：TUI 的 Settings 视图编辑全局与项目配置，用 `ruamel.yaml` 保留注释（`orch[tui]` 可选依赖），保存前用 `parse_config` 校验并显示前后对比；只在 TUI 进程内写文件，**不开 HTTP 写接口**（build/test 命令会被执行，等同代码执行权限）。写回规划仓库后默认不自动提交（显示未提交提示与"提交这次改动"按钮，可开启自动提交）。
 - **形态**：`orch server`（托盘 + 按需打开 TUI 窗口：优先 Windows Terminal，退回 conhost，运行 `orch tui`）；`orch server --tui`（当前终端内）；`orch server --headless`（无界面）。`orch tui` 可连接已运行的 server。
 - **运行身份**：登录后的普通用户进程（托盘 / 任务计划程序"登录时"），**不做 Windows 服务**——Codex 配置、凭据、沙箱都绑定当前用户，session 0/SYSTEM 下不可用。

@@ -294,6 +294,36 @@ def test_worker_environment_error_names_workers_field(data: dict, tmp_path: Path
         parse_config(data, tmp_path / "invalid.yaml")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_codex_home_config(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool) -> None:
+    monkeypatch.delenv("ORCH_TEST_CODEX_HOME", raising=False)
+    settings = data["codex"]
+    if not legacy:
+        del data["codex"]
+        settings["type"] = "codex"
+        data["workers"] = {"codex": settings}
+    path = tmp_path / "config" / "orch.yaml"
+    settings["home"] = "${ORCH_TEST_CODEX_HOME:-sessions}"
+    assert parse_config(data, path).codex.home == path.parent / "sessions"
+    monkeypatch.setenv("ORCH_TEST_CODEX_HOME", "~/custom")
+    assert parse_config(data, path).codex.home == tmp_path / "custom"
+    settings["home"] = 42
+    with pytest.raises(ConfigError, match=r"workers\.codex\.home must be a nonempty string"):
+        parse_config(data, path)
+
+
+def test_codex_home_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "process"))
+    worker = CodexConfig(Path("codex"), [], env={"Codex_Home": str(tmp_path / "worker")}, home=tmp_path / "configured")
+    assert worker.codex_home() == tmp_path / "configured"
+    worker.home = None
+    assert worker.codex_home() == tmp_path / "worker"
+    worker.env.clear()
+    assert worker.codex_home() == tmp_path / "process"
+    monkeypatch.delenv("CODEX_HOME")
+    assert worker.codex_home() == tmp_path / ".codex"
+
+
 def test_merge_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORCH_MERGE_BASE", "inherited")
     assert merge_env() is None

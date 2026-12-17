@@ -58,8 +58,30 @@ def test_legacy_or_malformed_categories(tmp_path: Path) -> None:
     task = stats.task_stats(record)
     assert task.rejection_categories == {"uncategorized": 5, "docs": 1}
     assert task.lessons == ["Check acceptance.", "Edit docs."]
-    legacy, docs = rejections.summarize([task], min_tasks=1)
+    summaries = {summary.category: summary for summary in rejections.summarize([task], min_tasks=1)}
+    legacy = summaries[rejections.UNCATEGORIZED]
+    docs = summaries["docs"]
+    assert docs.recurring is True
+    assert legacy.recurring is False
     assert legacy.lessons == ["Check acceptance."] and docs.lessons == ["Edit docs."]
+
+
+def test_uncategorized_rejections_never_recur(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    for task_id in ("T1", "T2", "T3"):
+        record = _task(store, task_id)
+        record.events.append("review", verdict="changes_requested", lesson="Check acceptance.")
+
+    summary, = rejections.summarize(stats.collect(store), min_tasks=2)
+    assert summary == rejections.CategorySummary(
+        rejections.UNCATEGORIZED, 3, ["T1", "T2", "T3"], False, ["Check acceptance."],
+    )
+    assert rejections.suggest_rules([summary], "") == []
+
+
+def test_suggest_rules_ignores_uncategorized_even_if_recurring() -> None:
+    summary = rejections.CategorySummary(rejections.UNCATEGORIZED, recurring=True, lessons=["x"])
+    assert rejections.suggest_rules([summary], "") == []
 
 
 def test_suggest_rules_deduplicates_across_categories() -> None:

@@ -15,10 +15,48 @@ from orch.codex import CodexTurn, EventParser, build_args, run_turn
 from orch.config import CodexConfig, Profile
 from orch.proc import ProcError, ProcResult, kill_tree, run_streaming
 from orch.workers import WorkerTurn
-from orch.workers.codex import CodexWorker
+from orch.workers.codex import CodexWorker, session_file
 
 
 PROFILE = Profile("test", "fake-model", "high")
+
+
+@pytest.mark.parametrize(("offset", "found"), [(-1, True), (0, True), (-2, False), (2, False)])
+def test_session_file_date_window(tmp_path: Path, offset: int, found: bool) -> None:
+    around = datetime(2026, 12, 15, 5, 2, 1).astimezone()
+    day = around + timedelta(days=offset)
+    path = tmp_path / "sessions" / f"{day:%Y/%m/%d}" / f"rollout-{day:%Y-%m-%dT%H-%M-%S}-session-1.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert session_file(tmp_path, "session-1", [around]) == (path if found else None)
+
+
+@pytest.mark.parametrize("session", ["session*", "session/id", "..", "session..id"])
+def test_session_file_rejects_invalid_ids(tmp_path: Path, session: str) -> None:
+    assert session_file(tmp_path, session, []) is None
+
+
+def test_session_file_cache_rechecks_paths_and_misses(tmp_path: Path) -> None:
+    around = datetime(2026, 12, 15)
+    assert session_file(tmp_path, "session", [around]) is None
+    path = tmp_path / "sessions/2026/12/15/rollout-2026-12-15T00-00-00-session.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert session_file(tmp_path, "session", [around]) == path
+    assert session_file(tmp_path, "session", [around + timedelta(days=30)]) == path
+    path.unlink()
+    assert session_file(tmp_path, "session", [around]) is None
+
+
+def test_session_file_caps_window_and_sorts_matches(tmp_path: Path) -> None:
+    around = [datetime(2026, 12, 1), datetime(2026, 12, 15)]
+    for day in (6, 7):
+        directory = tmp_path / "sessions" / "2026" / "12" / f"{day:02d}"
+        directory.mkdir(parents=True)
+        for hour in (12, 10):
+            (directory / f"rollout-2026-12-{day:02d}T{hour}-00-00-session.jsonl").touch()
+    expected = tmp_path / "sessions/2026/12/07/rollout-2026-12-07T10-00-00-session.jsonl"
+    assert session_file(tmp_path, "session", around) == expected
 
 
 def test_compatibility_alias() -> None:

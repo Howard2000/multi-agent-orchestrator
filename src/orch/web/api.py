@@ -1,19 +1,21 @@
 """Read-only projections of task files, independent of HTTP."""
 
-from collections import Counter
-from dataclasses import asdict
+from collections import Counter, defaultdict, deque
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
-from os import SEEK_END
+import math
+from os import SEEK_END, fstat
 from pathlib import Path
 import re
+from threading import Lock
 import time
 from typing import Any
 
 import psutil
 
 from orch import __version__, autopilot, integration
-from orch.config import Config
+from orch.config import CodexConfig, Config
 from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
@@ -22,13 +24,14 @@ from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
 from orch.states import TERMINAL, State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
-from orch.workers.codex import display_command
+from orch.workers.codex import display_command, session_file
 
 
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 FILE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 FILE_LIMIT = 2 * 1024 * 1024
 ACTIVITY_TAIL = 64 * 1024
+MAX_TURNS = 20
 TRUNCATED = "\n[truncated at 2 MB]\n"
 
 
@@ -147,8 +150,10 @@ def task_events(store: TaskStore, task_id: str, *, after: int = 0,
     return {"events": events, "next": count}
 
 
-def task_sessions(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
+def task_sessions(store: TaskStore, task_id: str, config: Config | None = None) -> list[dict[str, Any]]:
     sessions: dict[str, dict[str, Any]] = {}
+    workers: dict[str, str] = {}
+    timestamps: defaultdict[str, list[datetime]] = defaultdict(list)
     restarted = False
     for event in task_events(store, task_id, types={"codex", "state"})["events"]:
         if event["type"] == "state":
@@ -168,22 +173,45 @@ def task_sessions(store: TaskStore, task_id: str) -> list[dict[str, Any]]:
             entry["rounds"].append(number)
         if isinstance(profile, str) and profile not in entry["profiles"]:
             entry["profiles"].append(profile)
+        if config is not None:
+            worker, ts = event.get("worker"), event.get("ts")
+            if isinstance(worker, str) and worker:
+                workers.setdefault(session, worker)
+            if isinstance(ts, str):
+                try:
+                    timestamps[session].append(datetime.fromisoformat(ts))
+                except ValueError:
+                    pass
     # A `codex` event is only written when a turn ends; the turn running now is known from
     # meta (its session id is persisted as soon as the worker reports it).
     meta = task_record(store, task_id).meta
     current = meta.get("session")
     running = meta.get("state") in {state.value for state in RUNNING_STATES} and bool(current)
     if running and isinstance(current, str) and current not in sessions:
+        profiles = [meta["profile"]] if isinstance(meta.get("profile"), str) else []
         sessions[current] = {"session": current, "rounds": [], "first_ts": None, "last_ts": None,
-                             "profiles": [], "restarted": restarted}
+                             "profiles": profiles, "restarted": restarted}
     for session, entry in sessions.items():
         entry["running"] = running and session == current
+        first_profile = next(iter(entry["profiles"]), None)
         if entry["running"]:
             if type(meta.get("round")) is int and meta["round"] not in entry["rounds"]:
                 entry["rounds"].append(meta["round"])
             if isinstance(meta.get("profile"), str) and meta["profile"] not in entry["profiles"]:
                 entry["profiles"].append(meta["profile"])
         entry["rounds"].sort()
+        entry["path"] = None
+        if config is not None:
+            profile_config = config.profiles.get(first_profile) if isinstance(first_profile, str) else None
+            worker_config = config.workers.get(workers.get(session, profile_config.worker if profile_config else "codex"))
+            if isinstance(worker_config, CodexConfig):
+                try:
+                    home = worker_config.codex_home().absolute()
+                except (OSError, RuntimeError):
+                    continue
+                path = session_file(home, session, timestamps[session])
+                if path is not None:
+                    entry["path"] = str(path)
     return list(sessions.values())
 
 
@@ -320,7 +348,7 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
             size = stream.seek(0, SEEK_END)
             stream.seek(max(0, size - ACTIVITY_TAIL))
             lines = stream.read(min(size, ACTIVITY_TAIL)).split(b"\n")
-    except FileNotFoundError:
+    except OSError:
         return None
     for line in reversed(lines):
         try:
@@ -334,8 +362,63 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
     return None
 
 
+@dataclass
+class _TurnHistory:
+    identity: tuple[int, int]
+    offset: int = 0
+    turns: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_TURNS))
+
+
+_turn_cache: dict[Path, _TurnHistory] = {}
+_turn_lock = Lock()
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _duration(value: Any) -> float | None:
+    if type(value) in (int, float):
+        try:
+            if math.isfinite(value) and value >= 0:
+                return float(value)
+        except OverflowError:
+            pass
+    return None
+
+
+def _read_turns(path: Path) -> list[dict[str, Any]]:
+    # The caller holds _turn_lock while reading and pruning the cache.
+    try:
+        with path.open("rb") as stream:
+            stat = fstat(stream.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            history = _turn_cache.get(path)
+            if history is None or history.identity != identity or stat.st_size < history.offset:
+                history = _turn_cache[path] = _TurnHistory(identity)
+            stream.seek(history.offset)
+            while (line := stream.readline()).endswith(b"\n"):
+                history.offset += len(line)
+                try:
+                    event = json.loads(line.decode("utf-8-sig"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and event.get("type") == "codex":
+                    tokens = _count(event.get("tokens_in")) - _count(event.get("tokens_cached_in"))
+                    ok = event.get("ok")
+                    history.turns.append({"round": _count(event.get("round")),
+                                          "tokens": tokens + _count(event.get("tokens_out")),
+                                          "duration_s": _duration(event.get("duration_s")),
+                                          "ok": ok if isinstance(ok, bool) else None})
+            return [turn.copy() for turn in history.turns]
+    except OSError:
+        _turn_cache.pop(path, None)
+        return []
+
+
 def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
     agents = []
+    event_paths = []
     blocks = {block.worker: block for block in worker_blocks(config.server.data_dir, datetime.now().astimezone())}
     for record in store.list():
         if not driver_alive(record):
@@ -364,6 +447,12 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
             pass
         agent.update(worker=_worker(record), last_activity=_last_activity(record))
         agents.append(agent)
+        event_paths.append(record.events.path)
+    with _turn_lock:
+        for path in _turn_cache.keys() - set(event_paths):
+            del _turn_cache[path]
+        for agent, path in zip(agents, event_paths):
+            agent["turns"] = _read_turns(path)
     return agents
 
 

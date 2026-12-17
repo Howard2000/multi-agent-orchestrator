@@ -24,7 +24,7 @@ from orch.doctor import DoctorReport, run_doctor
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
 from orch.tui.dialogs import CommitDialog, ConfigDiffDialog, Dialog
-from orch.tui.view import SPINNER
+from orch.tui.view import SPINNER, key_hints
 
 
 GLOBAL = ("Workers", "Profiles", "Routing", "Limits", "Server")
@@ -69,6 +69,15 @@ SERVER_FIELDS = [Field("host", "127.0.0.1"), Field("port", 8765, "int"), Field("
 
 
 class FieldControl(Vertical):
+    DEFAULT_CSS = """
+    FieldControl, FieldControl > .field-row { height: auto; }
+    FieldControl .field-label { width: 28; }
+    FieldControl Input, FieldControl Select, FieldControl TextArea { width: 1fr; }
+    FieldControl Select, FieldControl SelectCurrent { height: 1; }
+    FieldControl Switch { border: none !important; height: 1; width: auto; padding: 0; }
+    FieldControl > .field-note { width: 1fr; height: auto; color: $error; }
+    """
+
     class Edited(Message):
         def __init__(self, control: FieldControl) -> None:
             self.field_control = control
@@ -84,26 +93,29 @@ class FieldControl(Vertical):
     def compose(self) -> ComposeResult:
         f, value = self.field, self.initial
         ident = "field-" + f.key.replace(".", "-").replace("_", "-")
-        yield Label(f.key, classes="field-label", markup=False)
-        if f.kind == "choice":
-            options = list(f.choices)
-            if value and value not in options:
-                options.append(value)
-            self.display_value = value or Select.NULL
-            yield Select([(s, s) for s in options], value=self.display_value,
-                         allow_blank=not value, id=ident)
-        elif f.kind == "bool":
-            self.display_value = bool(value)
-            yield Switch(bool(value), id=ident)
-        elif f.kind in ("lines", "command"):
-            content = "\n".join(value or []) if f.kind == "lines" else value or ""
-            self.display_value = content
-            yield TextArea(content, id=ident, tab_behavior="focus")
-        else:
-            content = ", ".join(map(str, value)) if f.kind == "csv" and isinstance(value, list) else value
-            self.display_value = "" if content is None else str(content)
-            yield Input(self.display_value, id=ident)
-        yield Static("", classes="field-note", markup=False)
+        with Horizontal(classes="field-row"):
+            yield Label(f.key, classes="field-label", markup=False)
+            if f.kind == "choice":
+                options = list(f.choices)
+                if value and value not in options:
+                    options.append(value)
+                self.display_value = value or Select.NULL
+                yield Select([(s, s) for s in options], value=self.display_value,
+                             allow_blank=not value, id=ident, compact=True)
+            elif f.kind == "bool":
+                self.display_value = bool(value)
+                yield Switch(bool(value), id=ident)
+            elif f.kind in ("lines", "command"):
+                content = "\n".join(value or []) if f.kind == "lines" else value or ""
+                self.display_value = content
+                yield TextArea(content, id=ident, tab_behavior="focus", compact=True)
+            else:
+                content = ", ".join(map(str, value)) if f.kind == "csv" and isinstance(value, list) else value
+                self.display_value = "" if content is None else str(content)
+                yield Input(self.display_value, id=ident, compact=True)
+        note = Static("", classes="field-note", markup=False)
+        note.display = False
+        yield note
 
     def read(self) -> tuple[Any, str]:
         f = self.field
@@ -134,7 +146,9 @@ class FieldControl(Vertical):
         value, error = self.read()
         if self.field.key == "sandbox" and value == "danger-full-access":
             error = "Warning · worker has unrestricted filesystem access"
-        self.query_one(".field-note", Static).update(error)
+        note = self.query_one(".field-note", Static)
+        note.update(error)
+        note.display = bool(error)
 
     @on(Input.Changed)
     @on(Select.Changed)
@@ -150,7 +164,7 @@ class FieldControl(Vertical):
 
 class EntryDialog(Dialog):
     """Collect a table row locally so Cancel never mutates the pending document."""
-    DEFAULT_CSS = "EntryDialog FieldControl { height: auto; } EntryDialog TextArea { height: 5; }"
+    DEFAULT_CSS = "EntryDialog TextArea { height: 5; }"
 
     def __init__(self, title: str, fields: list[Field], values: dict[str, Any], modified: set[str]) -> None:
         super().__init__()
@@ -206,15 +220,15 @@ class SettingsForm(VerticalScroll):
         if section in PROJECT_FIELDS:
             yield from fields((*prefix, "build") if section == "Build" else prefix, PROJECT_FIELDS[section])
             if section == "Guards":
-                yield Static("Open the standing_rules file in your editor to edit its contents.")
+                yield Static("Open the standing_rules file in your editor to edit its contents.", classes="form-note")
         elif section == "Limits":
             yield from fields(("limits",), LIMIT_FIELDS)
         elif section == "Server":
-            yield Static("Server changes apply after a server restart.")
+            yield Static("Server changes apply after a server restart.", classes="form-note")
             yield from fields(("server",), SERVER_FIELDS)
         elif section == "Workers":
-            for name, base in panel.worker_paths().items():
-                yield Label(name, classes="heading", markup=False)
+            for index, (name, base) in enumerate(panel.worker_paths().items()):
+                yield Label(name, classes="heading worker-heading" if index else "heading", markup=False)
                 yield from fields(base, [choice("type", "codex", ("codex", "claude-code", "antigravity"))])
                 kind = doc.get((*base, "type"), "codex")
                 if kind == "antigravity":
@@ -230,7 +244,8 @@ class SettingsForm(VerticalScroll):
                     command = "executable" if not codex and "executable" in doc.get(base) else "wrapper"
                     yield from fields(base, [Field(command), Field("common_args", [], "lines"), Field("encoding", "utf-8")])
                     if codex:
-                        yield from fields(base, [Field("sandbox_preflight", True, "bool"), Field("sandbox_repair_hint")])
+                        yield from fields(base, [Field("sandbox_preflight", True, "bool"),
+                                                 Field("sandbox_repair_hint"), Field("home")])
         elif section in ("Profiles", "Routing", "Tests"):
             table = DataTable(id="settings-table", cursor_type="row", show_row_labels=False)
             panel.populate_entries(table)
@@ -262,9 +277,8 @@ class SettingsView(Vertical):
     #settings-body { height: 1fr; }
     #settings-sections { width: 23; border-right: solid $panel; }
     #settings-form { width: 1fr; padding: 0 1; }
-    FieldControl { height: auto; }
-    FieldControl TextArea { height: 5; }
-    .field-note { height: auto; color: $error; }
+    #settings-form FieldControl TextArea { height: 4; }
+    #settings-form > .form-note { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     SettingsView .buttons, #settings-footer, #scope-line, #conflict-line { height: auto; }
     SettingsView Button { min-width: 8; margin-right: 1; }
     #settings-footer { align-vertical: middle; }
@@ -272,6 +286,7 @@ class SettingsView(Vertical):
     #settings-table, #doctor-report { height: auto; max-height: 25; }
     #settings-validation, #settings-message, #settings-hints { height: auto; }
     #settings-form .heading { text-style: bold; color: $accent; }
+    #settings-form > .worker-heading { margin-top: 1; }
     #conflict-line { background: $error-muted; }
     """
 
@@ -652,12 +667,12 @@ class SettingsView(Vertical):
         self.app.push_screen(ConfigDiffDialog(self.doc.diff(text)), save)
 
     def hints(self) -> None:
-        lines = []
+        hints = []
         if self.restart_dir:
-            lines.append("Server uses the old config — press R to restart it")
+            hints.append(("settings_restart", "Server uses the old config — press R to restart it"))
         if self.commit_needed:
-            lines.append("Planning repo: orch.yaml has uncommitted changes — press C to commit")
-        self.query_one("#settings-hints", Static).update("\n".join(lines))
+            hints.append(("settings_commit", "Planning repo: orch.yaml has uncommitted changes — press C to commit"))
+        self.query_one("#settings-hints", Static).update(key_hints(hints, separator="\n"))
 
     def commit_dialog(self) -> None:
         if self.commit_needed:

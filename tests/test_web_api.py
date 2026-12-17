@@ -12,6 +12,7 @@ import subprocess
 import sys
 from threading import Thread
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import psutil
@@ -19,7 +20,7 @@ import pytest
 
 from orch import integration
 from orch.events import EventLog
-from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.config import ClaudeCodeConfig, CodexConfig, Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
 from orch.proc import command_digest
 from orch.quota import block_worker
@@ -27,8 +28,6 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import api, server
-from orch.worktree import git
-from test_worktree import init_repo
 
 
 @pytest.fixture
@@ -270,6 +269,66 @@ def test_agents_and_access_denied(config: Config, monkeypatch: pytest.MonkeyPatc
     assert api.list_agents(config, store)[0]["started"] is None
 
 
+def test_agent_turn_history(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(pid=123, round=25)
+    monkeypatch.setattr(api, "driver_alive", lambda record: True)
+
+    def denied(pid: int) -> None:
+        raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(api.psutil, "Process", denied)
+    path = record.events.path
+    for round_number in range(1, 26):
+        record.events.append("codex", round=round_number, tokens_in=100 + round_number,
+                             tokens_cached_in=40, tokens_out=5, duration_s=12, ok=True)
+    with path.open("ab") as output:
+        output.write(b'bad\n[]\n{"type":"build","round":25}\n')
+
+    def turns() -> list[dict[str, Any]]:
+        agent, = api.list_agents(config, store)
+        return agent["turns"]
+
+    assert turns() == [{"round": number, "tokens": 65 + number, "duration_s": 12.0, "ok": True}
+                       for number in range(6, 26)]
+    record.events.append("codex", round=26, tokens_in="bad", tokens_cached_in=True, tokens_out=14, ok=False)
+    assert turns()[-1] == {"round": 26, "tokens": 14, "duration_s": None, "ok": False}
+    with path.open("ab") as output:
+        output.write(b'{"type":"codex","round":27}')
+    assert turns()[-1]["round"] == 26
+    with path.open("ab") as output:
+        output.write(b"\n")
+    assert [turn["round"] for turn in turns()] == list(range(8, 28))
+
+    path.write_bytes(b'{"type":"codex","round":1}\n')
+    assert turns() == [{"round": 1, "tokens": 0, "duration_s": None, "ok": None}]
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(b'{"type":"codex","round":2,"duration_s":3.5}\n')
+    replacement.replace(path)
+    assert turns() == [{"round": 2, "tokens": 0, "duration_s": 3.5, "ok": None}]
+
+    original_open = Path.open
+
+    def locked_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == path:
+            raise PermissionError(self)
+        return original_open(self, *args, **kwargs)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(Path, "open", locked_open)
+        agent, = api.list_agents(config, store)
+        assert agent["turns"] == [] and agent["last_activity"] is None
+        assert path not in api._turn_cache
+    assert turns() == [{"round": 2, "tokens": 0, "duration_s": 3.5, "ok": None}]
+
+    monkeypatch.setattr(api, "driver_alive", lambda record: False)
+    assert api.list_agents(config, store) == [] and path not in api._turn_cache
+    monkeypatch.setattr(api, "driver_alive", lambda record: True)
+    path.unlink()
+    assert turns() == []
+
+
 def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     store = TaskStore(config.server.data_dir)
     record = create_task(store)
@@ -371,14 +430,14 @@ def test_task_sessions(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     third = record.events.append("codex", round=3, session="first", profile="deep")
     record.events.append("codex", round=3, session="first", profile="deep")
     original = {"session": "first", "rounds": [1, 2, 3], "first_ts": first["ts"], "last_ts": third["ts"],
-                "profiles": ["quick", "deep"], "restarted": False, "running": False}
+                "profiles": ["quick", "deep"], "restarted": False, "running": False, "path": None}
     assert api.task_sessions(store, record.id) == [original]
     record.events.append("state", round=3, restart=True)
     record.events.append("codex", round=4, session=None, profile="quick")
     restarted = record.events.append("codex", round=5, session="second", profile="quick")
     assert api.task_sessions(store, record.id) == [original, {
         "session": "second", "rounds": [5], "first_ts": restarted["ts"], "last_ts": restarted["ts"],
-        "profiles": ["quick"], "restarted": True, "running": False}]
+        "profiles": ["quick"], "restarted": True, "running": False, "path": None}]
 
 
 def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
@@ -389,10 +448,53 @@ def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
     record.update(state=State.CODING.value, round=1, session="live-session", profile="default")
     assert api.task_sessions(store, record.id) == [{
         "session": "live-session", "rounds": [1], "first_ts": None, "last_ts": None,
-        "profiles": ["default"], "restarted": False, "running": True}]
+        "profiles": ["default"], "restarted": False, "running": True, "path": None}]
     record.events.append("codex", round=1, session="live-session", profile="default")
     record.update(state=State.AWAITING_REVIEW.value)
     assert [s["running"] for s in api.task_sessions(store, record.id)] == [False]
+
+
+def rollout_file(home: Path, session: str, start: datetime) -> Path:
+    directory = home / "sessions" / f"{start:%Y/%m/%d}"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"rollout-{start:%Y-%m-%dT%H-%M-%S}-{session}.jsonl"
+    path.touch()
+    return path
+
+
+@pytest.mark.parametrize(("event_worker", "profile", "expected_worker"), [
+    ("alternate", "default", "alternate"), (None, "quick", "alternate"), (None, "unknown", "codex"),
+    ("claude", "default", None),
+])
+def test_task_sessions_rollout_path(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                    event_worker: str | None, profile: str, expected_worker: str | None) -> None:
+    for name in ("codex", "alternate"):
+        config.workers[name] = CodexConfig(Path("codex"), [], name=name, home=tmp_path / name)
+    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [], env={"CODEX_HOME": str(tmp_path / "codex")})
+    config.profiles["default"] = Profile("default", "fake", "low")
+    config.profiles["quick"] = Profile("quick", "fake", "low", worker="alternate")
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    start = datetime(2026, 12, 15, 10, 2, 11).astimezone()
+    monkeypatch.setattr("orch.events.now_iso", lambda: "invalid timestamp")
+    worker = {"worker": event_worker} if event_worker else {}
+    record.events.append("codex", round=1, session="session-id", profile=profile, **worker)
+    monkeypatch.setattr("orch.events.now_iso", start.isoformat)
+    record.events.append("codex", round=2, session="session-id", profile="default")
+    assert api.task_sessions(store, record.id, config)[0]["path"] is None
+    paths = {name: rollout_file(tmp_path / name, "session-id", start) for name in ("codex", "alternate")}
+    assert api.task_sessions(store, record.id, config)[0]["path"] == (str(paths[expected_worker]) if expected_worker else None)
+    assert api.task_sessions(store, record.id, config=None)[0]["path"] is None
+
+
+def test_task_sessions_running_rollout_path(config: Config, tmp_path: Path) -> None:
+    config.workers["alternate"] = CodexConfig(Path("codex"), [], name="alternate", home=tmp_path)
+    config.profiles["default"] = Profile("default", "fake", "low", worker="alternate")
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(state=State.CODING.value, session="live-session")
+    path = rollout_file(tmp_path, "live-session", datetime.now())
+    assert api.task_sessions(store, record.id, config)[0]["path"] == str(path)
 
 
 def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> None:
@@ -401,12 +503,16 @@ def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> Non
     assert api._activity_summary(event) == '$ rg -n "x" src'
 
 
-def test_agents_slots_and_sessions_routes(config: Config) -> None:
+def test_agents_slots_and_sessions_routes(config: Config, tmp_path: Path) -> None:
     store = TaskStore(config.server.data_dir)
     record = create_task(store)
     record.transition(State.QUEUED)
     record.events.append("codex", round=1, session="session-id", profile="default")
     config.profiles["default"] = Profile("default", "fake", "low")
+    config.workers["codex"] = CodexConfig(Path("codex"), [], home=tmp_path)
+    path = rollout_file(tmp_path, "session-id", datetime.now())
+    sessions = api.task_sessions(store, record.id, config)
+    assert sessions[0]["path"] == str(path)
     until = datetime.now().astimezone() + timedelta(hours=1)
     block_worker(config.server.data_dir, "codex", until, "rate limited", record.id)
     with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
@@ -416,7 +522,7 @@ def test_agents_slots_and_sessions_routes(config: Config) -> None:
         try:
             for prefix in ("/api/v1", "/api"):
                 for route, expected in [("/agents", []), ("/autopilot", []), ("/slots", api.slots(config, store)),
-                                        (f"/tasks/{record.id}/sessions", api.task_sessions(store, record.id))]:
+                                        (f"/tasks/{record.id}/sessions", sessions)]:
                     conn.request("GET", prefix + route)
                     response = conn.getresponse()
                     assert response.status == 200 and json.loads(response.read()) == expected
@@ -502,15 +608,31 @@ def test_autopilot_project_read_error(config: Config, failure: str) -> None:
     assert api.autopilot_runs(config) == [{**state, "dead": False, "events": []}]
 
 
-def test_milestone_acceptance_routes(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    repo = init_repo(tmp_path, monkeypatch)
-    entry = integration.create(config, "demo", "M1", by="cli")
-    git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
+def test_milestone_acceptance_routes(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = config.project("demo")
+    commit = "a" * 40
+    entry = integration.IntegrationBranch("demo", "M1", "dev/m1", "main", "b" * 40,
+                                          str(project.worktree_root), "2026-12-15T00:00:00+00:00", "cli")
+    missing = replace(entry, milestone="deleted", branch="dev/deleted")
+    with integration._registry(config, project) as (path, branches):
+        branches.update({entry.branch: entry, missing.branch: missing})
+        integration._save(path, branches)
+
+    # Keep the registry, acceptance projection and HTTP handling real. Git history is covered in test_integration.
+    def fake_git(args: list[str], cwd: Path, *, check: bool = True) -> str:
+        assert cwd == project.repo
+        if args[0] == "show-ref":
+            return "" if args[-1] == f"refs/heads/{missing.branch}" else commit
+        if args[0] == "log":
+            return f"{commit}\trelease\n"
+        assert args[0] == "diff"
+        return ""
+
+    monkeypatch.setattr(integration, "git", fake_git)
+    monkeypatch.setattr(integration.ops, "_merge_readiness", lambda repo, base: (str(repo), base, None))
     store = TaskStore(config.server.data_dir)
     expected = integration.acceptance(config, store, "demo", entry.branch)
-    missing = integration.create(config, "demo", "deleted", by="cli")
-    git(["worktree", "remove", missing.worktree], repo)
-    git(["branch", "-D", missing.branch], repo)
+    assert expected["commits"] == [{"sha": commit, "subject": "release"}]
     with server.make_server(config, host="127.0.0.1", port=0, schedule_interval=0) as httpd:
         thread = Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
