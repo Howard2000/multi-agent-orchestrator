@@ -276,7 +276,7 @@ class _TaskDriver:
             ):
                 self.self_validation_runs += 1
         if kind in {"command", "file_change", "error"}:
-            self.record.events.append("codex_event", round=self.record.round, **event)
+            self.record.events.append("agent_event", round=self.record.round, **event)
 
     def _run_worker_turn(self, turn_prompt: str, cwd: Path) -> WorkerTurn:
         self.self_validation_runs = 0
@@ -294,7 +294,7 @@ class _TaskDriver:
             - turn.tokens_cached_in + turn.tokens_out,
         )
         self.record.events.append(
-            "codex", round=self.round, session=self.record.meta["session"],
+            "agent_turn", round=self.round, session=self.record.meta["session"],
             profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
@@ -457,9 +457,9 @@ class _TaskDriver:
         if self._cancelled():
             return False
         if not turn.ok:
-            reason = "codex_timeout" if turn.timed_out else "codex_failed"
+            reason = "worker_timeout" if turn.timed_out else "worker_failed"
             self.record.events.append("error", round=self.round, reason=reason,
-                                      message="; ".join(turn.errors) or f"Codex exited {turn.exit_code}")
+                                      message="; ".join(turn.errors) or f"{self.worker.name} exited {turn.exit_code}")
             self._transition(State.FAILED, reason=reason)
             return False
         return True
@@ -580,10 +580,10 @@ class _TaskDriver:
                 switched = old_worker != self.profile.worker
                 if switched:
                     self.record.update(session=None)
-                    self.record.events.append("codex_event", round=self.round, kind="worker_switch",
+                    self.record.events.append("agent_event", round=self.round, kind="worker_switch",
                                               **{"from": old_worker, "to": self.profile.worker})
                 self.record.update(profile=self.profile.name)
-                self.record.events.append("codex_event", round=self.round, kind="escalate",
+                self.record.events.append("agent_event", round=self.round, kind="escalate",
                                           **{"from": old, "to": self.profile.name})
         self._transition(State.FIXING)
         prompt = fix_prompt(kind, feedback, self.round, self.validation_mode, self.project.exclusive_tests)
@@ -722,9 +722,10 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
         lines.extend(["", f"## Round {round}", ""])
         warnings = []
         for event in entries:
-            if event["type"] == "codex":
+            if event["type"] == "agent_turn":
+                worker = f" ({event['worker']})" if "worker" in event else ""
                 lines.append(
-                    f"- Codex: {event['model']} / {event['effort']}; ok={event['ok']}; "
+                    f"- Worker turn{worker}: {event['model']} / {event['effort']}; ok={event['ok']}; "
                     f"tokens in={event['tokens_in']}, cached={event['tokens_cached_in']}, "
                     f"out={event['tokens_out']}, reasoning={event['tokens_reasoning_out']}; "
                     f"duration={event['duration_s']:.2f}s"
@@ -760,7 +761,7 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
         final = final_path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         final = "(No final message.)"
-    lines.extend(["", "## Final Codex message", "", final, "", "## Diff --stat", ""])
+    lines.extend(["", "## Final worker message", "", final, "", "## Diff --stat", ""])
     try:
         if wt is None and meta.get("worktree") and meta.get("base_commit"):
             path = Path(meta["worktree"])

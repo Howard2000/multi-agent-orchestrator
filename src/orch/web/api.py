@@ -16,6 +16,7 @@ import psutil
 
 from orch import __version__, autopilot, integration
 from orch.config import CodexConfig, Config
+from orch.events import canonical_event, canonical_types
 from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
@@ -136,6 +137,8 @@ def task_events(store: TaskStore, task_id: str, *, after: int = 0,
         raise APIError(400, "after must be a nonnegative integer")
     events: list[dict[str, Any]] = []
     count = 0
+    if types is not None:
+        types = canonical_types(types)
     if record.events.path.is_file():
         with record.events.path.open(encoding="utf-8-sig", errors="replace") as stream:
             for count, line in enumerate(stream, 1):
@@ -145,7 +148,11 @@ def task_events(store: TaskStore, task_id: str, *, after: int = 0,
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(event, dict) and (types is None or event.get("type") in types):
+                if not isinstance(event, dict):
+                    continue
+                event = canonical_event(event)
+                name = event.get("type")
+                if types is None or (isinstance(name, str) and name in types):
                     events.append(event)
     return {"events": events, "next": count}
 
@@ -155,7 +162,7 @@ def task_sessions(store: TaskStore, task_id: str, config: Config | None = None) 
     workers: dict[str, str] = {}
     timestamps: defaultdict[str, list[datetime]] = defaultdict(list)
     restarted = False
-    for event in task_events(store, task_id, types={"codex", "state"})["events"]:
+    for event in task_events(store, task_id, types={"agent_turn", "state"})["events"]:
         if event["type"] == "state":
             restarted |= event.get("restart") is True
             continue
@@ -182,7 +189,7 @@ def task_sessions(store: TaskStore, task_id: str, config: Config | None = None) 
                     timestamps[session].append(datetime.fromisoformat(ts))
                 except ValueError:
                     pass
-    # A `codex` event is only written when a turn ends; the turn running now is known from
+    # An `agent_turn` event is only written when a turn ends; the turn running now is known from
     # meta (its session id is persisted as soon as the worker reports it).
     meta = task_record(store, task_id).meta
     current = meta.get("session")
@@ -355,8 +362,11 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
             event = json.loads(line.decode("utf-8-sig"))
         except (ValueError, RecursionError):
             continue
-        if (isinstance(event, dict) and event.get("round") == record.round
-                and event.get("type") in ("codex_event", "build", "test", "state")):
+        if not isinstance(event, dict):
+            continue
+        event = canonical_event(event)
+        if (event.get("round") == record.round
+                and event.get("type") in ("agent_event", "build", "test", "state")):
             return {"ts": event.get("ts"), "type": event["type"], "kind": event.get("kind"),
                     "summary": _activity_summary(event)}
     return None
@@ -403,7 +413,10 @@ def _read_turns(path: Path) -> list[dict[str, Any]]:
                     event = json.loads(line.decode("utf-8-sig"))
                 except (ValueError, RecursionError):
                     continue
-                if isinstance(event, dict) and event.get("type") == "codex":
+                if not isinstance(event, dict):
+                    continue
+                event = canonical_event(event)
+                if event.get("type") == "agent_turn":
                     tokens = _count(event.get("tokens_in")) - _count(event.get("tokens_cached_in"))
                     ok = event.get("ok")
                     history.turns.append({"round": _count(event.get("round")),

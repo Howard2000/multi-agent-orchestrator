@@ -44,7 +44,7 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
     assert record.meta["session"] == session and Path(record.meta["worktree"]) == worktree
     events = record.events.read()
     verification = [event for event in events if event.get("round") == 2]
-    assert not any(event["type"] == "codex" for event in verification)
+    assert not any(event["type"] == "agent_turn" for event in verification)
     assert any(event["type"] == "audit" for event in verification)
     assert any(event["type"] == "build" for event in verification)
     assert all(event["verify_only"] for event in verification if event["type"] == "state")

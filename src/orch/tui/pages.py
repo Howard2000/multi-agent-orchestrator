@@ -172,7 +172,7 @@ def summary(event: Row) -> str:
         return f"{event.get('from') or 'start'} → {event.get('to', '?')}"
     if kind in {"build", "test"}:
         return " ".join(filter(None, [event.get("name"), "failed" if failed(event) else "passed"]))
-    if kind == "codex_event":
+    if kind == "agent_event":
         if event.get("kind") == "command":
             exit_code = event.get("exit")
             return f"$ {display_command(event.get('cmd', ''))}" + (
@@ -221,7 +221,7 @@ def human_duration(seconds: float | None, *, separator: str = "") -> str:
 
 def timeline_rows(events: list[Row], width: int) -> list[TimelineRow]:
     rows = []
-    phases = {"codex": "coding", "build": "building", "test": "testing", "review": "awaiting_review",
+    phases = {"agent_turn": "coding", "build": "building", "test": "testing", "review": "awaiting_review",
               "human": "awaiting_human", "recovery": "fixing", "error": "failed"}
     previous_state = None
     previous_ts = None
@@ -267,10 +267,10 @@ def log_rows(events: list[Row], final: str = "") -> list[str]:
     lines = []
     for event in events:
         kind = event.get("type")
-        if kind in {"build", "test"} or (kind == "codex_event" and event.get("kind") in {
+        if kind in {"build", "test"} or (kind == "agent_event" and event.get("kind") in {
             "command", "file_change", "error"
         }):
-            label = kind if kind != "codex_event" else event["kind"]
+            label = kind if kind != "agent_event" else event["kind"]
             lines.append(f"{local_time(event)}  r{event.get('round', '–')}  {label}  {summary(event)}")
     if final:
         lines.extend(["", final])
