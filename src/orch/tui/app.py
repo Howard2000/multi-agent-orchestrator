@@ -581,7 +581,7 @@ class OrchApp(App[None]):
             seen = len(journal.events)
 
             def session_event(event: Row) -> bool:
-                return event.get("type") == "codex" or (event.get("type") == "state" and event.get("restart") is True)
+                return event.get("type") == "agent_turn" or (event.get("type") == "state" and event.get("restart") is True)
 
             sessions_dirty = journal.sessions is None or any(
                 session_event(event) for event in journal.events[journal.sessions_through:])

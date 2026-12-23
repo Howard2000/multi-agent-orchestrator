@@ -386,8 +386,8 @@ function acceptEvent(ctx, packet) {
 function summary(event) {
   switch (event.type) {
     case "state": return `${stateName(event.from)} → ${stateName(event.to)}${event.reason ? ` · ${event.reason}` : ""}`;
-    case "codex_event": return `${event.kind || ""} ${event.cmd || event.text || event.message || ""}`;
-    case "codex": return `${event.profile || ""} ${event.model || ""} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
+    case "agent_event": return `${event.kind || ""} ${event.cmd || event.text || event.message || ""}`;
+    case "agent_turn": return `${event.profile || ""} ${event.model || ""} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
     case "build": return `退出码 ${plain(event.exit)} · ${duration(event.duration_s)} · ${(event.errors || []).length} 个错误`;
     case "test": return `${event.name || ""} · ${testFailed(event) ? "失败" : "通过"} · ${duration(event.duration_s)}`;
     case "review": return `${event.by || ""} · ${event.verdict || ""} · 意见 ${plain(event.comments)}`;
@@ -497,7 +497,7 @@ function renderTimeline(ctx) {
     chart.append(svg("line", {x1: pos, y1: 36, x2: pos, y2: 245, class: "grid"}));
     chart.append(svg("text", {x: pos, y: 20, "text-anchor": i === 0 ? "start" : i === ticks ? "end" : "middle"}, localTime(time)));
   }
-  ["状态", "Codex", "编译", "测试", "审查", "异常"].forEach((name, i) => {
+  ["状态", "Worker", "编译", "测试", "审查", "异常"].forEach((name, i) => {
     chart.append(svg("text", {x: 0, y: top + i * step + 13}, name));
     chart.append(svg("line", {x1: left, x2: right, y1: top + i * step + 23, y2: top + i * step + 23, class: "grid"}));
   });
@@ -509,7 +509,7 @@ function renderTimeline(ctx) {
       fill: color(event.to)}), `${localTime(event.ts)} · ${summary(event)}`));
   });
   events.forEach(event => {
-    const lane = {codex: 1, build: 2, test: 3, review: 4, error: 5, audit: 5}[event.type];
+    const lane = {agent_turn: 1, build: 2, test: 3, review: 4, error: 5, audit: 5}[event.type];
     if (lane === undefined || (event.type === "audit" && !event.violations?.length)) return;
     const y = top + lane * step;
     const to = x(timestamp(event.ts));
@@ -525,7 +525,7 @@ function renderTimeline(ctx) {
     chart.append(tooltip(node, `${localTime(event.ts)} · ${summary(event)}\n${plain(event)}`));
   });
   ctx.timelineBody.append(chart);
-  legend(ctx.timelineBody, [["运行 / Codex", "var(--blue)"], ["合并 / 成功", "var(--green)"],
+  legend(ctx.timelineBody, [["运行 / Worker", "var(--blue)"], ["合并 / 成功", "var(--green)"],
     ["等待", "var(--amber)"], ["失败 / 异常", "var(--red)"], ["审查", "var(--purple)"], ["其他状态", "var(--grey)"]]);
 }
 

@@ -321,7 +321,7 @@ def test_live_backend_and_http_boundary(config: Config, monkeypatch: pytest.Monk
             assert backend.task_detail("T-1")["meta"]["title"] == "Live"
             assert backend.list_tasks()[0]["id"] == "T-1"
             record = backend.store.load("T-1")
-            record.events.append("codex", round=1, session="session-live", profile="quick")
+            record.events.append("agent_turn", round=1, session="session-live", profile="quick")
             assert backend.slots()["projects"]["demo"]["waiting"] == 1
             assert backend.task_sessions("T-1")[0]["session"] == "session-live"
             with pytest.raises(api.APIError) as exc:
@@ -506,7 +506,7 @@ def test_separate_merge_dialog(config: Config, monkeypatch: pytest.MonkeyPatch) 
 
 def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("textual")
-    from textual.widgets import Checkbox, Input, Select, SelectionList, Static
+    from textual.widgets import Button, Checkbox, Input, Select, SelectionList, Static
     from orch.tui.app import OrchApp
 
     path = spec(config, "T-7", "Submit me")
@@ -533,7 +533,10 @@ def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.
             await until(lambda: "topic/spec" in str(error.content))
             await pilot.pause()
             base.value = "topic/tui"
-            await pilot.click("#confirm")
+            confirm = app.screen.query_one("#confirm", Button)
+            # Textual ignores a second click while the first press animation is active.
+            await until(lambda: not confirm.disabled and not confirm.has_class("-active"))
+            assert await pilot.click(confirm)
             await pilot.pause()
             await until(lambda: app.task is not None and app.task["profile"] == "deep")
             assert app.backend.store.load("T-7").meta["base_branch"] == "topic/tui"
@@ -593,9 +596,9 @@ def test_diff_files_and_hunk_styles() -> None:
 def test_event_projections() -> None:
     events = [
         {"type": "state", "round": 1, "to": "coding", "ts": "2026-11-10T07:00:00Z"},
-        {"type": "codex_event", "kind": "command", "cmd": "git status", "exit": 0},
-        {"type": "codex_event", "kind": "file_change", "paths": ["a.py", "b.py"]},
-        {"type": "codex_event", "kind": "error", "msg": "stream interrupted"},
+        {"type": "agent_event", "kind": "command", "cmd": "git status", "exit": 0},
+        {"type": "agent_event", "kind": "file_change", "paths": ["a.py", "b.py"]},
+        {"type": "agent_event", "kind": "error", "msg": "stream interrupted"},
         {"type": "state", "round": 1, "to": "building", "ts": "2026-11-10T07:00:10Z"},
         {"type": "build", "round": 1, "ok": False, "duration_s": 5},
         {"type": "test", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
@@ -802,7 +805,7 @@ def test_detail_pages_and_gantt(config: Config) -> None:
     note.write_text("Handoff text", encoding="utf-8")
     record.events.append("handoff", path=str(note))
     record.events.append("build", round=1, ok=False, duration_s=4)
-    record.events.append("codex_event", round=1, kind="command", cmd="dir", exit=0)
+    record.events.append("agent_event", round=1, kind="command", cmd="dir", exit=0)
     patch = record.dir / "approved.patch"
     patch.write_text(PATCH, encoding="utf-8")
     record.update(patch=str(patch))
@@ -885,7 +888,7 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
             app.query_one("#pages", Tabs).active = "page-log"
             await until(lambda: not app.live_refresh_pending and app.loading_detail is None)
             record.update(round=2, state="coding")
-            record.events.append("codex_event", round=2, kind="command", cmd="live command", exit=0)
+            record.events.append("agent_event", round=2, kind="command", cmd="live command", exit=0)
             body = app.query_one("#page-text", Static)
             await until(lambda: "live command" in str(body.content))
             row = app.query_one("#tasks", DataTable).get_row("A")
@@ -971,17 +974,17 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             record = store.create(parse_task(spec(config, "A", "Running task")), "quick")
             record.update(state="coding", round=4)
             for number in range(1, 4):
-                record.events.append("codex", round=number, session="session1-original", profile="quick")
+                record.events.append("agent_turn", round=number, session="session1-original", profile="quick")
             record.events.append("state", round=3, restart=True)
-            record.events.append("codex", round=4, session="session2-restarted", profile="deep")
-            record.events.append("codex_event", round=4, kind="command", cmd=activity)
+            record.events.append("agent_turn", round=4, session="session2-restarted", profile="deep")
+            record.events.append("agent_event", round=4, kind="command", cmd=activity)
             rows.append({"task": "A", "state": "coding", "project": "demo", "round": 4, "model": "gpt-model",
                          "effort": "high", "session": "session2-restarted", "elapsed_s": 500, "tokens_cycle": 150,
                          "budget": 100, "children": [{"pid": 4120, "name": "codex.exe", "rss_mb": 63.5}],
                          "worker": {"pid": 4120, "role": "worker", "elapsed_s": 65, "rss_mb": 63.5,
                                     "tree": [{"pid": 4188, "ppid": 4120, "name": "node", "rss_mb": 4},
                                              {"pid": 5090, "ppid": 4188, "name": "rg", "rss_mb": 2}]},
-                         "last_activity": {"ts": None, "type": "codex_event", "kind": "command", "summary": activity}})
+                         "last_activity": {"ts": None, "type": "agent_event", "kind": "command", "summary": activity}})
             app.refresh_data()
             await until(lambda: table.row_count == 1)
             assert str(badge.label) == "Agents 1/2" and table.has_focus
@@ -1133,7 +1136,7 @@ def test_log_scroll_and_event_cursor(config: Config, monkeypatch: pytest.MonkeyP
     store = TaskStore(config.server.data_dir)
     record = store.create(parse_task(spec(config, "A", "Long log")), "quick")
     for i in range(50):
-        record.events.append("codex_event", kind="command", cmd=f"command {i}")
+        record.events.append("agent_event", kind="command", cmd=f"command {i}")
     cursors: list[int] = []
     fetch = data.LocalBackend.task_events
 
@@ -1154,7 +1157,7 @@ def test_log_scroll_and_event_cursor(config: Config, monkeypatch: pytest.MonkeyP
             for follow in (False, True):
                 scroll.scroll_to(y=scroll.max_scroll_y if follow else 5, animate=False, immediate=True)
                 command = f"follow={follow}"
-                record.events.append("codex_event", kind="command", cmd=command)
+                record.events.append("agent_event", kind="command", cmd=command)
                 app.refresh_data()
                 await until(lambda cmd=command: cmd in str(body.content))
                 # Following happens on the next layout refresh; under full-suite load one

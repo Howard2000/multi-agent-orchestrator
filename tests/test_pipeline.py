@@ -124,21 +124,32 @@ def test_happy_path(pipeline_env: PipelineEnv) -> None:
     assert (Path(meta["worktree"]) / "answer.txt").read_text(encoding="utf-8") == "fixed\n"
     assert (env.config.project("demo").repo / "answer.txt").read_text(encoding="utf-8") == "original\n"
     assert "Keep the public API." in env.history()[0]["stdin"]
-    codex = record.events.read({"codex"})[0]
-    assert (codex["tokens_in"], codex["tokens_cached_in"], codex["tokens_out"],
-            codex["tokens_reasoning_out"]) == (101, 11, 13, 3)
-    assert codex["profile"] == "quick" and codex["ok"] and codex["exit"] == 0
-    assert codex["worker"] == "codex" and codex["cost_usd"] is None
-    assert {event["kind"] for event in record.events.read({"codex_event"})} == {"command", "file_change"}
+    turn = record.events.read({"agent_turn"})[0]
+    assert (turn["tokens_in"], turn["tokens_cached_in"], turn["tokens_out"],
+            turn["tokens_reasoning_out"]) == (101, 11, 13, 3)
+    assert turn["profile"] == "quick" and turn["ok"] and turn["exit"] == 0
+    assert turn["worker"] == "codex" and turn["cost_usd"] is None
+    assert {event["kind"] for event in record.events.read({"agent_event"})} == {"command", "file_change"}
     preflight, audit = record.events.read({"audit"})
     assert preflight["check"] == "sandbox_preflight" and preflight["ok"]
     assert audit["changed"] == ["answer.txt"]
     report = (record.dir / "report.md").read_text(encoding="utf-8")
     assert report == build_report(env.store.load("T1"))
-    for text in ("修复 answer", "awaiting_review", "fake-quick", "Round 1", "answer.txt",
-                 "Diff --stat", "no violations", "Final Codex message"):
+    for text in ("修复 answer", "awaiting_review", "- Worker turn (codex): fake-quick", "Round 1", "answer.txt",
+                 "Diff --stat", "no violations", "## Final worker message"):
         assert text in report
     assert record.round_path(1, "final.md").read_text(encoding="utf-8") in report
+
+
+def test_report_for_turn_without_worker(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = pipeline.start_task(env.config, env.spec, env.store)
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write('{"type":"codex","round":1,"model":"legacy","effort":"low","ok":true,'
+                     '"tokens_in":11,"tokens_cached_in":1,"tokens_out":3,"tokens_reasoning_out":2,'
+                     '"duration_s":1.5}\n')
+    assert ("- Worker turn: legacy / low; ok=True; tokens in=11, cached=1, out=3, reasoning=2; duration=1.50s"
+            in build_report(record).splitlines())
 
 
 @pytest.mark.parametrize(("exit_code", "timed_out", "enabled", "sandbox", "hint"), [
@@ -199,7 +210,7 @@ def test_sandbox_preflight(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
                 "orch doctor <project>" in error["hint"] and "orch reopen <task>" in error["hint"])
         assert error["hint"] in (record.dir / "report.md").read_text(encoding="utf-8")
         assert not record.meta["session"] and record.meta["tokens_billable"] == 0
-        assert not record.events.read({"codex"})
+        assert not record.events.read({"agent_turn"})
 
 
 def test_sandbox_error_during_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,7 +220,7 @@ def test_sandbox_error_during_turn(pipeline_env: PipelineEnv, monkeypatch: pytes
     record = env.run()
     assert record.state == State.FAILED and len(env.history()) == 1
     turn, error, failed = record.events.tail(3)
-    assert turn["type"] == "codex" and turn["sandbox_broken"]
+    assert turn["type"] == "agent_turn" and turn["sandbox_broken"]
     assert error["reason"] == failed["reason"] == "sandbox_unavailable"
     assert error["message"] == "Setup helper exited with status 1"
     assert error["hint"] == "Repair this worker"
@@ -228,7 +239,7 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     history = env.history()
     assert "answer.txt(3,2): error C1234: expected fixed" in history[1]["stdin"]
     assert "build step failed in round 1" in history[1]["stdin"]
-    turns = record.events.read({"codex"})
+    turns = record.events.read({"agent_turn"})
     assert turns[0]["session"] == turns[1]["session"] == history[1]["argv"][-2]
     assert history[1]["argv"][:2] == ["exec", "resume"]
     builds = record.events.read({"build"})
@@ -318,7 +329,7 @@ def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) 
     assert record.state == State.AWAITING_REVIEW and record.meta["profile"] == "deep"
     models = [call["argv"][call["argv"].index("-m") + 1] for call in env.history()]
     assert models == ["fake-quick", "fake-quick", "fake-deep"]
-    escalation = [event for event in record.events.read({"codex_event"}) if event["kind"] == "escalate"]
+    escalation = [event for event in record.events.read({"agent_event"}) if event["kind"] == "escalate"]
     assert len(escalation) == 1
     assert escalation[0]["from"] == "quick" and escalation[0]["to"] == "deep"
     assert escalation[0]["round"] == 2
@@ -341,9 +352,24 @@ def test_codex_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
     record = pipeline_env.run()
     assert record.state == State.FAILED
-    assert record.events.read({"error"})[0]["message"] == "Fake turn failed"
+    error, = record.events.read({"error"})
+    assert error["message"] == "Fake turn failed"
+    assert error["reason"] == record.events.read({"state"})[-1]["reason"] == "worker_failed"
     assert [event["check"] for event in record.events.read({"audit"})] == ["sandbox_preflight"]
     assert record.meta["pid"] is None and (record.dir / "report.md").exists()
+
+
+def test_worker_timeout(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        return WorkerTurn(None, 7, "", 0, 0, 0, 0, 0.1, timed_out=True, aborted=False, errors=[], ok=False)
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name="antigravity", run_turn=turn))
+    record = pipeline_env.run()
+    assert record.state == State.FAILED
+    error, = record.events.read({"error"})
+    assert error["reason"] == record.events.read({"state"})[-1]["reason"] == "worker_timeout"
+    assert error["message"] == "antigravity exited 7"
 
 
 def test_kill_by_name_warning(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -373,7 +399,7 @@ def test_unavailable_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
     record = env.run()
     assert record.state == State.AWAITING_REVIEW and record.round == 1
     first, second = env.history()
-    interrupted, success = record.events.read({"codex"})
+    interrupted, success = record.events.read({"agent_turn"})
     assert interrupted["unavailable"] and not success["unavailable"]
     assert interrupted["round"] == success["round"] == 1
     assert record.meta["tokens_billable"] == 6 + 103
@@ -411,7 +437,7 @@ def test_unavailable_exhausted(pipeline_env: PipelineEnv, monkeypatch: pytest.Mo
     assert delays == [7] * retries
     assert [e["attempt"] for e in record.events.read({"error"})] == list(range(1, retries + 2))
     assert len(env.history()) == retries + 1
-    assert all(e["unavailable"] for e in record.events.read({"codex"}))
+    assert all(e["unavailable"] for e in record.events.read({"agent_turn"}))
 
 
 @pytest.mark.parametrize("user_abort", [True, False])
@@ -473,7 +499,7 @@ def test_quota_resume_excludes_wait_from_task_timeout(pipeline_env: PipelineEnv,
 
     record = env.run(RunOptions(abort=AdvanceClock()))
     assert record.state == State.AWAITING_REVIEW and delays == [60, 60]
-    assert [event["quota"] for event in record.events.read({"codex"})] == [True, False]
+    assert [event["quota"] for event in record.events.read({"agent_turn"})] == [True, False]
     error, = record.events.read({"error"})
     assert error["reason"] == "worker_quota" and datetime.fromisoformat(error["until"]) == until
     wait, resume = record.events.read({"quota"})
@@ -810,9 +836,9 @@ def test_escalation_switches_worker(pipeline_env: PipelineEnv, monkeypatch: pyte
     assert "## Previous attempt" in calls[0]["prompt"]
     assert "build step failed in round 1" in calls[0]["prompt"]
     assert "expected fixed" in calls[0]["prompt"]
-    switches = [event for event in record.events.read({"codex_event"}) if event["kind"] == "worker_switch"]
+    switches = [event for event in record.events.read({"agent_event"}) if event["kind"] == "worker_switch"]
     assert len(switches) == 1 and switches[0]["from"] == "codex" and switches[0]["to"] == destination
-    turns = record.events.read({"codex"})
+    turns = record.events.read({"agent_turn"})
     assert turns[0]["session"] != turns[1]["session"] == "new-worker-session"
     assert turns[1]["worker"] == destination and turns[1]["cost_usd"] == cost
     assert record.meta["tokens_billable"] == 121 and record.meta["profile"] == "deep"
@@ -861,7 +887,7 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert record.meta["validation_mode"] == "agent+verify"
     coding = next(e for e in record.events.read({"state"}) if e["to"] == "coding")
     assert coding["validation_mode"] == "agent+verify"
-    turn = record.events.read({"codex"})[0]
+    turn = record.events.read({"agent_turn"})[0]
     assert turn["validation_mode"] == "agent+verify" and turn["self_validation_runs"] == 2
     audit = record.events.read({"audit"})[-1]
     assert audit["changed"] == ["answer.txt"] and audit["ignored"] == ["build.obj"]

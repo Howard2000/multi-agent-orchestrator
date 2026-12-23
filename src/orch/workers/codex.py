@@ -76,7 +76,7 @@ def display_command(cmd: str) -> str:
     """The command the worker meant, without its PowerShell launcher and JSON-style escaping.
 
     Codex on Windows records e.g. `"C:\\\\WINDOWS\\\\...\\\\powershell.exe" -Command "rg -n \\"x\\" src"`.
-    Used by every view of `codex_event` commands (API activity summaries, TUI log).
+    Used by every view of `agent_event` commands (API activity summaries, TUI log).
     """
     match = _SHELL_WRAPPER.match(cmd.strip())
     if not match:

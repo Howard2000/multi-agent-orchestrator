@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.events import EVENT_TYPES, EventLog, now_iso
+from orch.events import EVENT_TYPES, EventLog, canonical_event, now_iso
 
 
 def test_roundtrip(tmp_path: Path) -> None:
@@ -41,10 +41,35 @@ def test_malformed_lines_and_bom(tmp_path: Path) -> None:
     assert log.read({"test"}) == [{"type": "test"}]
 
 
+def test_mixed_worker_event_names(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    log.path.write_text('{"type":"codex","round":1,"reason":"codex_failed"}\n'
+                        '{"type":"codex_event","kind":"command"}\n'
+                        '{"type":"agent_turn","round":2}\n'
+                        '{"type":"agent_event","kind":"error"}\n', encoding="utf-8")
+    first = {"type": "agent_turn", "round": 1, "reason": "codex_failed"}
+    second = {"type": "agent_turn", "round": 2}
+    assert log.read() == [first, {"type": "agent_event", "kind": "command"},
+                          second, {"type": "agent_event", "kind": "error"}]
+    assert log.read({"codex"}) == log.read({"agent_turn"}) == [first, second]
+    assert log.read({"codex_event"}) == log.read({"agent_event"}) == log.read()[1::2]
+
+
+def test_canonical_event_copies_only_to_rename() -> None:
+    event = {"type": "codex_event", "paths": ["example.py"]}
+    renamed = canonical_event(event)
+    assert event["type"] == "codex_event"
+    assert renamed == {**event, "type": "agent_event"}
+    assert renamed["paths"] is event["paths"]
+    for unchanged in (renamed, {}, {"type": "unknown"}, {"type": None}, {"type": []}):
+        assert canonical_event(unchanged) is unchanged
+
+
 def test_invalid_type_and_reserved_fields(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "events.jsonl", "T1")
-    with pytest.raises(ValueError, match="type"):
-        log.append("unknown")
+    for name in ("unknown", "codex", "codex_event"):
+        with pytest.raises(ValueError, match="type"):
+            log.append(name)
     for field in ("ts", "task"):
         with pytest.raises(ValueError, match=field):
             log.append("state", **{field: "override"})
@@ -70,7 +95,7 @@ def test_serialization(tmp_path: Path) -> None:
 def test_concurrent_append(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "events.jsonl", "T1")
     with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(lambda i: log.append("codex_event", index=i), range(100)))
+        list(pool.map(lambda i: log.append("agent_event", index=i), range(100)))
     lines = log.path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 100
     assert {json.loads(line)["index"] for line in lines} == set(range(100))
@@ -92,7 +117,7 @@ def test_multiprocess_append(tmp_path: Path) -> None:
     script = (
         "import sys; from pathlib import Path; from orch.events import EventLog; "
         "log = EventLog(Path(sys.argv[1]), 'T1'); worker = int(sys.argv[2]); "
-        "[log.append('codex_event', worker=worker, index=i) for i in range(25)]"
+        "[log.append('agent_event', worker=worker, index=i) for i in range(25)]"
     )
     procs = [subprocess.Popen([sys.executable, "-c", script, str(path), str(w)]) for w in range(4)]
     for proc in procs:

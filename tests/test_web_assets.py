@@ -238,7 +238,7 @@ async function checks() {
     eventsReady: false, syncing: false, needSync: false, log: new FakeNode(),
     controller: new AbortController()};
   current = ctx;
-  const event = n => ({ts: "2026-01-01T00:00:00Z", type: "codex_event", kind: "command", cmd: `cmd-${n}`});
+  const event = n => ({ts: "2026-01-01T00:00:00Z", type: "agent_event", kind: "command", cmd: `cmd-${n}`});
   let resolveFetch;
   global.fetch = () => new Promise(resolve => { resolveFetch = resolve; });
   const initial = syncEvents(ctx);
