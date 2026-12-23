@@ -10,6 +10,7 @@ milestones:
   - { id: MS-ux, title: "TUI polish: status animations and tray", due: 2026-12-15 }
   - { id: MS-polish, title: "TUI polish, part 2 (autopilot run)", due: 2027-01-11 }
   - { id: MS-autopilot2, title: "Autopilot fixes from the MS-polish run", due: 2027-01-13 }
+  - { id: MS-neutral, title: "Worker-neutral events and one ordered list of checks", due: 2027-01-05 }
   - { id: MS-map, title: "Project map as a Settings tour (design to be discussed)", due: 2027-01-20 }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
 tasks:
@@ -40,3 +41,10 @@ tasks:
   # Found in the MS-polish run (2026-12-15): stale TUI config, resume keeps old budgets, timed-out tests
   # counted as passed by default, planner asking Codex to run the full suite, merged-to-base items = foreign.
   - { id: O-021, milestone: MS-autopilot2, title: "Autopilot fixes: TUI start/resume reloads config; resume refreshes budgets from config; items already merged to base and contained in the integration branch count as done; planner prompt never asks Codex to run the full suite; tests default to timeout_is_pass false", start: 2027-01-12, days: 2 }
+  # Neutral event names first, then one check model behind build and tests. Readers learn the new event and
+  # state (O-026) before the pipeline writes them (O-024), so the suite stays green after every task.
+  - { id: O-022, milestone: MS-neutral, title: "Worker-neutral event names (agent_turn, agent_event) with read compatibility for old logs", start: 2026-12-24, days: 2 }
+  - { id: O-023, milestone: MS-neutral, title: "One check model and runner behind build and tests (no behaviour change)", start: 2026-12-26, days: 2, depends_on: [O-022] }
+  - { id: O-026, milestone: MS-neutral, title: "Readers understand check events and the checking state", start: 2026-12-28, days: 2, depends_on: [O-023] }
+  - { id: O-024, milestone: MS-neutral, title: "Run an ordered list of checks: checks config, pipeline, integration, acceptance", start: 2026-12-30, days: 3, depends_on: [O-026] }
+  - { id: O-025, milestone: MS-neutral, title: "orch doctor probes configured checks so they can use agent+verify", start: 2027-01-02, days: 1, depends_on: [O-024] }

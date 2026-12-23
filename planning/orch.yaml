@@ -31,6 +31,16 @@ projects:
     validation: orchestrator
     max_changed_files: 30
     tests:
+      # Cheap checks first: the first failure goes back to the worker without running the suite.
+      - name: lint
+        cmd: uv run python scripts/lint.py src tests
+        timeout_sec: 300
+        timeout_is_pass: false
+      - name: mypy
+        cmd: uv run mypy src/orch
+        timeout_sec: 600
+        timeout_is_pass: false
       - name: pytest
         cmd: uv run pytest -q
         timeout_sec: 2400
+        timeout_is_pass: false    # a hung suite must not count as passed
