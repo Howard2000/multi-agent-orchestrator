@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
-from orch.config import PlannerConfig
+from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, Project, TestSpec as Spec
 from orch.workers import get_worker, merge_env
 
 
@@ -433,6 +433,43 @@ def test_single_named_profile(data: dict, tmp_path: Path) -> None:
 def project_data(data: dict) -> dict:
     data["projects"] = {"demo": {"repo": "~/repo", "base_branch": "main", "worktree_root": "~/wt"}}
     return data
+
+
+def test_check_list_tracks_build_and_tests(tmp_path: Path) -> None:
+    project = Project("demo", tmp_path, "main", tmp_path / "wt")
+    assert project.check_list() == []
+
+    project.build = BuildSpec("compile", "src", 3, "msbuild", "warnings.txt")
+    build = CheckSpec("build", "compile", "src", 180, "msbuild", warning_baseline="warnings.txt")
+    assert project.check_list() == [build]
+
+    rules = PassIf(no_crash=False, log_forbid=["Exception"])
+    project.tests = [Spec("smoke", "run", "bin", 45, True, rules),
+                     Spec("unit", "verify", timeout_sec=90, timeout_is_pass=False)]
+    smoke = CheckSpec("smoke", "run", "bin", 45, timeout_is_pass=True, pass_if=rules)
+    unit = CheckSpec("unit", "verify", timeout_sec=90)
+    assert project.check_list() == [build, smoke, unit]
+
+    project.exclusive_tests = True
+    assert [check.exclusive for check in project.check_list()] == [False, True, True]
+    project.build = None
+    smoke.exclusive = unit.exclusive = True
+    assert project.check_list() == [smoke, unit]
+
+
+def test_check_list_explicit_override(tmp_path: Path) -> None:
+    checks = [CheckSpec("types", "tsc", parser="tsc")]
+    project = Project("demo", tmp_path, "main", tmp_path / "wt", build=BuildSpec("compile"),
+                      tests=[Spec("smoke", "run")], checks=checks)
+    assert project.check_list() is checks
+    checks.clear()
+    assert project.check_list() is checks
+
+
+def test_checks_key_is_not_accepted(project_data: dict, tmp_path: Path) -> None:
+    project_data["projects"]["demo"]["checks"] = []
+    with pytest.raises(ConfigError, match=r"projects\.demo\.checks is an unknown key"):
+        parse_config(project_data, tmp_path / "orch.yaml")
 
 
 def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
