@@ -383,6 +383,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     async def exercise() -> None:
         app = OrchApp(config)
         async with app.run_test(size=(120, 34)) as pilot:
+            await until(lambda: app.populated and not app.reading)
             await pilot.pause()
             assert str(app.query_one("#project-0", Tab).label) == "All 3"
             assert str(app.query_one("#project-1", Tab).label) == "demo 2"
