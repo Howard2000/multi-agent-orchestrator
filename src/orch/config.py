@@ -218,6 +218,30 @@ class BuildSpec:
     warning_baseline: str | None = None
 
 
+@dataclass
+class CheckSpec:
+    name: str
+    cmd: str
+    cwd: str = "."
+    timeout_sec: int = 600
+    parser: str = "none"
+    pattern: str | None = None
+    warning_baseline: str | None = None
+    timeout_is_pass: bool = False
+    pass_if: PassIf = field(default_factory=PassIf)
+    exclusive: bool = False
+
+    @classmethod
+    def from_build(cls, build: BuildSpec) -> "CheckSpec":
+        return cls("build", build.cmd, build.cwd, timeout_sec=build.timeout_min * 60,
+                   parser=build.error_parser, warning_baseline=build.warning_baseline)
+
+    @classmethod
+    def from_test(cls, test: TestSpec, *, exclusive: bool = False) -> "CheckSpec":
+        return cls(test.name, test.cmd, test.cwd, timeout_sec=test.timeout_sec,
+                   timeout_is_pass=test.timeout_is_pass, pass_if=test.pass_if, exclusive=exclusive)
+
+
 DEFAULT_PROTECTED_BRANCHES = ("main", "master", "release/*", "hotfix/*")
 
 
@@ -248,6 +272,14 @@ class Project:
     delete_branch_after_merge: bool = False
     protected_branches: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_BRANCHES))
     integration_prefix: str = "dev/"
+    checks: list[CheckSpec] | None = None
+
+    def check_list(self) -> list[CheckSpec]:
+        if self.checks is not None:
+            return self.checks
+        checks = [CheckSpec.from_build(self.build)] if self.build is not None else []
+        checks.extend(CheckSpec.from_test(test, exclusive=self.exclusive_tests) for test in self.tests)
+        return checks
 
     def task_branch(self, task_id: str, base: str) -> str:
         return self.branch_name.format(id=task_id, project=self.name, base=base)
