@@ -8,6 +8,7 @@
 - `orch doctor` probes the checks in the sandbox (`sandbox_checks`), so `validation: auto` can choose `agent+verify` for these projects.
 - **Changed for API clients**: events are now `agent_turn`, `agent_event` and `check` instead of `codex`, `codex_event`, `build` and `test`; the state `checking` replaces `building` and `testing`; failure reasons are `worker_failed` and `worker_timeout`. Old logs are read under the new names and are not rewritten. Restart a running server after upgrading.
 - Changed: verification after a merge into an integration branch stops at the first failed test instead of running the rest.
+- Reopening a task after a merge conflict or failed integration check now restores its changes as uncommitted files. Verification runs without a false `HEAD moved` warning, and you can approve fixes with a fresh patch.
 
 **Statistics (M4)**: the first milestone completed end to end by Autopilot.
 - `orch stats [--project] [--since] [--by profile|tag|profile,tag] [--json]`: tasks, merged, rejection rate, tokens, wall time and Codex turns per merged task, derived from the event logs only.

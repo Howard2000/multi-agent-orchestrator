@@ -6,7 +6,8 @@ import pytest
 from orch import cli, pipeline
 from orch.config import BuildSpec
 from orch.states import State
-from orch.store import TaskRecord
+from orch.store import StoreError, TaskRecord
+from orch.worktree import git
 from test_pipeline import PipelineEnv, pipeline_env
 
 
@@ -35,6 +36,7 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
     assert record.meta["resume_mode"] == "verify" and record.meta["budget_base"] == 103
     human = record.events.read({"human"})[-1]
     assert human["action"] == "reopen" and human["by"] == "cli"
+    assert "undone_commit" not in human
     assert human["reason"] == "Environment repaired" and human["previous_reason"] == "token_budget"
     queued = record.events.read({"state"})[-1]
     assert queued["reopened"] and queued["reason"] == "Environment repaired"
@@ -60,6 +62,90 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
         assert record.round == 2 and len(env.history()) == 1
         assert record.meta["tokens_billable"] == 103
         assert "Billable tokens: 103 (this cycle: 0 / 102)" in pipeline.build_report(record)
+
+
+@pytest.fixture
+def failed_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> TaskRecord:
+    record = failed_task(pipeline_env, monkeypatch)
+    path = Path(record.meta["worktree"])
+    (path / "demo.txt").write_bytes(b"demo\n")
+    git(["add", "demo.txt"], path)
+    git(["commit", "-m", "demo approval"], path)
+    patch = record.dir / "approved.patch"
+    patch.write_bytes(b"demo patch")
+    record.update(commit=git(["rev-parse", "HEAD"], path).strip(), patch=str(patch))
+    return record
+
+
+@pytest.mark.parametrize("change", ["extra_commit", "branch", "detached"])
+def test_reopen_unexpected_head(pipeline_env: PipelineEnv, failed_approval: TaskRecord, change: str) -> None:
+    record = failed_approval
+    path = Path(record.meta["worktree"])
+    commit = record.meta["commit"]
+    if change == "extra_commit":
+        git(["commit", "--allow-empty", "-m", "extra work"], path)
+    elif change == "branch":
+        git(["switch", "-c", "other"], path)
+    else:
+        git(["switch", "--detach"], path)
+    head = git(["rev-parse", "HEAD"], path).strip()
+    pipeline.reopen_task(record)
+    assert git(["rev-parse", "HEAD"], path).strip() == head
+    assert record.meta["commit"] == commit and Path(record.meta["patch"]).read_bytes() == b"demo patch"
+    assert "undone_commit" not in record.events.read({"human"})[-1]
+    pipeline.drive_task(pipeline_env.config, record)
+    audit = record.events.read({"audit"})[-1]
+    assert audit["head_moved"] and audit["violations"] == [f"HEAD moved from {record.meta['base_commit']} to {head}"]
+    assert record.events.read({"state"})[-1]["reason"] == "audit_violation"
+
+
+def test_reopen_reset_failure(pipeline_env: PipelineEnv, failed_approval: TaskRecord) -> None:
+    record = failed_approval
+    path = Path(record.meta["worktree"])
+    lock = Path(git(["rev-parse", "--path-format=absolute", "--git-path", "index.lock"], path).strip())
+    lock.touch(exist_ok=False)
+    try:
+        with pytest.raises(StoreError, match="reset") as error:
+            pipeline.reopen_task(record)
+    finally:
+        lock.unlink()
+    assert record.id in str(error.value)
+    assert pipeline_env.store.load(record.id).state == State.FAILED
+    assert git(["rev-parse", "HEAD"], path).strip() == record.meta["commit"]
+    assert Path(record.meta["patch"]).is_file()
+    pipeline.reopen_task(record)
+    assert record.state == State.QUEUED and record.meta["commit"] is None
+    assert git(["rev-parse", "HEAD"], path).strip() == record.meta["base_commit"]
+
+
+def test_reopen_retry_after_reset(pipeline_env: PipelineEnv, failed_approval: TaskRecord,
+                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    record = failed_approval
+    path = Path(record.meta["worktree"])
+    commit = record.meta["commit"]
+    patch = Path(record.meta["patch"])
+    unlink = Path.unlink
+
+    def deny_patch_delete(file: Path, missing_ok: bool = False) -> None:
+        if file == patch:
+            raise PermissionError("demo patch locked")
+        unlink(file, missing_ok=missing_ok)
+
+    with monkeypatch.context() as context:
+        context.setattr(Path, "unlink", deny_patch_delete)
+        with pytest.raises(StoreError, match="demo patch locked") as error:
+            pipeline.reopen_task(record)
+    assert record.id in str(error.value)
+    record = pipeline_env.store.load(record.id)
+    assert record.state == State.FAILED and record.meta["commit"] == commit
+    assert git(["rev-parse", "HEAD"], path).strip() == record.meta["base_commit"]
+    # A retry must leave the index alone when the reset already succeeded.
+    git(["add", "demo.txt"], path)
+    pipeline.reopen_task(record, by="auto")
+    assert git(["diff", "--cached", "--name-only"], path).strip() == "demo.txt"
+    assert record.state == State.QUEUED and record.meta["commit"] is None
+    assert record.meta["patch"] is None and not patch.exists()
+    assert record.events.read({"recovery"})[-1]["undone_commit"] == commit
 
 
 def test_reopen_without_session(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
