@@ -55,6 +55,18 @@ def test_task_stats(tmp_path: Path) -> None:
     assert result.wall_s == 245
 
 
+def test_legacy_build_stats(tmp_path: Path) -> None:
+    legacy = make_task(TaskStore(tmp_path / "old"), "T1")
+    current = make_task(TaskStore(tmp_path / "new"), "T1")
+    for fields in ({"exit": 1}, {"exit": 0, "timed_out": True}, {"exit": 0, "ok": False}):
+        legacy.events.append("build", **fields)
+        current.events.append("check", name="build", **fields)
+    legacy.events.append("test", name="unit", exit=1)
+    current.events.append("check", name="unit", exit=1)
+    old, new = task_stats(legacy), task_stats(current)
+    assert (old.builds, old.failed_builds) == (new.builds, new.failed_builds) == (3, 2)
+
+
 def test_legacy_worker_stats(tmp_path: Path) -> None:
     legacy = make_task(TaskStore(tmp_path / "old"), "T1")
     current = make_task(TaskStore(tmp_path / "new"), "T1")

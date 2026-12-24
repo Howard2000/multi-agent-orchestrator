@@ -28,6 +28,7 @@ SPINNERS = {
     "coding": ("⣄", "⣠"),
     "building": ("⣦", "⣴"),
     "testing": ("⣷", "⣾"),
+    "checking": ("⣷", "⣾"),
     "fixing": ("⣄", "⣠"),
 }
 ASCII_SPINNER = "|/-\\"
@@ -287,7 +288,7 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
     ]
     if task["state"] == State.APPROVED:
         lines.extend(("Approved, not merged — press m to merge", ""))
-    for kind in ("build", "test", "audit"):
+    for kind, label in (("check", "Checks"), ("audit", "Audit")):
         outcomes = []
         for event in events:
             if event["type"] != kind or event.get("round") != meta["round"]:
@@ -295,7 +296,7 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
             status = event.get("warning") or ", ".join(event.get("violations", []))
             status = status or ("passed" if event.get("ok", True) else "failed")
             outcomes.append(" ".join(filter(None, (event.get("name") or event.get("check"), status))))
-        lines.append(f"{kind.title()}   {', '.join(outcomes) or '—'}")
+        lines.append(f"{label}   {', '.join(outcomes) or '—'}")
     error: dict[str, Any] = next((e for e in reversed(events) if e["type"] == "error"), {})
     reason = next((e["reason"] for e in reversed(events) if e["type"] == "state" and e.get("reason")), None)
     if error or reason:

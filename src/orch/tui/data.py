@@ -22,7 +22,7 @@ from orch.web import api
 
 
 Row = dict[str, Any]
-EVENT_TYPES = {"state", "review", "build", "test", "audit", "error"}
+EVENT_TYPES = {"state", "review", "check", "audit", "error"}
 FRAME_END = re.compile(rb"\r?\n\r?\n")
 
 

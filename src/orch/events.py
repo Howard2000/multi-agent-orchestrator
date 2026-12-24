@@ -11,10 +11,10 @@ from orch.locks import LockError, file_write_lock
 
 
 EVENT_TYPES = frozenset({
-    "state", "agent_turn", "agent_event", "build", "test", "audit", "review", "human",
+    "state", "agent_turn", "agent_event", "build", "test", "check", "audit", "review", "human",
     "merge", "error", "handoff", "lock", "recovery", "quota", "planner", "autopilot",
 })
-_LEGACY_TYPES = {"codex": "agent_turn", "codex_event": "agent_event"}
+_LEGACY_TYPES = {"codex": "agent_turn", "codex_event": "agent_event", "build": "check", "test": "check"}
 
 
 def canonical_types(types: set[str]) -> set[str]:
@@ -25,9 +25,14 @@ def canonical_types(types: set[str]) -> set[str]:
 def canonical_event(event: dict) -> dict:
     """Return a shallow copy only when the logged event type needs renaming."""
     name = event.get("type")
-    if isinstance(name, str) and name in _LEGACY_TYPES:
-        return {**event, "type": _LEGACY_TYPES[name]}
-    return event
+    if not isinstance(name, str) or name not in _LEGACY_TYPES:
+        return event
+    mapped = {**event, "type": _LEGACY_TYPES[name]}
+    if name == "build":
+        mapped["name"] = "build"
+        if "errors" in mapped:
+            mapped["issues"] = mapped.pop("errors")
+    return mapped
 
 
 def now_iso() -> str:

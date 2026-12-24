@@ -46,7 +46,7 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
     verification = [event for event in events if event.get("round") == 2]
     assert not any(event["type"] == "agent_turn" for event in verification)
     assert any(event["type"] == "audit" for event in verification)
-    assert any(event["type"] == "build" for event in verification)
+    assert any(event["type"] == "check" and event.get("name") == "build" for event in verification)
     assert all(event["verify_only"] for event in verification if event["type"] == "state")
     if needs_fix:
         assert record.round == 3
@@ -103,7 +103,7 @@ def test_verify_only_checks_sandbox(pipeline_env: PipelineEnv, monkeypatch: pyte
     assert record.events.tail(1)[0]["verify_only"]
     preflight = record.events.read({"audit"})[-1]
     assert preflight["check"] == "sandbox_preflight" and preflight["round"] == 2 and not preflight["ok"]
-    assert len(record.events.read({"build"})) == 1
+    assert [event["name"] for event in record.events.read({"check"})] == ["build"]
 
 
 @pytest.mark.parametrize("problem", ["abandoned", "merged", "worktree"])

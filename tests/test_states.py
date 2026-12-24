@@ -1,16 +1,21 @@
+from pathlib import Path
+
 import pytest
 
 from orch.states import TERMINAL, InvalidTransition, State, allowed_targets, check_transition
+from orch.store import TaskStore
+from orch.taskspec import TaskSpec
 
 
 EXPECTED = {
     "draft": "queued",
     "queued": "preparing",
     "preparing": "coding",
-    "coding": "building testing auto_review awaiting_review",
+    "coding": "checking building testing auto_review awaiting_review",
+    "checking": "fixing auto_review awaiting_review",
     "building": "testing fixing auto_review awaiting_review",
     "testing": "fixing auto_review awaiting_review",
-    "fixing": "building testing awaiting_review",
+    "fixing": "checking building testing awaiting_review",
     "auto_review": "awaiting_review",
     "awaiting_review": "review_passed changes_requested",
     "changes_requested": "coding",
@@ -38,6 +43,23 @@ def test_exact_transitions(src: State) -> None:
                 check_transition(src, dst)
             assert src.value in str(error.value)
             assert dst.value in str(error.value)
+
+
+def test_checking_fix_cycle() -> None:
+    path = [State.CODING, State.CHECKING, State.FIXING, State.CHECKING, State.AWAITING_REVIEW]
+    for src, dst in zip(path, path[1:]):
+        check_transition(src, dst)
+
+
+@pytest.mark.parametrize("state", ["building", "testing"])
+def test_legacy_running_record(tmp_path: Path, state: str) -> None:
+    store = TaskStore(tmp_path)
+    record = store.create(TaskSpec("T1", "demo", "Example", [], None, [], [], "Body", None), "default")
+    record.update(state=state)
+    loaded = store.load(record.id)
+    assert loaded.state == State(state)
+    loaded.transition(State.FAILED, reason="interrupted")
+    assert store.load(record.id).state == State.FAILED
 
 
 def test_states_and_terminal() -> None:

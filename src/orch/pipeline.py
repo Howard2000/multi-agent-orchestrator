@@ -730,12 +730,14 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
                     f"out={event['tokens_out']}, reasoning={event['tokens_reasoning_out']}; "
                     f"duration={event['duration_s']:.2f}s"
                 )
-            elif event["type"] == "build":
-                lines.append(f"- Build: ok={event['ok']}; errors={event['error_count']}")
-            elif event["type"] == "test":
-                lines.append(f"- Test {event['name']}: ok={event['ok']}; exit={event['exit']}; "
-                             f"timed_out={event['timed_out']}; crashed={event['crashed']}; "
-                             f"forbidden_hits={event['forbidden_hits']}")
+            elif event["type"] == "check":
+                line = (f"- Check {event.get('name', '?')}: ok={event.get('ok')}; exit={event.get('exit')}; "
+                        f"timed_out={event.get('timed_out')}")
+                for key in ("error_count", "crashed", "forbidden_hits"):
+                    if key in event:
+                        label = "errors" if key == "error_count" else key
+                        line += f"; {label}={event.get(key)}"
+                lines.append(line)
             elif event["type"] == "audit":
                 if event.get("check") == "sandbox_preflight":
                     lines.append(f"- Sandbox preflight: ok={event['ok']}, "

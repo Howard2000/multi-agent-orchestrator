@@ -24,7 +24,8 @@ from textual.style import Style
 from textual.widgets import DataTable
 
 from orch import cli, ops
-from orch.config import BuildSpec, Config, ConfigError, Limits, Profile, Project, Routing, ServerConfig, load_config
+from orch.config import (BuildSpec, CheckSpec, Config, ConfigError, Limits, Profile, Project, Routing, ServerConfig,
+                         load_config)
 from orch.quota import block_worker, clear_worker
 from orch.server_state import ServerState, remove_state, write_state
 from orch.states import State
@@ -139,7 +140,7 @@ def test_heartbeat() -> None:
 @pytest.mark.parametrize(("states", "symbol", "style"), [
     (["draft"], "○", "grey50"), (["awaiting_human", "awaiting_review"], "◆", "bold yellow"),
     (["preparing"], "⡀", "green"), (["coding"], "⣄", "green"), (["auto_review"], "⣿", "green"),
-    (["building"], "⣦", "green"), (["testing"], "⣷", "green"), (["fixing"], "⣄", "orange"),
+    (["building"], "⣦", "green"), (["testing", "checking"], "⣷", "green"), (["fixing"], "⣄", "orange"),
     (["queued", "changes_requested", "review_passed"], "◐", "blue"), (["failed"], "✕", "red"),
     (["merged"], "✓", "dim green"), (["abandoned"], "–", "dim grey50"),
     (["approved"], "◇", "cyan"),
@@ -155,8 +156,8 @@ def test_lights(states: list[str], symbol: str, style: str) -> None:
 
 
 def test_spinner_and_dead_driver() -> None:
-    phases = {"preparing": "⡀⢀", "coding": "⣄⣠", "building": "⣦⣴", "testing": "⣷⣾", "fixing": "⣄⣠",
-              "auto_review": "⣿⣿"}
+    phases = {"preparing": "⡀⢀", "coding": "⣄⣠", "building": "⣦⣴", "testing": "⣷⣾", "checking": "⣷⣾",
+              "fixing": "⣄⣠", "auto_review": "⣿⣿"}
     for state, frames in phases.items():
         task = {"state": state}
         assert "".join(light(task, frame)[0] for frame in range(4)) == frames * 2
@@ -211,15 +212,26 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
     task = {"project": "demo", "state": "testing", "round": 2}
     detail = {"meta": {"round": 2}, "events": [
         {"type": "state", "round": number, "to": "fixing"} for number in (1, 2, 2)]}
-    bright, dim = overview_phases(config, task, detail)
-    assert "round 2 · fix 2/4" in bright.plain and "build – ── test ● ── review ○" in bright.plain
-    assert bright.plain == dim.plain and not bright.is_same(dim)
-    config.project("demo").build = BuildSpec("build")
+    for state in ("building", "testing", "checking"):
+        task["state"] = state
+        bright, dim = overview_phases(config, task, detail)
+        assert bright.plain == f" {state} · round 2 · fix 2/4\nprepare ✓ ── code ✓ ── check ● ── review ○"
+        assert bright.plain == dim.plain and not bright.is_same(dim)
+    task["state"] = "coding"
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── check – ── review ○")
+    project = config.project("demo")
+    project.checks = [CheckSpec("lint", "lint")]
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── check ○ ── review ○")
+    project.validation = "agent+verify"
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── verify ○ ── review ○")
+    project.validation = "auto"
+    project.checks = None
+    project.build = BuildSpec("build")
     for state in ("auto_review", "awaiting_review", "review_passed", "awaiting_human", "approved"):
         task["state"] = state
         phases = overview_phases(config, task, detail)[0]
         marker = "●" if state in {"auto_review", "awaiting_review"} else "✓"
-        assert phases.plain.endswith(f"build ✓ ── test ✓ ── review {marker}")
+        assert phases.plain.endswith(f"check ✓ ── review {marker}")
     for state in ("merged", "failed", "draft"):
         task["state"] = state
         assert "\n" not in overview_phases(config, task, detail)[0].plain
@@ -285,7 +297,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     assert "main (project default)" in summary
     record.update(base_branch="topic/recorded")
     assert "→ topic/recorded\n" in overview(config, task, backend.task_detail("T-4"), [task])
-    for field in ("100 total · 30 /", "Build   passed", "suite failed", "failure · retry", "app.py",
+    for field in ("100 total · 30 /", "Checks   build passed, suite failed", "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary
 
@@ -600,18 +612,20 @@ def test_event_projections() -> None:
         {"type": "agent_event", "kind": "file_change", "paths": ["a.py", "b.py"]},
         {"type": "agent_event", "kind": "error", "msg": "stream interrupted"},
         {"type": "state", "round": 1, "to": "building", "ts": "2026-11-10T07:00:10Z"},
-        {"type": "build", "round": 1, "ok": False, "duration_s": 5},
-        {"type": "test", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
+        {"type": "check", "name": "build", "round": 1, "ok": False, "duration_s": 5},
+        {"type": "check", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
     ]
     state, building, build, test = timeline_rows(events, 40)
     # Bars scale against working time (here the 10 s coding stretch), not the whole span.
     assert state.duration == 10 and state.blocks == 40 and state.style == "green"
     assert building.blocks == 0 and build.blocks == 20 and build.style == "red"
-    assert test.round == 2
+    assert build.label == "check build failed"
+    assert test.round == 2 and test.label == "check unit passed"
     feed = "\n".join(log_rows(events, "Finished"))
-    for text in ["git status (exit 0)", "a.py, b.py", "stream interrupted", "build  failed", "unit passed", "Finished"]:
+    for text in ["git status (exit 0)", "a.py, b.py", "stream interrupted", "check  build failed",
+                 "check  unit passed", "Finished"]:
         assert text in feed
-    assert [n for n, _ in filtered_events(events, {"build", "test"})] == [6, 7]
+    assert [n for n, _ in filtered_events(events, {"check"})] == [6, 7]
     assert filtered_events(events, set()) == []
 
 
@@ -841,7 +855,7 @@ def test_detail_pages_and_gantt(config: Config) -> None:
             await until(lambda: table.row_count == 4)
             await pilot.press("t")
             choices = app.screen.query_one(SelectionList)
-            choices.deselect_all().select("build")
+            choices.deselect_all().select("check")
             await pilot.click("#confirm")
             assert table.row_count == 1 and table.get_row_at(0)[0] == "3"
             table.focus()

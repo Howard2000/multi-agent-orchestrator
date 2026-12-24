@@ -333,7 +333,7 @@ def _activity_summary(event: dict[str, Any]) -> str:
         text = f"{event.get('from') or 'start'} → {event.get('to', '?')}"
         if reason := event.get("reason"):
             text += f" ({reason})"
-    elif event_type in {"build", "test"}:
+    elif event_type == "check":
         name = event.get("name") or event_type
         result = "passed" if event.get("ok", event.get("exit") in (None, 0)) else "failed"
         text = f"{name} {result}"
@@ -366,7 +366,7 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
             continue
         event = canonical_event(event)
         if (event.get("round") == record.round
-                and event.get("type") in ("agent_event", "build", "test", "state")):
+                and event.get("type") in ("agent_event", "check", "state")):
             return {"ts": event.get("ts"), "type": event["type"], "kind": event.get("kind"),
                     "summary": _activity_summary(event)}
     return None

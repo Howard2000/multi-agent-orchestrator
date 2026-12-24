@@ -107,7 +107,7 @@ def task_stats(record: TaskRecord) -> TaskStats:
     turns = [event for event in events if event.get("type") == "agent_turn"]
     reviews = [event for event in events if event.get("type") == "review"]
     rejections = [_rejection_event(event) for event in reviews if event.get("verdict") == "changes_requested"]
-    builds = [event for event in events if event.get("type") == "build"]
+    builds = [event for event in events if event.get("type") == "check" and event.get("name") == "build"]
     meta = record.meta
     profile = meta["profile"]
     tags = meta.get("tags")
