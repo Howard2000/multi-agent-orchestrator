@@ -7,14 +7,16 @@ import stat
 import subprocess
 import threading
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import yaml
 
 from orch import doctor
 from orch.cli import main
-from orch.config import BuildSpec, PassIf, TestSpec as CommandTest
+from orch.config import BuildSpec, CheckSpec, PassIf, TestSpec as CommandTest
 from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capabilities, run_doctor
+from orch.pipeline import resolve_validation_mode
 from orch.proc import ProcResult
 from orch.workers.codex import CodexWorker
 from orch.worktree import ORCH_TMP, git, open_worktree, remove_worktree
@@ -226,6 +228,89 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     assert load_capabilities(env.config, "demo")["capabilities"] == {
         "sandbox_write": True, "sandbox_build": None, "sandbox_tests": None,
     }
+
+
+def test_configured_checks_enable_auto_validation(env: PipelineEnv) -> None:
+    project = env.config.project("demo")
+    project.build = None
+    script = env.root / "environment.py"
+    script.write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "assert Path.cwd() == Path(sys.argv[1]) / '.orch-tmp'\n"
+        "assert Path(os.environ['TEMP']) == Path.cwd() == Path(os.environ['TMP'])\n"
+        "assert os.environ['VSLANG'] == '1033'\n"
+        "assert os.environ['MSBUILDDISABLENODEREUSE'] == '1'\n", encoding="utf-8",
+    )
+    project.checks = [
+        CheckSpec("compile", f'{{python}} "{script}" {{worktree}}', cwd=ORCH_TMP, parser="msbuild"),
+        CheckSpec("smoke", '{python} -c "print(123)"'),
+    ]
+    report = run_doctor(env.config, "demo")
+    assert [entry.name for entry in report.checks] == [*NAMES[:5], "sandbox_checks", "host_checks", "artifacts"]
+    sandbox, host = report.checks[5:7]
+    assert sandbox.status == "ok" and host.status == "skip"
+    assert "compile: ok (exit=0" in sandbox.detail and "smoke: ok (exit=0" in sandbox.detail
+    assert report.capabilities == {"sandbox_write": True, "sandbox_checks": True}
+    assert resolve_validation_mode(env.config, project, report.worker) == "agent+verify"
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("host_ok", [True, False])
+def test_configured_checks_continue_only_in_sandbox(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                                    host_ok: bool) -> None:
+    project = env.config.project("demo")
+    project.build = None
+    script = env.root / "diagnostics.py"
+    script.write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        f"if not {host_ok} or Path(os.environ['TEMP']).name == '.orch-tmp':\n"
+        "    for i in range(6): print(f'src.ts(1,2): error TS{i}: broken')\n", encoding="utf-8",
+    )
+    project.checks = [
+        CheckSpec("first", '{python} -c "print(123)"', exclusive=True),
+        CheckSpec("second", f'{{python}} "{script}"', parser="tsc", exclusive=True),
+        CheckSpec("third", '{python} -c "print(456)"'),
+    ]
+    lock = Mock(wraps=doctor.FileLock)
+    monkeypatch.setattr(doctor, "FileLock", lock)
+    report = run_doctor(env.config, "demo")
+    sandbox, host = report.checks[5:7]
+    assert sandbox.status == "fail" and report.capabilities["sandbox_checks"] is False
+    second = sandbox.detail.index("second: fail (exit=0")
+    assert sandbox.detail.index("first: ok") < second < sandbox.detail.index("third: ok")
+    assert "TS4: broken" in sandbox.detail and "TS5" not in sandbox.detail
+    assert host.status == ("ok" if host_ok else "fail")
+    assert ("second: ok" if host_ok else "second: fail") in host.detail
+    assert ("third: ok" in host.detail) == host_ok
+    assert lock.call_count == 2
+    assert resolve_validation_mode(env.config, project, report.worker) == "orchestrator"
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("reason", ["disabled by --no-build", "no checks configured", "worktree unavailable",
+                                    "unsupported", "sandbox unavailable"])
+def test_configured_checks_skips(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    project = env.config.project("demo")
+    project.build = None
+    project.checks = [] if reason == "no checks configured" else [CheckSpec("unit", '{python} -c "print(123)"')]
+    if reason == "worktree unavailable":
+        project.base_branch = "missing"
+    elif reason == "unsupported":
+        monkeypatch.setattr(CodexWorker, "supports_sandbox_exec", lambda self: False)
+    elif reason == "sandbox unavailable":
+        monkeypatch.setenv("FAKE_CODEX_PREFLIGHT_FAIL", "1")
+    report = run_doctor(env.config, "demo", build=reason != "disabled by --no-build")
+    probes = {entry.name: entry for entry in report.checks}
+    assert probes["sandbox_checks"].status == "skip"
+    assert "sandbox_checks" not in report.capabilities
+    if reason in ("unsupported", "sandbox unavailable"):
+        assert probes["host_checks"].status == "ok"
+    else:
+        assert probes["host_checks"].status == "skip"
+        assert probes["sandbox_checks"].detail == probes["host_checks"].detail == reason
+    assert_removed(env)
 
 
 @pytest.mark.parametrize("host_ok", [True, False])

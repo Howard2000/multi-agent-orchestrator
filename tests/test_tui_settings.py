@@ -314,6 +314,32 @@ def test_doctor_report_abort_and_saved_config(path: Path, monkeypatch: pytest.Mo
 
     asyncio.run(exercise())
 
+
+def test_doctor_configured_checks(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path.write_text(SOURCE.split("    build:", 1)[0] + "    checks:\n      - name: lint\n        cmd: lint\n",
+                    encoding="utf-8")
+
+    def doctor(config: Config, project: str, *, build: bool, abort: Event) -> DoctorReport:
+        return DoctorReport(project, "host", "today", "codex", None, [
+            Check("sandbox_checks", "ok", "lint: ok")], {"sandbox_checks": True, "sandbox_write": True}, [])
+
+    monkeypatch.setattr(settings, "run_doctor", doctor)
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path), project="sample")
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.press("comma")
+            await section(app, pilot, "Doctor")
+            await pilot.click("#doctor-full")
+            await app.workers.wait_for_complete()
+            summary = str(app.query_one("#doctor-capabilities", Static).content)
+            assert "sandbox_checks: True" in summary and "sandbox_write: True" in summary
+            assert "sandbox_build" not in summary and "sandbox_tests" not in summary
+            assert "validation: auto → agent+verify" in summary
+
+    asyncio.run(exercise())
+
+
 def test_collection_forms_and_disk_conflict(path: Path) -> None:
     async def exercise() -> None:
         app = OrchApp(load_config(path))
