@@ -17,7 +17,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from orch import prepare, runner
-from orch.config import CheckSpec, CodexConfig, Config, WorkerConfig, resolve_profile
+from orch.config import CheckSpec, CodexConfig, Config, Project, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
 from orch.workers import Worker, get_worker
@@ -285,6 +285,28 @@ def _probe_sandbox_write(worker: Worker, *, cwd: Path, sandbox: str, env: dict[s
         with suppress(OSError):
             probe_root.rmdir()
 
+
+def probe_version(worker: Worker) -> tuple[str, str]:
+    version = worker.version()
+    return ("ok", version) if version is not None else ("fail", f"{worker.name}: version unavailable")
+
+
+def probe_sandbox(worker: Worker, config: CodexConfig, project: Project, data_dir: Path,
+                  abort: threading.Event) -> tuple[str, str]:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=data_dir) as temporary:
+        result = run_sandbox_preflight(
+            worker, config, cwd=project.repo, sandbox=project.sandbox, env=None,
+            log_path=Path(temporary) / "sandbox-preflight.log", abort=abort,
+        )
+    if result.aborted:
+        abort.set()
+        return "fail", "aborted"
+    if result.ok:
+        return "ok", "sandbox preflight passed"
+    return "fail", result.message or "sandbox preflight failed"
+
+
 def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
                build: bool = True, keep_worktree: bool = False,
                abort: threading.Event | None = None) -> DoctorReport:
@@ -319,24 +341,14 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         return entry
 
     def version() -> tuple[str, str]:
-        report.worker_version = worker.version()
-        return ("ok", report.worker_version) if report.worker_version is not None else (
-            "fail", f"{worker.name}: version unavailable")
+        status, detail = probe_version(worker)
+        if status == "ok":
+            report.worker_version = detail
+        return status, detail
 
     def sandbox() -> tuple[str, str]:
         assert isinstance(worker_config, CodexConfig)
-        config.server.data_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=config.server.data_dir) as temporary:
-            result = run_sandbox_preflight(
-                worker, worker_config, cwd=project.repo, sandbox=project.sandbox, env=None,
-                log_path=Path(temporary) / "sandbox-preflight.log", abort=abort,
-            )
-        if result.aborted:
-            abort.set()
-            return "fail", "aborted"
-        if result.ok:
-            return "ok", "sandbox preflight passed"
-        return "fail", result.message or "sandbox preflight failed"
+        return probe_sandbox(worker, worker_config, project, config.server.data_dir, abort)
 
     def repo() -> tuple[str, str]:
         git(["rev-parse", "--git-dir"], project.repo)

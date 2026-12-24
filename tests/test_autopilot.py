@@ -2,10 +2,11 @@
 
 import ast
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -14,17 +15,19 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from orch import autopilot, integration, planner
-from orch.config import AntigravityConfig, ClaudeCodeConfig, Config, Profile, ReviewerConfig
+from orch import autopilot, integration, planner, prepare, verified
+from orch.config import (
+    AntigravityConfig, CheckSpec, ClaudeCodeConfig, Config, PrepareSpec, Profile, ReviewerConfig, RoutingRule,
+)
 from orch.events import EventLog
-from orch.quota import worker_block
+from orch.quota import block_worker, worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
 from orch.workers import WorkerTurn
 from orch.workers.claude_code import ClaudeCodeWorker
 from orch.worktree import git
-from test_pipeline import PipelineEnv, pipeline_env
+from test_pipeline import PipelineEnv, pipeline_env, unstable_command
 
 
 def plan(env: PipelineEnv, *items: dict) -> None:
@@ -45,7 +48,8 @@ class Scenario:
         self.planner = SimpleNamespace(write_spec=Mock(side_effect=self.draft),
                                        review_task=Mock(side_effect=self.review),
                                        apply_review=planner.apply_review)
-        self.integration = SimpleNamespace(create=integration.create, merge_task=Mock(side_effect=self.merge))
+        self.integration = SimpleNamespace(create=integration.create, merge_task=Mock(side_effect=self.merge),
+                                           verify_baseline=integration.verify_baseline)
         self.states: dict[str, str] = {}
         self.verdicts: list[str] = []
         self.launches: list[str] = []
@@ -110,6 +114,7 @@ class Scenario:
 
 @pytest.fixture
 def scenario(pipeline_env: PipelineEnv) -> Scenario:
+    pipeline_env.config.planner = replace(pipeline_env.config.planner, executable=sys.executable)
     return Scenario(pipeline_env)
 
 
@@ -133,7 +138,7 @@ def test_dependencies_and_usage(scenario: Scenario) -> None:
     assert state.counters == dict(tasks_submitted=2, tasks_merged=2, failures=0, planner_calls=4)
     assert state.usage == dict(worker_tokens=66, planner_tokens=48, planner_cost_usd=0.5)
     assert [e["step"] for e in s.events.read()] == [
-        "started", "branch_ready", "spec_written", "submitted", "reviewed", "merged",
+        "started", "branch_ready", "baseline", "spec_written", "submitted", "reviewed", "merged",
         "spec_written", "submitted", "reviewed", "merged", "completed",
     ]
     assert all(e["type"] == "autopilot" for e in s.events.read())
@@ -261,7 +266,7 @@ def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: 
         assert s.run(stop_event=stop).stop_reason == "stop_requested"
         # The saved limit still applies after a config edit.
         config.autopilot.planner_cost_budget_usd = None
-    config.workers["agy"] = AntigravityConfig("agy")
+    config.workers["agy"] = AntigravityConfig("agy", sys.executable)
     config.profiles["review"] = Profile("review", "demo", "high", worker)
     config.roles.reviewer = ReviewerConfig("review")
     with pytest.raises(autopilot.AutopilotError, match=reason) as error:
@@ -275,7 +280,7 @@ def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: 
 def test_missing_reported_cost_stops_before_apply(scenario: Scenario) -> None:
     s = scenario
     config = s.env.config
-    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.workers["claude"] = ClaudeCodeConfig("claude", sys.executable, [])
     config.profiles["review"] = Profile("review", "demo", "high", "claude")
     config.roles.reviewer = ReviewerConfig("review")
     config.autopilot.planner_cost_budget_usd = 1.0
@@ -301,7 +306,7 @@ def prepare_review(scenario: Scenario) -> TaskRecord:
 def test_unpriced_retry_keeps_known_cost(scenario: Scenario) -> None:
     record = prepare_review(scenario)
     config = scenario.env.config
-    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.workers["claude"] = ClaudeCodeConfig("claude", sys.executable, [])
     config.profiles["review"] = Profile("review", "demo", "high", "claude")
     config.roles.reviewer = ReviewerConfig("review")
     config.autopilot.planner_cost_budget_usd = 1.0
@@ -553,3 +558,165 @@ def test_interrupt_running_planner(scenario: Scenario, job: str, signal: str) ->
     assert result.usage["planner_tokens"] == 12 * count
     assert result.usage["planner_cost_usd"] == 0.125 * count
     assert not any(e["step"] == "error" for e in s.events.read())
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_preflight_reports_all_errors_without_starting(scenario: Scenario, resume: bool) -> None:
+    s = scenario
+    env, config = s.env, s.env.config
+    if resume:
+        stop = threading.Event()
+        stop.set()
+        assert s.run(stop_event=stop).stop_reason == "stop_requested"
+        (s.directory / "STOP").touch()
+    before = {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}
+    for name in ("coding", "review", "unused"):
+        config.workers[name] = ClaudeCodeConfig(name, str(env.root / f"missing-{name}"), [])
+        config.profiles[name] = Profile(name, "demo", "high", name)
+    config.routing.default = "coding"
+    config.roles.reviewer = ReviewerConfig("review")
+    config.planner = replace(config.planner, executable=str(env.root / "missing-planner"))
+    config.codex.env["FAKE_CODEX_PREFLIGHT_FAIL"] = "1"
+    config.codex.sandbox_repair_hint = "Repair the demo sandbox"
+    with patch.object(autopilot, "subprocess") as processes, pytest.raises(autopilot.AutopilotError) as problem:
+        autopilot.launch_background(config, "demo", "M1", resume=resume)
+    processes.Popen.assert_not_called()
+    message = str(problem.value)
+    for text in ("workers.coding.executable", "missing-coding", "roles.reviewer.profile",
+                 "workers.review.executable", "missing-review", "workers.codex.wrapper", str(config.codex.wrapper),
+                 "Repair the demo sandbox", "planner.executable", "missing-planner"):
+        assert text in message
+    assert "unused" not in message and not s.launches
+    assert before == {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}
+    assert not (env.store.tasks_dir / "A").exists()
+    assert not integration.list_branches(config)
+    assert not git(["branch", "--list", "dev/m1"], config.project("demo").repo)
+
+
+@pytest.mark.parametrize("header", ["profile: selected", "tags: [demo]"])
+def test_preflight_resolves_spec_and_skips_unused_workers(scenario: Scenario, header: str) -> None:
+    s = scenario
+    config = s.env.config
+    for name in ("unused", "selected"):
+        config.workers[name] = ClaudeCodeConfig(name, str(s.env.root / f"missing-{name}"), [])
+        config.profiles[name] = Profile(name, "demo", "low", name)
+    config.routing.default = "unused"
+    config.routing.rules = [RoutingRule(["demo"], "selected")]
+    config.routing.ladder = []
+    config.planner = replace(config.planner, executable=str(s.env.root / "missing-planner"))
+    config.roles.reviewer = ReviewerConfig("deep")
+    path = planner.spec_path(config, "demo", "A")
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\nid: A\nproject: demo\ntitle: demo\n{header}\n---\n", encoding="utf-8")
+    plan(s.env, {"id": "A"}, {"id": "T1"})
+    done = s.env.store.create(parse_task(s.env.spec), "unused")
+    done.update(state="merged", base_branch="dev/m1")
+    with pytest.raises(autopilot.AutopilotError, match="missing-selected") as problem:
+        s.run()
+    assert "unused" not in str(problem.value) and "missing-planner" not in str(problem.value)
+    config.workers["selected"].executable = sys.executable
+    block_worker(config.server.data_dir, "selected", datetime.now().astimezone() + timedelta(hours=1), "quota", "A")
+    stop = threading.Event()
+    stop.set()
+    assert s.run(stop_event=stop).stop_reason == "stop_requested"
+
+
+def test_planner_needed_for_review_even_with_spec(scenario: Scenario) -> None:
+    config = scenario.env.config
+    path = planner.spec_path(config, "demo", "A")
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nid: A\nproject: demo\ntitle: demo\n---\n", encoding="utf-8")
+    config.planner = replace(config.planner, executable=str(scenario.env.root / "missing-planner"))
+    with pytest.raises(autopilot.AutopilotError, match="planner.executable"):
+        scenario.run()
+    assert not scenario.directory.exists()
+
+
+def test_baseline_and_unchanged_resume(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.prepare = [PrepareSpec('{python} -c "print(123)"', inputs=["answer.txt"])]
+    project.checks = [CheckSpec("unit", '{python} -c "print(456)"', exclusive=True),
+                      CheckSpec("optional", s.env.command, run="requested")]
+    plan(s.env, {"id": "A", "depends_on": ["outside"]})
+    s.stopped("blocked:outside")
+    entry, = integration.list_branches(config)
+    target = Path(entry.worktree)
+    assert prepare.stamp_path(target).is_file()
+    tree = git(["rev-parse", "HEAD^{tree}"], target).strip()
+    record = verified.find(config.server.data_dir, "demo", tree, project.check_list(),
+                           prepare.digest(project.prepare, target))
+    assert record and record.source == "baseline"
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["check"] == "unit" and event["reused_from"] is None
+    assert "456" in Path(event["log"]).read_text(encoding="utf-8")
+    with patch.object(integration.runner, "run_check") as run_check, patch.object(prepare, "run") as install:
+        assert s.run(mode="resume").stop_reason == "blocked:outside"
+        run_check.assert_not_called()
+        install.assert_not_called()
+    reused = s.events.tail(3)[0]
+    assert reused["step"] == "baseline" and reused["ok"] and reused["reused_from"]["ts"] == record.ts
+
+
+def test_baseline_reuses_existing_task(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.checks = [CheckSpec("unit", s.env.command)]
+    tree = git(["rev-parse", "HEAD^{tree}"], project.repo).strip()
+    verified.write(config.server.data_dir, "demo", tree, project.check_list(), prepare.digest([], project.repo),
+                   task="T1", round=2, source="task")
+    with patch.object(integration.runner, "run_check") as run_check:
+        assert s.run().status == "completed"
+        run_check.assert_not_called()
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["reused_from"]["task"] == "T1"
+
+
+@pytest.mark.parametrize("check", ["unit", "prepare"])
+def test_baseline_failure(scenario: Scenario, check: str) -> None:
+    s = scenario
+    project = s.env.config.project("demo")
+    if check == "prepare":
+        project.prepare = [PrepareSpec(s.env.command)]
+    else:
+        project.checks = [CheckSpec(check, s.env.command)]
+    state = s.stopped(f"baseline_failed:{check}")
+    assert state.counters["tasks_submitted"] == 0 and not s.launches
+    s.planner.write_spec.assert_not_called()
+    assert not s.env.store.exists("A")
+    entry, = integration.list_branches(s.env.config)
+    assert git(["rev-parse", "HEAD"], Path(entry.worktree)).strip() == entry.base_commit
+    event = s.events.tail(2)[0]
+    assert event["step"] == "baseline" and not event["ok"] and event["check"] == check
+    assert Path(event["log"]).is_file() and not (s.env.config.server.data_dir / "verified").exists()
+
+
+def test_flaky_baseline_cannot_be_reused(scenario: Scenario) -> None:
+    s = scenario
+    s.env.config.project("demo").checks = [CheckSpec("unit", unstable_command(s.env, 1), retry=1)]
+    assert s.run().status == "completed"
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["flaky"] and event["log"].endswith(".retry.log")
+    assert not (s.env.config.server.data_dir / "verified").exists()
+
+
+def test_stop_during_baseline(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.checks = [CheckSpec("unit", s.env.command, retry=1, exclusive=True)]
+    observed = []
+
+    def interrupt(spec: CheckSpec, target: Path, log: Path, *, abort: threading.Event) -> None:
+        assert (config.server.data_dir / "integration" / "demo.dev-m1.lock").exists()
+        assert autopilot.stop(config, "demo") == s.directory
+        observed.append(abort.wait(5))
+        raise RuntimeError("interrupted")
+
+    with patch.object(integration.runner, "run_check", interrupt):
+        s.stopped("stop_requested")
+    assert observed == [True] and not s.launches
+    assert not (config.server.data_dir / "verified").exists()
+    assert not s.events.tail(2)[0]["ok"]

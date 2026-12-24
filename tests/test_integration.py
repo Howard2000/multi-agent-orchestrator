@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import ast
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 import pytest
@@ -599,10 +600,10 @@ def test_verify_exclusive_groups(pipeline_env: PipelineEnv, monkeypatch: pytest.
             calls.append("lock")
         return original_enter(lock)
 
-    def run_check(check: CheckSpec, target: Path, log: Path) -> CheckResult:
+    def run_check(check: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
         assert path.exists() == check.exclusive
         calls.append(check.name)
-        return original_check(check, target, log)
+        return original_check(check, target, log, abort=abort)
 
     monkeypatch.setattr(FileLock, "__enter__", enter)
     monkeypatch.setattr(integration.runner, "run_check", run_check)
@@ -638,12 +639,12 @@ def test_rollback_rechecks_checkout(pipeline_env: PipelineEnv, registered: Integ
     project.tests = [CommandTest("unit", '{python} -c "raise SystemExit(1)"')]
     run_check = integration.runner.run_check
 
-    def switch_checkout(test: CheckSpec, target: Path, log: Path) -> CheckResult:
+    def switch_checkout(test: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
         lock_path = env.config.server.data_dir / "integration" / "demo.dev-m1.lock"
         with FileLock(lock_path, timeout=0) as competing:
             assert not competing.acquired
         git(["switch", "-c", "release/other"], target)
-        return run_check(test, target, log)
+        return run_check(test, target, log, abort=abort)
 
     monkeypatch.setattr(integration.runner, "run_check", switch_checkout)
     result = integration.merge_task(env.config, env.store, record.id)

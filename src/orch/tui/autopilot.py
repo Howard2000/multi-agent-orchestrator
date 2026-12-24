@@ -1,6 +1,7 @@
 """Milestone monitoring and local human confirmation screens."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 from textual import on
 from textual.app import ComposeResult
@@ -8,11 +9,15 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
 
+from orch.autopilot_help import explain
 from orch.store import StoreError, TaskStore
 from orch.tui.data import Row
 from orch.tui.dialogs import Dialog
 from orch.tui.view import Lights, StatusTable, light
 from orch.web import api
+
+if TYPE_CHECKING:
+    from orch.tui.app import OrchApp
 
 
 def _status(run: Row) -> str:
@@ -147,6 +152,14 @@ class AutopilotView(Horizontal):
                           f"{_status(run)} · {run.get('stop_reason') or '—'}\n"
                           f"Current task: {run.get('current_task') or '—'}\n\n" + "\n".join(budget_lines(run)))
         lines = [content]
+        if _status(run) in {"stopped", "dead"}:
+            explanation = explain(run, cast("OrchApp", self.app).store)
+            lines.append(Content(f"\n\n{explanation.summary}"))
+            if explanation.log:
+                lines.append(Content(f"\nLog: {explanation.log}"))
+            for suggestion in explanation.commands:
+                prefix = "[human only] " if suggestion.human_only else ""
+                lines.append(Content(f"\n{prefix}{suggestion.command}"))
         if error := run.get("error"):
             lines.append(Content.styled(f"\n\nWarning: {error}", "yellow"))
         lines.append(Content("\n\nMilestone items"))

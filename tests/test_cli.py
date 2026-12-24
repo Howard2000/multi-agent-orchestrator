@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from io import StringIO
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -574,9 +575,43 @@ def test_background_driver_and_children_have_no_visible_console(tmp_path: Path) 
     assert json.loads(result.read_text()) == {"driver": False, "child": False}
 
 
-def test_autopilot_cli(pipeline_env: PipelineEnv,
+@pytest.fixture
+def autopilot_env(pipeline_env: PipelineEnv) -> PipelineEnv:
+    path = pipeline_env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["planner"] = {"executable": sys.executable}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return pipeline_env
+
+
+@pytest.mark.parametrize("worker,keys", [
+    ("codex", "codex.wrapper or workers.codex.wrapper"),
+    ("claude-code", "workers.demo.wrapper or workers.demo.executable"),
+])
+def test_autopilot_bad_worker_path(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                   worker: str, keys: str) -> None:
+    env = autopilot_env
+    make_plan(env)
+    path = env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    missing = str(env.root / "missing-demo-worker")
+    if worker == "codex":
+        raw["codex"]["wrapper"] = missing
+    else:
+        del raw["codex"]
+        raw["workers"] = {"demo": {"type": worker, "wrapper": missing}}
+        for profile in raw["profiles"].values():
+            profile["worker"] = "demo"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
+    error = capsys.readouterr().err
+    assert f"- {keys} ({missing}): --version failed" in error
+    assert not autopilot.list_runs(env.config) and not integration.list_branches(env.config)
+
+
+def test_autopilot_cli(autopilot_env: PipelineEnv,
                        capsys: pytest.CaptureFixture[str]) -> None:
-    env = pipeline_env
+    env = autopilot_env
     make_plan(env)
     assert invoke(env, "autopilot", "start", "demo", "--goal", "missing", "--foreground") == 2
     assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
@@ -584,9 +619,14 @@ def test_autopilot_cli(pipeline_env: PipelineEnv,
     assert invoke(env, "autopilot", "status", "demo", "--json") == 0
     run, = json.loads(capsys.readouterr().out)
     assert run["status"] == "stopped" and run["stop_reason"] == "blocked:T1"
+    explanation = run["explanation"]
+    assert "dependencies" in explanation["summary"] and "T1" in explanation["summary"]
+    assert explanation["commands"][-1] == {"command": "orch autopilot resume demo --goal M1", "human_only": True}
     assert run["review_commands"] == ["git log --oneline main..dev/m1", "git diff --stat main...dev/m1"]
     assert invoke(env, "autopilot", "status") == 0
     table = capsys.readouterr().out
+    assert explanation["summary"] in table and explanation["log"] in table
+    assert "[human only] orch autopilot resume demo --goal M1" in table
     assert all(term in table for term in ["demo/M1", "dev/m1", "usage", "budgets", "blocked:T1",
                                           "git diff --stat main...dev/m1"])
 
@@ -596,6 +636,11 @@ def test_autopilot_cli(pipeline_env: PipelineEnv,
     path.write_text(json.dumps(data), encoding="utf-8")
     assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
     assert "already running" in capsys.readouterr().err
+    assert invoke(env, "autopilot", "status", "--json") == 0
+    running, = json.loads(capsys.readouterr().out)
+    assert "explanation" not in running
+    assert invoke(env, "autopilot", "status") == 0
+    assert explanation["summary"] not in capsys.readouterr().out
     assert invoke(env, "autopilot", "stop", "demo") == 0
     assert path.with_name("STOP").is_file()
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -606,14 +651,15 @@ def test_autopilot_cli(pipeline_env: PipelineEnv,
     assert invoke(env, "autopilot", "status", "--json") == 0
     dead, = json.loads(capsys.readouterr().out)
     assert dead["status"] == "dead" and dead["dead"]
+    assert "exited unexpectedly" in dead["explanation"]["summary"]
     assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
-    assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "branch_ready"
+    assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "baseline"
     assert not path.with_name("STOP").exists()
 
 
-def test_autopilot_background_arguments(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+def test_autopilot_background_arguments(autopilot_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str]) -> None:
-    env = pipeline_env
+    env = autopilot_env
     make_plan(env)
     spawned = []
 
@@ -634,9 +680,9 @@ def test_autopilot_background_arguments(pipeline_env: PipelineEnv, monkeypatch: 
     assert autopilot.list_runs(env.config)[0]["stop_reason"] == "blocked:T1"
 
 
-def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+def test_autopilot_foreground_completed(autopilot_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str]) -> None:
-    s = Scenario(pipeline_env)
+    s = Scenario(autopilot_env)
     monkeypatch.setattr(cli, "_launch_driver", lambda config, record: s.launch(record))
     monkeypatch.setattr(autopilot.planner, "write_spec", s.planner.write_spec)
     monkeypatch.setattr(autopilot.planner, "review_task", s.planner.review_task)

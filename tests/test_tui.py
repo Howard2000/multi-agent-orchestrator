@@ -1277,6 +1277,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             assert (str(signal), str(project), str(milestone), status, merged) == ("✕", "other", "", "error", "0/0")
             assert app.view.mode == "autopilot" and isinstance(app.backend, data.ServerBackend)
             detail = str(app.query_one("#run-detail", Static).content)
+            assert "autopilot.worker_token_budget" in detail and "1200000 used, 3000000 allowed" in detail
+            assert "[human only] orch autopilot start demo --goal M1" in detail
             assert all(s in detail for s in ("Release", entry.branch, "Current task: T1", "worker 1.2M / 3M",
                                              "▓▓▓▓░░░░░░", "budget:worker_token_budget", "planned"))
             bar = app.query_one("#actions", Static)
@@ -1337,6 +1339,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.press("up")
             await pilot.pause()
             assert str(bar.content) == "s Stop"
+            assert "autopilot.worker_token_budget" not in str(app.query_one("#run-detail", Static).content)
             assert f"Warning: {settings.plan_path}" in str(app.query_one("#run-detail", Static).content)
             stop = Mock(return_value=directory)
             monkeypatch.setattr(autopilot, "stop", stop)

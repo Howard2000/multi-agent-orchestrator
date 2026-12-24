@@ -15,8 +15,9 @@ from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
-from orch import integration, ops, planner
-from orch.config import Config
+from orch import doctor, integration, ops, planner
+from orch.autopilot_help import explain
+from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, resolve_profile
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver
 from orch.locks import FileLock, read_text_with_retry
@@ -25,8 +26,8 @@ from orch.proc import process_created
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedule
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore, _replace_with_retry
-from orch.taskspec import parse_task
-from orch.workers import get_worker
+from orch.taskspec import TaskSpecError, parse_task
+from orch.workers import _version, get_worker
 
 
 class AutopilotError(Exception):
@@ -117,7 +118,7 @@ def _read(path: Path) -> dict:
 
 
 def list_runs(config: Config, project: str | None = None, *,
-              include_events: bool = False) -> list[dict[str, Any]]:
+              include_events: bool = False, explain_stops: bool = False) -> list[dict[str, Any]]:
     paths = (_project_dir(config, project).glob("*/state.json") if project is not None else
              (config.server.data_dir / "autopilot").glob("*/*/state.json"))
     runs = []
@@ -125,7 +126,12 @@ def list_runs(config: Config, project: str | None = None, *,
         data = _read(path)
         data["dead"] = _active(data) and not _alive(data)
         if include_events:
-            data["events"] = EventLog(path.with_name("events.jsonl"), data["milestone"]).tail(20)
+            try:
+                data["events"] = EventLog(path.with_name("events.jsonl"), data["milestone"]).tail(20)
+            except OSError:
+                data["events"] = []
+        if explain_stops and (data["dead"] or data["status"] == "stopped"):
+            data["explanation"] = asdict(explain(data, TaskStore(config.server.data_dir)))
         runs.append(data)
     return runs
 
@@ -186,9 +192,81 @@ def _start_lock(config: Config, project: str, milestone: str) -> FileLock:
     return integration._branch_lock(config, settings, integration.branch_for(settings, milestone))
 
 
+def _preflight(config: Config, state: RunState, items: list[PlanItem]) -> None:
+    project = config.project(state.project)
+    store = TaskStore(config.server.data_dir)
+    reviewer = config.roles.reviewer
+    needs_planner = reviewer is None
+    problems: list[str] = []
+    profiles: dict[str, Profile] = {}
+    for item in items:
+        try:
+            record = store.load(item.id) if store.exists(item.id) else None
+            if record and record.state == State.MERGED:
+                continue
+            path = planner.spec_path(config, state.project, item.id)
+            if record and not path.is_file():
+                # A submitted task keeps its spec even if the planning copy was removed.
+                path = record.dir / "task.md"
+            if path.is_file():
+                spec = parse_task(path)
+                profile = resolve_profile(config, spec.tags, spec.profile)
+            else:
+                needs_planner = True
+                profile = config.profile(config.routing.default)
+            profiles[profile.worker] = profile
+        except (ConfigError, TaskSpecError, StoreError, planner.PlannerError) as exc:
+            problems.append(f"{item.id}: {exc}")
+    extra_profiles = list(config.routing.ladder)
+    if reviewer:
+        extra_profiles.append(reviewer.profile)
+    for name in extra_profiles:
+        profile = config.profile(name)
+        profiles[profile.worker] = profile
+
+    for name, profile in profiles.items():
+        worker = get_worker(config, profile)
+        settings = config.workers[name]
+        # The parsed config folds these alternative keys into the same field.
+        if isinstance(settings, CodexConfig):
+            key = "codex.wrapper or workers.codex.wrapper" if name == "codex" else f"workers.{name}.wrapper"
+            label = f"{key} ({settings.wrapper})"
+        elif isinstance(settings, ClaudeCodeConfig):
+            label = f"workers.{name}.wrapper or workers.{name}.executable ({settings.executable})"
+        else:
+            label = f"workers.{name}.executable ({settings.executable})"
+        if reviewer and profile.name == reviewer.profile:
+            label += f" for roles.reviewer.profile {reviewer.profile!r}"
+            if not worker.supports_read_only():
+                problems.append(f"{label}: worker does not support read-only review")
+            if state.budgets["planner_cost_budget_usd"] is not None and not worker.reports_cost():
+                problems.append(f"{label}: autopilot.planner_cost_budget_usd requires cost reporting")
+        try:
+            status, detail = doctor.probe_version(worker)
+        except Exception as exc:
+            status, detail = "fail", str(exc)
+        if status != "ok" or not detail:
+            problems.append(f"{label}: --version failed ({detail})")
+        if isinstance(settings, CodexConfig) and settings.sandbox_preflight:
+            try:
+                status, detail = doctor.probe_sandbox(worker, settings, project, config.server.data_dir,
+                                                      threading.Event())
+            except Exception as exc:
+                status, detail = "fail", str(exc)
+            if status != "ok":
+                hint = doctor.sandbox_repair_hint(settings)
+                problems.append(f"{label}: sandbox preflight failed ({detail}) {hint}".rstrip())
+
+    program = config.planner.executable
+    if needs_planner and not _version(program, "utf-8", config.planner.env):
+        problems.append(f"planner.executable ({program}): --version failed")
+    if problems:
+        raise AutopilotError("Autopilot preflight failed:\n- " + "\n- ".join(problems))
+
+
 def _prepare(config: Config, project: str, milestone: str, mode: str
              ) -> tuple[Path, RunState, str]:
-    _milestone_plan(config, project, milestone)
+    _, items = _milestone_plan(config, project, milestone)
     settings = config.project(project)
     branch = integration.branch_for(settings, milestone)
     directory = _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
@@ -217,15 +295,7 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
                          dict(tasks_submitted=0, tasks_merged=0, failures=0, planner_calls=0),
                          dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
                          asdict(config.autopilot), base_branch=settings.base_branch)
-    if reviewer := config.roles.reviewer:
-        worker = get_worker(config, config.profile(reviewer.profile))
-        if not worker.supports_read_only():
-            raise AutopilotError(f"roles.reviewer.profile {reviewer.profile!r}: "
-                                 f"worker {worker.name!r} does not support read-only review")
-        if state.budgets["planner_cost_budget_usd"] is not None and not worker.reports_cost():
-            raise AutopilotError("autopilot.planner_cost_budget_usd requires cost reporting, "
-                                 f"but roles.reviewer.profile {reviewer.profile!r} uses {worker.name!r} "
-                                 "which does not report cost")
+    _preflight(config, state, items)
     directory.mkdir(parents=True, exist_ok=True)
     return directory, state, "resumed" if resume else "started"
 
@@ -316,13 +386,13 @@ class _Loop:
     def event(self, step: str, **fields: Any) -> None:
         task_id = self.state.current_task
         task_stop = (step == "stopped" and fields["reason"].partition(":")[0]
-                     not in {"budget", "stop_requested", "interrupted"})
+                     not in {"budget", "stop_requested", "interrupted", "baseline_failed"})
         mirror = task_id and (task_stop or step in {
             "spec_written", "submitted", "reviewed", "merged", "merge_failed", "task_failed",
         })
         if mirror:
             fields["event_id"] = uuid4().hex
-        payload = dict(step=step, task_id=task_id, **fields)
+        payload = dict(step=step, task_id=None if step == "baseline" else task_id, **fields)
         self.events.append("autopilot", **payload)
         if mirror and task_id is not None:
             self.pending_events.setdefault(task_id, []).append(payload)
@@ -634,6 +704,15 @@ class _Loop:
             if branch.branch != state.branch or branch.milestone != state.milestone:
                 raise integration.IntegrationError(f"{state.branch}: milestone registration mismatch")
             self.event("branch_ready", branch=branch.branch)
+            self.checkpoint()
+            baseline = self.integration.verify_baseline(
+                self.config, state.project, state.branch, self.directory / "baseline", abort=self.abort,
+            )
+            self.event("baseline", **asdict(baseline))
+            if self.stop_requested():
+                raise _Stop("stop_requested")
+            if not baseline.ok:
+                raise _Stop(f"baseline_failed:{baseline.check}")
             while True:
                 self.checkpoint()
                 item = self.select()
