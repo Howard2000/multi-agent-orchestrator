@@ -114,8 +114,13 @@ projects:
     #     cmd: ../Build/x64/Debug/App.exe --headless
     #     timeout_sec: 120
     #     timeout_is_pass: true
+    #     retry: 1  # Retry one failure unless aborted or timed out. Defaults to 0.
     #     exclusive: true
     #     pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
+    #   - name: balance
+    #     cmd: npm.cmd run balance
+    #     timeout_sec: 1200
+    #     run: requested  # Only for tasks with 'check: balance' in acceptance. Defaults to always.
     build:
       cmd: >-
         "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"

@@ -1,5 +1,6 @@
 """Milestone integration branches and verified automatic merges."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -240,25 +241,34 @@ def _check_target(config: Config, project: Project, branch: str, target: Path, t
 
 
 def _verify(config: Config, project: Project, target: Path, out: Path,
-            logs: list[str]) -> tuple[str, str, str] | None:
+            logs: list[str], *, on_result: Callable[[runner.CheckResult], None] | None = None,
+            ) -> tuple[str, str, str] | None:
     """Return the first failed step, its log and diagnostic."""
     def check(spec: CheckSpec) -> tuple[str, str, str] | None:
         name = spec.name
         stem = "verify." + quote(name, safe="")
         log = out / (stem + ".log")
         index = 1
-        while log in map(Path, logs):
+        used = set(map(Path, logs))
+        while log in used or (spec.retry and log.with_suffix(".retry.log") in used):
             index += 1
             log = out / f"{stem}.{index}.log"
-        logs.append(str(log))
+
+        def attempt(path: Path) -> runner.CheckResult:
+            logs.append(str(path))
+            return runner.run_check(spec, target, path)
+
         try:
-            run_result = runner.run_check(spec, target, log)
+            run_result = runner.run_with_retry(spec, log, attempt)
+            if on_result is not None:
+                on_result(run_result)
             if not run_result.ok:
-                return name, str(log), f"{name} failed (exit {run_result.exit_code})"
+                failed = "failed twice" if run_result.first_failure else "failed"
+                return name, str(run_result.log_path), f"{name} {failed} (exit {run_result.exit_code})"
         except Exception as exc:
             # A command that cannot start or whose output cannot be evaluated
             # also invalidates the merge.
-            return name, str(log), str(exc)
+            return name, logs[-1], str(exc)
         return None
 
     if project.prepare:
@@ -273,7 +283,7 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
         except Exception as exc:
             return "prepare", str(log), str(exc)
 
-    for group in runner.check_groups(project.check_list()):
+    for group in runner.check_groups(project.checks_for()):
         first = group[0]
         try:
             lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None)
@@ -292,8 +302,12 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
     return None
 
 
-def _reuse(config: Config, project: Project, target: Path, merged: str) -> dict[str, Any] | None:
+def _reuse(config: Config, project: Project, target: Path, merged: str,
+           record: TaskRecord) -> dict[str, Any] | None:
     try:
+        # Check a flaky task again even if another run cached the same tree.
+        if any(event.get("flaky") and event.get("round") == record.round for event in record.events.read({"check"})):
+            return None
         tree = git(["rev-parse", f"{merged}^{{tree}}"], target).strip()
         digest = prepare.digest(project.prepare, target)
         prior = verified.find(config.server.data_dir, project.name, tree, project.check_list(), digest)
@@ -369,9 +383,18 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             _fail(record, branch, reason, message=str(exc))
             return IntegrationResult(task_id, branch, commit, None, False, False, reason, logs)
 
-        reused_from = _reuse(config, project, target, merged) if verify and reuse else None
+        reused_from = _reuse(config, project, target, merged, record) if verify and reuse else None
         run_checks = verify and reused_from is None
-        failure = _verify(config, project, target, record.dir / "integration", logs) if run_checks else None
+        flaky = False
+
+        def record_check(result: runner.CheckResult) -> None:
+            nonlocal flaky
+            flaky |= result.flaky
+            record.events.append("check", round=record.round, source="integration", **result.event_fields())
+
+        failure = None
+        if run_checks:
+            failure = _verify(config, project, target, record.dir / "integration", logs, on_result=record_check)
         if failure:
             step, log, message = failure
             try:
@@ -384,7 +407,7 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             return IntegrationResult(task_id, branch, commit, merged, False, False, reason, logs)
 
         _check_target(config, project, branch, target, merged)
-        if run_checks:
+        if run_checks and not flaky:
             _record_verification(config, project, target, record)
         record.update(merged=True, merge_commit=merged, merged_via=method, merge_dir=str(target),
                       integration_branch=branch, branch_delete_pending=project.delete_branch_after_merge)

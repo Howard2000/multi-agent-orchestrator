@@ -1,12 +1,12 @@
 """Derive task and group statistics from stored task metadata and event logs."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import math
 from statistics import mean
-from typing import TypedDict
+from typing import TypedDict, TypeVar
 
 from orch.rejections import CATEGORIES, UNCATEGORIZED
 from orch.states import State
@@ -107,7 +107,8 @@ def task_stats(record: TaskRecord) -> TaskStats:
     turns = [event for event in events if event.get("type") == "agent_turn"]
     reviews = [event for event in events if event.get("type") == "review"]
     rejections = [_rejection_event(event) for event in reviews if event.get("verdict") == "changes_requested"]
-    builds = [event for event in events if event.get("type") == "check" and event.get("name") == "build"]
+    builds = [event for event in events if event.get("type") == "check" and event.get("name") == "build"
+              and event.get("source") != "integration"]
     meta = record.meta
     profile = meta["profile"]
     tags = meta.get("tags")
@@ -185,13 +186,14 @@ def totals(tasks: Iterable[TaskStats]) -> GroupStats:
     return _group(list(tasks), {})
 
 
-def collect(
-    store: TaskStore, *, project: str | None = None, since: date | None = None, skipped: list[str] | None = None,
-) -> list[TaskStats]:
-    if not store.tasks_dir.exists():
-        return []
+_T = TypeVar("_T")
 
-    tasks: list[tuple[datetime, TaskStats]] = []
+
+def _collect(store: TaskStore, read: Callable[[TaskRecord], _T], project: str | None,
+             since: date | None, skipped: list[str] | None) -> Iterator[tuple[datetime, _T]]:
+    if not store.tasks_dir.exists():
+        return
+
     for path in sorted(store.tasks_dir.iterdir()):
         if not path.is_dir():
             continue
@@ -210,9 +212,51 @@ def collect(
             # Treat timestamps without an offset as UTC for sorting.
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
-            tasks.append((created, task_stats(record)))
+            yield created, read(record)
         except (StoreError, OSError, KeyError, TypeError, ValueError):
             if skipped is not None:
                 skipped.append(path.name)
-    tasks.sort(key=lambda entry: entry[0])
-    return [task for _, task in tasks]
+
+
+def collect(
+    store: TaskStore, *, project: str | None = None, since: date | None = None, skipped: list[str] | None = None,
+) -> list[TaskStats]:
+    tasks = _collect(store, task_stats, project, since, skipped)
+    return [task for _, task in sorted(tasks, key=lambda entry: entry[0])]
+
+
+@dataclass
+class CheckStats:
+    project: str
+    check: str
+    runs: int = 0
+    failures: int = 0
+    flaky: int = 0
+
+
+def collect_checks(
+    store: TaskStore, *, project: str | None = None, since: date | None = None, skipped: list[str] | None = None,
+) -> list[CheckStats]:
+    groups: dict[tuple[str, str], CheckStats] = {}
+
+    def read(record: TaskRecord) -> tuple[str, list[dict]]:
+        return record.meta["project"], record.events.read({"check"})
+
+    for _, (project_name, events) in _collect(store, read, project, since, skipped):
+        for event in events:
+            name = event.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            key = (project_name, name)
+            if key not in groups:
+                groups[key] = CheckStats(*key)
+            row = groups[key]
+            row.runs += 1
+            ok = event.get("ok", event.get("exit") in (None, 0) and not event.get("timed_out")
+                           and not event.get("aborted"))
+            if not ok:
+                row.failures += 1
+            elif event.get("flaky"):
+                row.flaky += 1
+
+    return [groups[key] for key in sorted(groups)]

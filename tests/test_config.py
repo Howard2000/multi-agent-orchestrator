@@ -491,6 +491,28 @@ def test_check_list_explicit_override(tmp_path: Path) -> None:
     assert project.check_list() is checks
 
 
+def test_requested_checks_and_retry(project_data: dict, tmp_path: Path) -> None:
+    project_data["projects"]["demo"]["checks"] = [
+        {"name": "lint", "cmd": "lint"},
+        {"name": "balance", "cmd": "balance", "run": "requested", "retry": 1},
+        {"name": "unit", "cmd": "unit", "run": "always", "retry": 0},
+    ]
+    project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert [(c.run, c.retry) for c in project.check_list()] == [("always", 0), ("requested", 1), ("always", 0)]
+    assert [c.name for c in project.checks_for()] == ["lint", "unit"]
+    assert project.checks_for(["unit", "balance", "balance"]) == project.check_list()
+
+
+@pytest.mark.parametrize("section", ["build", "tests"])
+@pytest.mark.parametrize(("field", "value"), [("run", "always"), ("retry", 1)])
+def test_check_options_rejected_on_legacy_entries(project_data: dict, tmp_path: Path, section: str,
+                                                  field: str, value: object) -> None:
+    item = {"cmd": "demo", field: value}
+    project_data["projects"]["demo"][section] = item if section == "build" else [{"name": "unit", **item}]
+    with pytest.raises(ConfigError, match=field):
+        parse_config(project_data, tmp_path / "orch.yaml")
+
+
 def test_checks(project_data: dict, tmp_path: Path) -> None:
     demo = project_data["projects"]["demo"]
     pattern = r"(?P<file>.+):(?P<line>\d+):(?P<col>\d+) (?P<severity>\w+) (?P<code>\w+): (?P<msg>.+)"
@@ -535,6 +557,8 @@ def test_checks_conflict(project_data: dict, tmp_path: Path, field: str, value: 
     ({"parser": "regex", "pattern": "(?P<msg>.*)"}, "pattern"),
     ({"parser": "regex", "pattern": "(?P<file>.*)(?P<msg>.*)(?P<column>.*)"}, "pattern"),
     ({"exclusive": "yes"}, "exclusive"),
+    *(({"run": value}, "run") for value in ("", "never", "Requested", "requested ", None, 0, True, [], {})),
+    *(({"retry": value}, "retry") for value in (-1, 2, 1.0, "1", True, False, None, [], {})),
     ({"timeout_sec": 0}, "timeout_sec"),
     ({"pass_if": {"log_forbid": [1]}}, "pass_if.log_forbid"),
     ({"pass_if": {"unknown": True}}, "pass_if.unknown"),

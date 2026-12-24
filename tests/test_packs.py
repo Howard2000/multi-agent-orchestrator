@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.config import Config
+from orch.config import CheckSpec, Config
 from orch.packs import MAX_FIXED_BYTES, PackError, review_pack
 from orch.pipeline import build_report
 from orch.states import State
@@ -35,6 +35,20 @@ def review(pipeline_env: PipelineEnv, tmp_path: Path, monkeypatch: pytest.Monkey
     record.update(state=State.AWAITING_REVIEW.value, round=1, worktree=str(wt.path),
                   base_commit=wt.base_commit, branch=wt.branch)
     return config, record, wt
+
+
+def test_flaky_and_unrequested_evidence(review: Review) -> None:
+    config, record, wt = review
+    config.project("demo").checks = [CheckSpec("lint", "lint"), CheckSpec("unit", "unit", run="requested"),
+                                     CheckSpec("balance", "balance", run="requested")]
+    record.events.append("check", round=1, name="unit", ok=True, exit=0, flaky=True, attempts=2,
+                         first_failure={"exit": 3, "log_path": "first.log", "issues": [
+                             {"file": "demo.py", "code": "E1", "msg": "unstable assertion"}]})
+    text = review_pack(config, record, wt).text
+    assert "Check unit: passed (flaky)" in text and "Acceptance check unit: passed (flaky)" in text
+    assert "First failure: exit=3" in text and "first.log" in text and "unstable assertion" in text
+    assert "Check balance: not requested" in text and "check: balance" in text
+    assert "Check unit: not requested" not in text and "Check lint: not requested" not in text
 
 
 def test_first_review_and_author_opt_in(review: Review) -> None:

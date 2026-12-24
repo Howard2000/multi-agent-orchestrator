@@ -9,6 +9,7 @@ import re
 from textual.content import Content
 
 from orch.config import Config
+from orch.runner import check_status
 from orch.states import State
 from orch.tui.data import Row
 from orch.tui.view import light
@@ -160,6 +161,8 @@ def local_time(event: Row) -> str:
 
 
 def failed(event: Row) -> bool:
+    if event.get("type") == "check":
+        return check_status(event) == "failed"
     return (event.get("ok") is False or event.get("exit") not in (None, 0)
             or event.get("type") == "error" or event.get("to") == "failed"
             or event.get("verdict") in {"fail", "changes_requested"})
@@ -172,7 +175,7 @@ def summary(event: Row) -> str:
     if kind == "state":
         return f"{event.get('from') or 'start'} → {event.get('to', '?')}"
     if kind == "check":
-        return " ".join(filter(None, [event.get("name"), "failed" if failed(event) else "passed"]))
+        return " ".join(filter(None, [event.get("name"), check_status(event)]))
     if kind == "agent_event":
         if event.get("kind") == "command":
             exit_code = event.get("exit")

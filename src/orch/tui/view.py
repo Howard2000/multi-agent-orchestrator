@@ -18,6 +18,7 @@ from textual.widgets import DataTable
 from orch.attention import light_group, needs_me
 from orch.config import Config
 from orch.locks import read_text_with_retry
+from orch.runner import check_status
 from orch.states import State
 from orch.tui.data import Row
 
@@ -293,8 +294,11 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
         for event in events:
             if event["type"] != kind or event.get("round") != meta["round"]:
                 continue
-            status = event.get("warning") or ", ".join(event.get("violations", []))
-            status = status or ("passed" if event.get("ok", True) else "failed")
+            if kind == "check":
+                status = check_status(event)
+            else:
+                status = event.get("warning") or ", ".join(event.get("violations", []))
+                status = status or ("passed" if event.get("ok", True) else "failed")
             outcomes.append(" ".join(filter(None, (event.get("name") or event.get("check"), status))))
         lines.append(f"{label}   {', '.join(outcomes) or '—'}")
     error: dict[str, Any] = next((e for e in reversed(events) if e["type"] == "error"), {})

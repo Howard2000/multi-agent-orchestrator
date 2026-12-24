@@ -22,7 +22,9 @@ from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import dependency_rule, fix_prompt, initial_prompt, review_prompt
 from orch.quota import block_worker, clear_worker, worker_block
-from orch.runner import CheckResult, check_groups, expand, format_issues, log_tail, run_check, split_command
+from orch.runner import (
+    CheckResult, check_groups, check_status, expand, format_issues, log_tail, run_check, run_with_retry, split_command,
+)
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError, parse_task
@@ -178,14 +180,15 @@ def run_task(config: Config, spec_path: Path, store: TaskStore,
 
 
 def _check_feedback(result: CheckResult) -> str:
+    prefix = f"The {result.name} check failed twice. Second attempt:\n" if result.first_failure else ""
     if result.errors:
-        return format_issues(result.errors[:20])
+        return prefix + format_issues(result.errors[:20])
     summary = (f"{result.name}: exit={result.exit_code}, timed_out={result.timed_out}, "
                f"crashed={result.crashed}, forbidden_hits={result.forbidden_hits}")
     stderr = result.log_path.with_name(result.log_path.name + ".stderr")
     parts = [summary, format_issues(result.new_warnings[:20]),
              log_tail(stderr) if stderr.exists() else "", log_tail(result.log_path)]
-    return "\n\n".join(part.rstrip() for part in parts if part.strip())
+    return prefix + "\n\n".join(part.rstrip() for part in parts if part.strip())
 
 
 class _TaskDriver:
@@ -218,6 +221,7 @@ class _TaskDriver:
         self.spec: TaskSpec
         self.project: Project
         self.checks: list[CheckSpec]
+        self.flaky = False
         self.exclusive: bool
         self.profile: Profile
         self.worker: Worker
@@ -533,17 +537,15 @@ class _TaskDriver:
     def _run_check(self, check: CheckSpec, index: int, worktree: Path) -> CheckResult:
         suffix = f"check.{index:02d}.{quote(check.name, safe='')}.log"
         log = self.record.round_path(self.round, suffix)
-        with self._track_child(check.name) as on_spawn:
-            result = run_check(check, worktree, log, abort=self.abort, on_spawn=on_spawn)
-        self.record.events.append(
-            "check", round=self.round, name=result.name, ok=result.ok, exit=result.exit_code,
-            timed_out=result.timed_out, aborted=result.aborted, duration_s=result.duration_s,
-            crashed=result.crashed, forbidden_hits=result.forbidden_hits,
-            issues=[asdict(issue) for issue in result.errors[:20]], error_count=len(result.errors),
-            warning_count=len(result.warnings),
-            new_warnings=[asdict(issue) for issue in result.new_warnings[:20]],
-            log_path=str(result.log_path),
-        )
+
+        def attempt(path: Path) -> CheckResult:
+            with self._track_child(check.name) as on_spawn:
+                return run_check(check, worktree, path, abort=self.abort, on_spawn=on_spawn)
+
+        result = run_with_retry(check, log, attempt, stopped=lambda: (
+            self.abort.is_set() or self.abort_file.exists() or self._task_time_remaining() <= 0
+        ))
+        self.record.events.append("check", round=self.round, **result.event_fields())
         if result.aborted:
             self.abort.set()
         return result
@@ -580,6 +582,7 @@ class _TaskDriver:
 
     def _validate_checks(self, worktree: Path) -> CheckResult | None:
         self._transition(State.CHECKING)
+        self.flaky = False
         index = 0
         for group in check_groups(self.checks):
             with self._check_lock(group[0].exclusive) as ready:
@@ -590,6 +593,7 @@ class _TaskDriver:
                         return None
                     index += 1
                     result = self._run_check(check, index, worktree)
+                    self.flaky |= result.flaky
                     if self._cancelled() or self._expired():
                         return None
                     if not result.ok:
@@ -641,7 +645,7 @@ class _TaskDriver:
         if self.record.state in TERMINAL or self._cancelled():
             return True, "", ""
         if failure is None:
-            if validation_before == validation_after:
+            if not self.flaky and validation_before == validation_after:
                 self._record_verification(wt, validation_after)
             self._review_ready()
             return True, "", ""
@@ -685,7 +689,7 @@ class _TaskDriver:
         try:
             self.spec = self.record.spec()
             self.project = self.config.project(self.spec.project)
-            self.checks = self.project.check_list()
+            self.checks = self.project.checks_for(_acceptance_checks(self.spec))
             self.exclusive = any(check.exclusive for check in self.checks)
             self.profile = self.config.profile(self.record.meta["profile"])
             saved_mode = self.record.meta.get("validation_mode") if self.rework or self.resume_mode else None
@@ -785,8 +789,9 @@ def acceptance_statuses(record: TaskRecord, current: list[dict]) -> Iterator[tup
         # Recovery can still report the event history when task.md is unreadable.
         return
     statuses = {
-        event.get("name"): "passed" if event["ok"] else "failed"
-        for event in current if event["type"] == "check" and "ok" in event
+        event.get("name"): check_status(event)
+        for event in current if event["type"] == "check" and event.get("source") != "integration"
+        and ("ok" in event or "exit" in event)
     }
     for name in _acceptance_checks(spec):
         yield name, statuses.get(name, "not run")
@@ -826,10 +831,12 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     for event in events:
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
+        elif event["type"] == "check" and event.get("source") == "integration":
+            rounds.setdefault(0, []).append(event)
     for name, status in acceptance_statuses(record, rounds.get(record.round, [])):
         lines.append(f"- Acceptance check {name}: {status}")
     for round, entries in sorted(rounds.items()):
-        lines.extend(["", f"## Round {round}", ""])
+        lines.extend(["", f"## Round {round}" if round else "## Integration", ""])
         warnings = []
         for event in entries:
             if event["type"] == "agent_turn":
@@ -841,7 +848,9 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
                     f"duration={event['duration_s']:.2f}s"
                 )
             elif event["type"] == "check":
-                line = (f"- Check {event.get('name', '?')}: ok={event.get('ok')}; exit={event.get('exit')}; "
+                label = "Integration check" if event.get("source") == "integration" else "Check"
+                status = check_status(event) if event.get("flaky") else f"ok={event.get('ok')}"
+                line = (f"- {label} {event.get('name', '?')}: {status}; exit={event.get('exit')}; "
                         f"timed_out={event.get('timed_out')}")
                 for key in ("error_count", "crashed", "forbidden_hits"):
                     if key in event:

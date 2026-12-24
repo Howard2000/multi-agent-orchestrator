@@ -6,9 +6,10 @@ from pathlib import Path
 import re
 
 from orch import open_issues, rejections
-from orch.config import Config
+from orch.config import Config, Project
 from orch.pipeline import acceptance_statuses
 from orch.plan.model import PlanError, load_plan
+from orch.runner import check_status
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
@@ -95,12 +96,12 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
     return "\n\n".join(parts)
 
 
-def _evidence(record: TaskRecord, events: list[dict]) -> str:
+def _evidence(project: Project, record: TaskRecord, events: list[dict]) -> str:
     current = [event for event in events if event.get("round") == record.round]
     lines = []
     for event in current:
         if event["type"] == "check":
-            status = "passed" if event.get("ok") else "failed"
+            status = check_status(event)
             lines.append(
                 f"- Check {event.get('name', '?')}: {status}, exit={event.get('exit')}, "
                 f"timed_out={event.get('timed_out', False)}, "
@@ -120,8 +121,23 @@ def _evidence(record: TaskRecord, events: list[dict]) -> str:
         if event["type"] == "human" and event.get("action") == "accept_dependencies":
             names = ", ".join(event["inputs"])
             lines.append(f"- Changed dependency inputs {names} accepted by {event['by']} in round {event['round']}.")
-    for name, status in acceptance_statuses(record, current):
+    acceptance = list(acceptance_statuses(record, current))
+    for name, status in acceptance:
         lines.append(f"- Acceptance check {name}: {status}")
+    named = {name for name, _ in acceptance}
+    for check in project.check_list():
+        if check.run == "requested" and check.name not in named:
+            lines.append(f"- Check {check.name}: not requested (add `check: {check.name}` to acceptance)")
+    for event in events:
+        if event["type"] != "check" or not (first := event.get("first_failure")):
+            continue
+        lines.append(f"- Round {event.get('round')}, {event.get('name')} {check_status(event)}. "
+                     f"First failure: exit={first.get('exit')}, log={first.get('log_path')}")
+        for issue in first.get("issues", [])[:5]:
+            location = issue.get("file", "")
+            if issue.get("line") is not None:
+                location += f":{issue['line']}"
+            lines.append(f"  - {location} {issue.get('code', '')}: {issue.get('msg', '')}")
     for event in reversed(current):
         if event["type"] == "state" and event.get("to") == "awaiting_review":
             lines.append(f"- awaiting_review: reason={event.get('reason') or '(none)'}, "
@@ -220,7 +236,7 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
             if rule.strip():
                 rules.append(f"### {label}\n\n{rule}")
     add("rules", "\n\n".join(rules))
-    add("evidence", _evidence(record, events))
+    add("evidence", _evidence(project, record, events))
     if issues := open_issues.from_pack(events):
         add("carried issues", open_issues.render(issues)
             + "\n\nCheck whether each issue has been handled or no longer applies.")

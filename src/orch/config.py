@@ -1,5 +1,6 @@
 """Load and validate orchestrator configuration."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 import math
 import os
@@ -251,6 +252,8 @@ class CheckSpec:
     timeout_is_pass: bool = False
     pass_if: PassIf = field(default_factory=PassIf)
     exclusive: bool = False
+    run: str = "always"
+    retry: int = 0
 
     @classmethod
     def from_build(cls, build: BuildSpec) -> "CheckSpec":
@@ -302,6 +305,11 @@ class Project:
         checks = [CheckSpec.from_build(self.build)] if self.build is not None else []
         checks.extend(CheckSpec.from_test(test, exclusive=self.exclusive_tests) for test in self.tests)
         return checks
+
+    def checks_for(self, requested: Iterable[str] = ()) -> list[CheckSpec]:
+        """Select checks in project order, including only requested opt-ins."""
+        names = set(requested)
+        return [check for check in self.check_list() if check.run == "always" or check.name in names]
 
     def supports_sandbox_validation(self, capabilities: dict[str, object]) -> bool:
         if self.checks is not None:
@@ -536,6 +544,9 @@ def _checks(project: _Reader) -> list[CheckSpec] | None:
             item.fail("name", f"duplicates check {name!r}")
         names.add(name)
         parser = item.choice("parser", PARSERS, CheckSpec.parser)
+        retry = item.data.get("retry", CheckSpec.retry)
+        if type(retry) is not int or retry not in (0, 1):
+            item.fail("retry", "must be 0 or 1")
         checks.append(CheckSpec(
             name=name, cmd=item.string("cmd"), cwd=item.string("cwd", CheckSpec.cwd),
             timeout_sec=item.integer("timeout_sec", CheckSpec.timeout_sec),
@@ -543,6 +554,7 @@ def _checks(project: _Reader) -> list[CheckSpec] | None:
             warning_baseline=(item.string("warning_baseline") if item.data.get("warning_baseline") is not None else None),
             timeout_is_pass=item.boolean("timeout_is_pass", CheckSpec.timeout_is_pass),
             pass_if=_pass_if(item), exclusive=item.boolean("exclusive", CheckSpec.exclusive),
+            run=item.choice("run", ("always", "requested"), CheckSpec.run), retry=retry,
         ))
     return checks
 

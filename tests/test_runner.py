@@ -241,6 +241,23 @@ def test_invalid_eslint_json(output: str) -> None:
     assert runner.parse_issues(spec, output, None) == []
 
 
+def test_retry_uses_verdict_and_counts_elapsed_time(tmp_path: Path) -> None:
+    spec = CheckSpec("unit", "demo", parser="tsc", retry=1)
+    log = tmp_path / "unit.log"
+    paths = []
+
+    def attempt(path: Path) -> runner.CheckResult:
+        paths.append(path)
+        output = "a.ts(12,5): error TS2322: mismatch" if path == log else ""
+        process = proc.ProcResult(0, False, False, 1.5, pipe_left_open=False)
+        return runner.evaluate_check(spec, process, output, tmp_path, path)
+
+    result = runner.run_with_retry(spec, log, attempt)
+    assert paths == [log, tmp_path / "unit.retry.log"]
+    assert result.flaky and result.duration_s == 3 and not result.errors
+    assert result.first_failure and result.first_failure.errors[0].code == "TS2322"
+
+
 def test_run_check_diagnostics(tmp_path: Path) -> None:
     spec = CheckSpec("types", command("print('a.ts(12,5): error TS2322: mismatch')"), parser="tsc")
     log = tmp_path / "types.log"

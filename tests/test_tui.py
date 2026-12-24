@@ -288,7 +288,8 @@ def test_overview_from_persisted_events(config: Config) -> None:
     record.update(round=2, tokens_billable=100, budget_base=70)
     record.events.append("check", name="build", round=1, ok=False)
     record.events.append("check", name="build", round=2, ok=True)
-    record.events.append("check", round=2, name="suite", ok=False)
+    record.events.append("check", round=2, name="suite", exit=1)
+    record.events.append("check", round=2, name="unit", ok=True, flaky=True)
     record.events.append("audit", round=2, violations=[], changed=["app.py"])
     record.events.append("review", round=2, verdict="pass")
     record.events.append("error", round=2, message="failure", hint="retry")
@@ -297,7 +298,8 @@ def test_overview_from_persisted_events(config: Config) -> None:
     assert "main (project default)" in summary
     record.update(base_branch="topic/recorded")
     assert "→ topic/recorded\n" in overview(config, task, backend.task_detail("T-4"), [task])
-    for field in ("100 total · 30 /", "Checks   build passed, suite failed", "failure · retry", "app.py",
+    for field in ("100 total · 30 /", "Checks   build passed, suite failed, unit passed (flaky)",
+                  "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary
 
@@ -613,17 +615,17 @@ def test_event_projections() -> None:
         {"type": "agent_event", "kind": "error", "msg": "stream interrupted"},
         {"type": "state", "round": 1, "to": "building", "ts": "2026-11-10T07:00:10Z"},
         {"type": "check", "name": "build", "round": 1, "ok": False, "duration_s": 5},
-        {"type": "check", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
+        {"type": "check", "round": 2, "name": "unit", "ok": True, "flaky": True, "ts": "2026-11-10T07:00:20Z"},
     ]
     state, building, build, test = timeline_rows(events, 40)
     # Bars scale against working time (here the 10 s coding stretch), not the whole span.
     assert state.duration == 10 and state.blocks == 40 and state.style == "green"
     assert building.blocks == 0 and build.blocks == 20 and build.style == "red"
     assert build.label == "check build failed"
-    assert test.round == 2 and test.label == "check unit passed"
+    assert test.round == 2 and test.label == "check unit passed (flaky)"
     feed = "\n".join(log_rows(events, "Finished"))
     for text in ["git status (exit 0)", "a.py, b.py", "stream interrupted", "check  build failed",
-                 "check  unit passed", "Finished"]:
+                 "check  unit passed (flaky)", "Finished"]:
         assert text in feed
     assert [n for n, _ in filtered_events(events, {"check"})] == [6, 7]
     assert filtered_events(events, set()) == []

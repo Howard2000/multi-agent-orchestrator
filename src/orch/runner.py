@@ -2,7 +2,7 @@
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from itertools import groupby
 import json
 import ntpath
@@ -242,6 +242,43 @@ class CheckResult:
     new_warnings: list[Issue]
     baseline_missing: bool
     log_path: Path
+    first_failure: "CheckResult | None" = None
+
+    @property
+    def flaky(self) -> bool:
+        return self.ok and self.first_failure is not None
+
+    def event_fields(self) -> dict[str, object]:
+        fields: dict[str, object] = dict(
+            name=self.name, ok=self.ok, exit=self.exit_code, timed_out=self.timed_out,
+            aborted=self.aborted, duration_s=self.duration_s, crashed=self.crashed,
+            forbidden_hits=self.forbidden_hits, issues=[asdict(issue) for issue in self.errors[:20]],
+            error_count=len(self.errors), warning_count=len(self.warnings),
+            new_warnings=[asdict(issue) for issue in self.new_warnings[:20]], log_path=str(self.log_path),
+        )
+        if first := self.first_failure:
+            fields["attempts"] = 2
+            fields["first_failure"] = dict(exit=first.exit_code, log_path=str(first.log_path),
+                                           issues=[asdict(issue) for issue in first.errors[:5]])
+            if self.ok:
+                fields["flaky"] = True
+        return fields
+
+
+def run_with_retry(spec: CheckSpec, log: Path, attempt: Callable[[Path], CheckResult], *,
+                   stopped: Callable[[], bool] | None = None) -> CheckResult:
+    first = attempt(log)
+    if (spec.retry != 1 or first.ok or first.aborted or first.timed_out
+            or (stopped is not None and stopped())):
+        return first
+    final = attempt(log.with_suffix(".retry.log"))
+    return replace(final, first_failure=first, duration_s=first.duration_s + final.duration_s)
+
+
+def check_status(event: dict) -> str:
+    if not event.get("ok", event.get("exit") in (None, 0)):
+        return "failed"
+    return "passed (flaky)" if event.get("flaky") else "passed"
 
 
 def check_groups(checks: list[CheckSpec]) -> Iterator[list[CheckSpec]]:

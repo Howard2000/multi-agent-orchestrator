@@ -18,7 +18,7 @@ from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, commit_tree, create_worktree, git
 from test_autopilot import plan
-from test_pipeline import PipelineEnv, configure_install, pipeline_env
+from test_pipeline import PipelineEnv, configure_install, pipeline_env, unstable_command
 
 
 def tip(directory: Path, ref: str = "HEAD") -> str:
@@ -244,7 +244,7 @@ def test_reuse_task_verification(pipeline_env: PipelineEnv, registered: Integrat
     assert json.loads(path.read_text(encoding="utf-8")) == original
 
 
-@pytest.mark.parametrize("reason", ["content", "checks", "prepare", "expired", "manual"])
+@pytest.mark.parametrize("reason", ["content", "checks", "prepare", "expired", "manual", "flaky"])
 def test_verification_miss(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                            ready: tuple[TaskRecord, Worktree], reason: str) -> None:
     env = pipeline_env
@@ -265,6 +265,9 @@ def test_verification_miss(pipeline_env: PipelineEnv, registered: IntegrationBra
         project.checks[0] = replace(project.checks[0], exclusive=True)
     elif reason == "prepare":
         project.prepare[0].cmd += " extra"
+    elif reason == "flaky":
+        record.update(round=1)
+        record.events.append("check", round=1, name="unit", ok=True, flaky=True, attempts=2)
     elif reason == "expired":
         path, = (env.config.server.data_dir / "verified/demo").glob("*.json")
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -320,6 +323,33 @@ def test_refused_before_approval(pipeline_env: PipelineEnv, registered: Integrat
     assert env.store.load(record.id).meta == record.meta
     assert tip(wt.path) == tip(Path(registered.worktree)) == registered.base_commit
     assert not record.events.read({"human", "merge"})
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_integration_retry(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                           ready: tuple[TaskRecord, Worktree], failures: int) -> None:
+    env = pipeline_env
+    record, _ = ready
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("balance", env.command, run="requested"),
+                      CheckSpec("unit", unstable_command(env, failures), retry=1, exclusive=True)]
+    target = Path(registered.worktree)
+    pre = tip(target)
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert [Path(path).name for path in result.logs] == ["verify.unit.log", "verify.unit.retry.log"]
+    event, = record.events.read({"check"})
+    assert event["source"] == "integration" and event["attempts"] == 2
+    assert event["log_path"] == result.logs[1] and event["first_failure"]["log_path"] == result.logs[0]
+    assert not (env.config.server.data_dir / "verified").exists()
+    if failures == 1:
+        assert result.ok and result.verified and tip(target) == result.merge_commit != pre
+        assert event["ok"] and event["flaky"]
+        assert "Integration check unit: passed (flaky)" in pipeline.build_report(env.store.load(record.id))
+    else:
+        assert result.failure == "integration_verify_failed" and tip(target) == pre
+        assert not event["ok"] and event["exit"] == 2 and "flaky" not in event
+        error = record.events.read({"error"})[-1]
+        assert "failed twice" in error["message"] and error["log"] == result.logs[1]
 
 
 @pytest.mark.parametrize("step", ["build", "unit", "lint"])
@@ -406,7 +436,8 @@ def test_reopen_and_merge_again(pipeline_env: PipelineEnv, registered: Integrati
     audits = [event for event in record.events.read({"audit"}) if "violations" in event]
     assert audits[0]["changed"] == ["answer.txt", "new.bin", "old.txt"]
     assert all(not event["violations"] for event in audits)
-    checks = record.events.read({"check"})
+    integration_check, *checks = record.events.read({"check"})
+    assert integration_check["source"] == "integration" and not integration_check["ok"]
     assert [(event["name"], event["ok"]) for event in checks] == (
         [("build", False), ("build", True)] if needs_fix else [("build", True)])
     turns = record.events.read({"agent_turn"})

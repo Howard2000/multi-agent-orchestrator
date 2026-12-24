@@ -27,7 +27,9 @@ class Record:
 
 
 def key(tree: str, checks: list[CheckSpec], prepare_digest: str) -> str:
-    payload = [tree, [asdict(check) for check in checks], prepare_digest, platform.node()]
+    # A merge verifies only the always checks, even when the task ran extra checks.
+    required = [asdict(check) for check in checks if check.run == "always"]
+    payload = [tree, required, prepare_digest, platform.node()]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 

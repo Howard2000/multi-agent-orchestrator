@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**Checks**
+- Set `run: requested` to run a check only when a task names it in acceptance. Integration and doctor skip these checks.
+- Set `retry: 1` on a check to retry a failure once, except on timeout or abort. A pass on retry appears as `passed (flaky)` and cannot produce a reusable verification record. Run `orch stats --checks` for counts by project and check.
+
 **Verification records**
 - Autopilot can skip repeated preparation and checks when a merge matches a Git tree verified on this machine within 24 hours with the same checks and preparation inputs. The last merge of each milestone always runs in full. `orch autopilot show` and the acceptance screen identify reused results and warn if the latest merge reused one.
 
