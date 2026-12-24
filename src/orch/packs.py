@@ -5,10 +5,13 @@ import hashlib
 from pathlib import Path
 import re
 
-from orch import rejections
+from orch import open_issues, rejections
 from orch.config import Config
 from orch.pipeline import acceptance_statuses
-from orch.store import TaskRecord
+from orch.plan.model import PlanError, load_plan
+from orch.states import State
+from orch.store import StoreError, TaskRecord, TaskStore
+from orch.taskspec import TaskSpecError
 from orch.worktree import Worktree, WorktreeError, diff, diff_files
 
 
@@ -28,6 +31,32 @@ class Pack:
     path: Path
 
 
+def _issue_targets(config: Config, record: TaskRecord) -> list[str]:
+    project = config.project(record.meta["project"])
+    try:
+        plan = load_plan(project.plan_path)
+        if plan.project != project.name or not plan.items:
+            return []
+        milestone = next((item.milestone for item in plan.items if item.id == record.id), None)
+        milestone = milestone or record.spec().milestone
+    except (PlanError, TaskSpecError, RecursionError):
+        return []
+    if milestone is None:
+        return []
+    store = TaskStore(config.server.data_dir)
+    targets = []
+    for item in plan.items:
+        if item.id == record.id or item.milestone != milestone:
+            continue
+        try:
+            if store.exists(item.id) and store.load(item.id).state == State.MERGED:
+                continue
+        except (StoreError, KeyError, TypeError, ValueError):
+            continue
+        targets.append(f"- {item.id}: {item.title}" if item.title else f"- {item.id}")
+    return targets
+
+
 def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_author: bool) -> str:
     parts = [
         f"You review one task's change for project {record.meta['project']}. "
@@ -40,14 +69,24 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
         parts.append("The author's summary exists and was withheld from this review.")
     parts.append(
         'Reply with only this JSON object: {"verdict": "pass" | "changes_requested", '
-        '"comments": str, "notes": str, "categories": [str], "lesson": str}. '
+        '"comments": str, "notes": str, "categories": [str], "lesson": str, '
+        '"open_issues": [{"for": str | null, "text": str}]}. '
         "For changes_requested, comments must be non-empty "
         "and include all requested changes at once. For pass, notes must be non-empty and "
-        "include decisions and reasons, dropped alternatives, and open issues. "
+        "include decisions and reasons, along with any dropped alternatives. "
         "Categories must be non-empty for changes_requested and empty for pass. "
         "For changes_requested, lesson is an optional single-sentence rule (at most 300 characters), "
         "general enough to prevent the same kind of rejection in future tasks of this project, or \"\". "
         "Use an empty lesson for pass."
+    )
+    parts.append(
+        "Use the optional `open_issues` list to leave notes for later tasks on pass. "
+        "For changes_requested, omit it or use [] and put all requested fixes in comments. "
+        "Give at most 10 notes, each with nonempty `text` of at most 500 characters. "
+        "Set `for` to a task id to reach it even without a dependency. "
+        "Omit `for` or use null to reach only direct dependents.\n"
+        "Unfinished tasks in this milestone (possible `for` values):\n"
+        + "\n".join(_issue_targets(config, record) or ["- None listed."])
     )
     parts.append(
         "Rejection categories:\n"
@@ -178,6 +217,9 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
                 rules.append(f"### {label}\n\n{rule}")
     add("rules", "\n\n".join(rules))
     add("evidence", _evidence(record, events))
+    if issues := open_issues.from_pack(events):
+        add("carried issues", open_issues.render(issues)
+            + "\n\nCheck whether each issue has been handled or no longer applies.")
     if previous := record.meta.get("review_comments_path"):
         add("previous comments", _optional_text(Path(previous)))
     if include_author:

@@ -8,7 +8,7 @@ from orch.config import Config
 from orch.packs import MAX_FIXED_BYTES, PackError, review_pack
 from orch.pipeline import build_report
 from orch.states import State
-from orch.store import TaskRecord
+from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, diff_files, git, in_place
 from test_pipeline import PipelineEnv, pipeline_env
@@ -77,6 +77,39 @@ def test_first_review_and_author_opt_in(review: Review) -> None:
     assert full.author_included and "withheld" not in full.text
     assert "Author's own statement (not verified)" in full.text and "My final message." in full.text
     assert record.events.read({"pack"})[-1]["author_included"] is True
+
+
+def test_carried_issues_and_unfinished_targets(review: Review) -> None:
+    config, record, wt = review
+    record.events.append("pack", role="worker", carried=[{"from": "A", "for": "T1", "text": "Check parser."}])
+    path = config.project("demo").plan_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "project: demo\nmilestones:\n- {id: M, title: Release}\n- {id: N, title: Later}\ntasks:\n"
+        "- {id: T1, milestone: M, title: Under review}\n"
+        "- {id: T2, milestone: M, title: Parser tests}\n"
+        "- {id: T3, milestone: M, title: Already merged}\n"
+        "- {id: T4, milestone: N, title: Other milestone}\n", encoding="utf-8")
+    merged = TaskStore(config.server.data_dir).create(replace(record.spec(), id="T3", source=None), "quick")
+    merged.update(state=State.MERGED.value)
+    pack = review_pack(config, record, wt)
+    assert list(pack.sections) == ["instructions", "task", "evidence", "carried issues", "diff"]
+    instructions, rest = pack.text.split("## Task")
+    assert '"open_issues"' in instructions and "decisions and reasons" in instructions
+    assert "T2: Parser tests" in instructions
+    assert all(title not in instructions for title in ("Under review", "Already merged", "Other milestone"))
+    assert "## Carried issues" in rest and "From A" in rest and "Check parser." in rest
+    assert "handled or no longer applies" in rest
+    assert review_pack(config, record, wt) == pack
+
+
+def test_unreadable_plan_does_not_block_review(review: Review) -> None:
+    config, record, wt = review
+    path = config.project("demo").plan_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff")
+    pack = review_pack(config, record, wt)
+    assert "None listed" in pack.text and pack.path.is_file()
 
 
 def test_rework_evidence_and_comments(review: Review) -> None:

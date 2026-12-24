@@ -89,6 +89,51 @@ def test_review_operation_checks_and_records_text(pipeline_env: PipelineEnv) -> 
     assert updated.events.read({"review"})[-1]["by"] == "api"
 
 
+def test_open_issues_require_pass(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    with pytest.raises(StoreError, match="open_issues"):
+        ops.review(env.config, env.store, record.id, verdict="changes_requested", by="api",
+                   comments="Fix it.", open_issues=[{"text": "later"}])
+    with pytest.raises(StoreError, match="open_issues"):
+        ops.review(env.config, env.store, record.id, verdict="pass", by="api", open_issues=[{"text": "  "}])
+    assert not record.events.read({"review"})
+    ops.review(env.config, env.store, record.id, verdict="pass", by="api", open_issues=[{"text": " later "}])
+    event, = record.events.read({"review"})
+    assert event["open_issues"] == [{"for": None, "text": "later"}]
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("issues.yaml", "- for: T2\n  text: Check parser.\n"),
+    ("issues.json", '[{"for":"T2","text":" Check parser. "}]'),
+])
+def test_review_cli_open_issues(pipeline_env: PipelineEnv, name: str, content: str) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    path = env.root / name
+    path.write_text(content, encoding="utf-8-sig")
+    assert invoke(env, "review", record.id, "--pass", "--open-issues", str(path)) == 0
+    event, = record.events.read({"review"})
+    assert event["open_issues"] == [{"for": "T2", "text": "Check parser."}]
+
+
+def test_review_cli_open_issue_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    path = env.root / "issues.yaml"
+    for content in (None, "", "invalid: [", "- text: null", "null", "- for: ../bad\n  text: Note"):
+        if content is not None:
+            path.write_text(content, encoding="utf-8")
+        assert invoke(env, "review", record.id, "--pass", "--open-issues", str(path)) == 2
+        assert str(path) in capsys.readouterr().err
+    assert not record.events.read({"review"})
+    assert invoke(env, "review", record.id, "--pass") == 0
+    assert "open_issues" not in record.events.read({"review"})[-1]
+
+
 def test_review_records_classification(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     record = env.store.create(parse_task(env.spec), "quick")

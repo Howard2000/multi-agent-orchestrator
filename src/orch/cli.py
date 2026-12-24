@@ -20,6 +20,7 @@ from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 import psutil
+import yaml
 
 from orch import __version__, autopilot, integration, ops, packs, planner, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
@@ -28,6 +29,7 @@ from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver as _launch_driver
 from orch.locks import LockError
+from orch.open_issues import normalize as normalize_open_issues
 from orch.doctor import DoctorError, DoctorReport, run_doctor
 from orch.pipeline import RunOptions, drive_task, run_task
 from orch.plan.handoff import render_briefing, write_task_note
@@ -186,12 +188,24 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
             raise StoreError(f"{path}: {label} must be non-empty")
         return text
 
+    issues = []
+    if text := read_review_text(args.open_issues, "open issues"):
+        try:
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                value = yaml.safe_load(text)
+            issues = normalize_open_issues(value)
+        except (ValueError, yaml.YAMLError, RecursionError) as exc:
+            raise StoreError(f"{args.open_issues}: {exc}") from exc
+        if issues and not args.pass_review:
+            raise StoreError(f"{args.open_issues}: --open-issues requires --pass")
     categories = [name for value in args.category for name in value.split(",")] if args.category else None
     result = ops.review(
         config, store, task_id, verdict="pass" if args.pass_review else "changes_requested",
         notes=read_review_text(args.notes, "planner notes"),
         comments=read_review_text(args.request_changes, "review comments"), by=args.by,
-        categories=categories, lesson=args.lesson,
+        categories=categories, lesson=args.lesson, open_issues=issues,
         launch=lambda candidate: _launch_driver(config, candidate),
     )
     if isinstance(result, ops.Submitted):
@@ -300,6 +314,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 output.pop("categories")
             if not review.lesson:
                 output.pop("lesson")
+            if not review.open_issues:
+                output.pop("open_issues")
             if isinstance(applied, ops.Submitted):
                 output["applied"] = _submission_fields(applied)
             elif applied is not None:
@@ -311,6 +327,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 print(f"Comments:\n{review.comments}")
             if review.notes:
                 print(f"Notes:\n{review.notes}")
+            if review.open_issues:
+                print(f"Open issues:\n{_json(review.open_issues)}")
             print(f"Usage: {_json(asdict(review.usage))}")
             if isinstance(applied, ops.Submitted):
                 _submitted(applied, False)
@@ -677,7 +695,6 @@ def _doctor_table(report: DoctorReport) -> None:
 
 
 def _project_command(config: Config, args: argparse.Namespace) -> int:
-    import yaml
     from orch.config_doc import ConfigDoc
     from orch import project_setup as setup
     from orch.worktree import verify_base_branch
@@ -1007,6 +1024,8 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
     review.add_argument("--notes", type=Path)
+    review.add_argument("--open-issues", type=Path, metavar="FILE",
+                        help="YAML or JSON list of notes for later tasks (with --pass)")
     review.add_argument("--category", action="append", metavar="NAME", help="Repeat or give comma-separated names")
     review.add_argument("--lesson", metavar="TEXT")
     auto_parser = commands.add_parser("autopilot", help="Work through a milestone on its integration branch")
@@ -1389,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
             document = packs.review_pack(config, record, _task_worktree(config, record),
                                          include_author=args.author_summary)
             print(document.text, end="")
-            print(f"Answer with orch review {record.id} --pass --notes FILE or "
+            print(f"Answer with orch review {record.id} --pass --notes FILE [--open-issues FILE] or "
                   f"orch review {record.id} --request-changes FILE", file=sys.stderr)
         elif args.command == "diff":
             print(_task_diff(config, record, stat=args.stat), end="")

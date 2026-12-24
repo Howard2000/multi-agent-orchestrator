@@ -131,6 +131,35 @@ def test_review_schema_rejects_invalid_classification(verdict: str, classificati
         planner.validate_review({"verdict": verdict, "comments": "Fix it.", "notes": "Decision.", **classification})
 
 
+@pytest.mark.parametrize(("verdict", "issues"), [
+    ("pass", None), ("pass", [{}]), ("pass", [{"for": "bad target", "text": "Check."}]),
+    ("changes_requested", [{"text": "Fix this."}]),
+])
+def test_review_schema_rejects_invalid_open_issues(verdict: str, issues: object) -> None:
+    with pytest.raises(ValueError, match="open_issues"):
+        planner.validate_review({"verdict": verdict, "comments": "Fix it.", "notes": "Decision.",
+                                 "open_issues": issues})
+
+
+def test_open_issues_from_headless_review_to_draft(planner_env: PipelineEnv) -> None:
+    env = planner_env
+    make_plan(env)
+    set_mode(env, "review-issues")
+    record = env.run()
+    review = planner.review_task(env.config, env.store, record.id)
+    assert review.open_issues == [{"for": "T3", "text": "Check parser."}]
+    planner.apply_review(env.config, env.store, record.id, review)
+    event, = record.events.read({"review"})
+    assert event["open_issues"] == review.open_issues
+    env.store.load(record.id).transition(State.MERGED)
+    set_mode(env, "spec")
+    planner.write_spec(env.config, "demo", "T3", title="Parser", milestone="M1",
+                       depends_on=["T2"], base_branch=None)
+    prompt = history(env)[-1]["stdin"]
+    assert "reviews of earlier tasks" in prompt and "From T1" in prompt and "Check parser." in prompt
+    assert "The change covers the requirement." not in prompt
+
+
 def test_apply_review_records_classification(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     record = env.store.create(parse_task(env.spec), "quick")

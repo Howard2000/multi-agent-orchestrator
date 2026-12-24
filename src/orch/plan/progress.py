@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from orch import open_issues
 from orch.config import Config
 from orch.plan.model import Milestone, PlanError, load_plan
 from orch.states import State, TERMINAL
@@ -78,7 +79,14 @@ def collect_progress(config: Config, project_name: str, *, today: date | None = 
                 warnings.append(f"{task_id}: unknown dependency {dependency}")
         actual_start = actual_end = None
         if record:
-            for event in record.events.read({"state", "merge"}):
+            events = record.events.read({"state", "merge", "review"})
+            if record.state == State.MERGED:
+                for issue in open_issues.last_pass(task_id, events):
+                    if issue.target is not None and issue.target not in ids:
+                        warnings.append(f"{task_id}: open issue refers to unknown task {issue.target}")
+            for event in events:
+                if event["type"] == "review":
+                    continue
                 try:
                     timestamp = datetime.fromisoformat(event["ts"])
                 except (KeyError, TypeError, ValueError):

@@ -3,6 +3,7 @@
 ## Unreleased
 
 **Review packs**
+- A passing review can leave up to 10 notes for later tasks with `orch review <id> --pass --open-issues FILE` or the planner's `open_issues` field. Each note has `text` and an optional `for` task id. After merge, notes reach the named task or, by default, direct dependents. The spec writer, worker and reviewer receive them. `orch progress` warns about unknown targets.
 - Run `orch pack <id> --for review` to print the same Markdown document the planner receives. It includes the task, project rules, current validation results, prior review comments and changes. Use `--author-summary` to include the worker's statement.
 - Large patches omit whole files and list their sizes. Each new pack is saved under the task's `packs/` directory and recorded in a `pack` event with its SHA-256 digest.
 
