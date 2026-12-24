@@ -18,7 +18,7 @@ from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
 
 
-RUNNING_STATES = {State.PREPARING, State.CODING, State.BUILDING, State.TESTING,
+RUNNING_STATES = {State.PREPARING, State.CODING, State.CHECKING, State.BUILDING, State.TESTING,
                   State.FIXING, State.AUTO_REVIEW}
 WAITING_STATES = {State.QUEUED, State.CHANGES_REQUESTED}
 

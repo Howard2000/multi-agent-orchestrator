@@ -40,7 +40,7 @@ def test_stats_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]
     env = pipeline_env
     record = env.store.create(parse_task(env.spec), "quick")
     record.update(state="merged", tags=["core", "ui"], created="2026-11-02T10:00:00+08:00")
-    record.events.append("codex", tokens_in=100, tokens_cached_in=30, tokens_out=10)
+    record.events.append("agent_turn", tokens_in=100, tokens_cached_in=30, tokens_out=10)
     record.events.append("review", verdict="pass")
     with record.events.path.open("a", encoding="utf-8") as stream:
         stream.write('{"type": "state", "to": "queued", "ts": "2026-11-02T10:00:00+08:00"}\n')

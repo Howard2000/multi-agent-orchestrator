@@ -11,7 +11,7 @@ from typing import Any, Iterator, Literal
 from urllib.parse import quote
 
 from orch import ops, runner
-from orch.config import BuildSpec, Config, Project, TestSpec
+from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
 from orch.plan.model import Plan, load_plan
@@ -234,7 +234,8 @@ def _check_target(config: Config, project: Project, branch: str, target: Path, t
 def _verify(config: Config, project: Project, target: Path, out: Path,
             logs: list[str]) -> tuple[str, str, str] | None:
     """Return the first failed step, its log and diagnostic."""
-    def check(name: str, spec: BuildSpec | TestSpec) -> tuple[str, str, str] | None:
+    def check(spec: CheckSpec) -> tuple[str, str, str] | None:
+        name = spec.name
         stem = "verify." + quote(name, safe="")
         log = out / (stem + ".log")
         index = 1
@@ -243,11 +244,7 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
             log = out / f"{stem}.{index}.log"
         logs.append(str(log))
         try:
-            run_result: runner.BuildResult | runner.TestResult
-            if isinstance(spec, BuildSpec):
-                run_result = runner.run_build(spec, target, log)
-            else:
-                run_result = runner.run_test(spec, target, log)
+            run_result = runner.run_check(spec, target, log)
             if not run_result.ok:
                 return name, str(log), f"{name} failed (exit {run_result.exit_code})"
         except Exception as exc:
@@ -256,25 +253,23 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
             return name, str(log), str(exc)
         return None
 
-    if project.build:
-        failure = check("build", project.build)
-        if failure:
-            return failure
-    failure = None
-    lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None)
-            if project.tests and project.exclusive_tests else nullcontext())
-    try:
-        with lock:
-            for test in project.tests:
-                problem = check(test.name, test)
-                failure = failure or problem
-    except LockError as exc:
-        log = out / "verify.tests-lock.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(str(exc), encoding="utf-8")
-        logs.append(str(log))
-        return "tests", str(log), str(exc)
-    return failure
+    for group in runner.check_groups(project.check_list()):
+        first = group[0]
+        try:
+            lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None)
+                    if first.exclusive else nullcontext())
+            with lock:
+                for spec in group:
+                    failure = check(spec)
+                    if failure:
+                        return failure
+        except LockError as exc:
+            log = out / "verify.tests-lock.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(str(exc), encoding="utf-8")
+            logs.append(str(log))
+            return first.name, str(log), str(exc)
+    return None
 
 
 def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:

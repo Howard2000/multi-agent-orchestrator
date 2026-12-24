@@ -104,14 +104,14 @@ def _rejection_event(event: dict) -> RejectionEvent:
 
 def task_stats(record: TaskRecord) -> TaskStats:
     events = record.events.read()
-    codex = [event for event in events if event.get("type") == "codex"]
+    turns = [event for event in events if event.get("type") == "agent_turn"]
     reviews = [event for event in events if event.get("type") == "review"]
     rejections = [_rejection_event(event) for event in reviews if event.get("verdict") == "changes_requested"]
-    builds = [event for event in events if event.get("type") == "build"]
+    builds = [event for event in events if event.get("type") == "check" and event.get("name") == "build"]
     meta = record.meta
     profile = meta["profile"]
     tags = meta.get("tags")
-    first_profile = codex[0].get("profile") if codex else None
+    first_profile = turns[0].get("profile") if turns else None
     start_profile = first_profile if isinstance(first_profile, str) else profile
     return TaskStats(
         id=record.id,
@@ -124,14 +124,14 @@ def task_stats(record: TaskRecord) -> TaskStats:
         merged=meta["state"] == State.MERGED,
         reviews=len(reviews),
         rejections=len(rejections),
-        codex_turns=len(codex),
+        codex_turns=len(turns),
         tokens_billable=sum(
             _number(event.get("tokens_in")) - _number(event.get("tokens_cached_in")) + _number(event.get("tokens_out"))
-            for event in codex
+            for event in turns
         ),
-        tokens_in=sum(_number(event.get("tokens_in")) for event in codex),
-        tokens_out=sum(_number(event.get("tokens_out")) for event in codex),
-        worker_s=sum((_number(event.get("duration_s")) for event in codex), 0.0),
+        tokens_in=sum(_number(event.get("tokens_in")) for event in turns),
+        tokens_out=sum(_number(event.get("tokens_out")) for event in turns),
+        worker_s=sum((_number(event.get("duration_s")) for event in turns), 0.0),
         failed_builds=sum(_number(event.get("exit")) != 0 or event.get("timed_out") is True for event in builds),
         builds=len(builds),
         wall_s=_wall_time(events),

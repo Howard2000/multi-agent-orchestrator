@@ -10,7 +10,29 @@ from typing import Any
 from orch.locks import LockError, file_write_lock
 
 
-EVENT_TYPES = frozenset({"state", "codex", "codex_event", "build", "test", "audit", "review", "human", "merge", "error", "handoff", "lock", "recovery", "quota", "planner", "autopilot"})
+EVENT_TYPES = frozenset({
+    "state", "agent_turn", "agent_event", "check", "audit", "review", "human",
+    "merge", "error", "handoff", "lock", "recovery", "quota", "planner", "autopilot",
+})
+_LEGACY_TYPES = {"codex": "agent_turn", "codex_event": "agent_event", "build": "check", "test": "check"}
+
+
+def canonical_types(types: set[str]) -> set[str]:
+    """Accept legacy type names in read filters."""
+    return {_LEGACY_TYPES.get(name, name) for name in types}
+
+
+def canonical_event(event: dict) -> dict:
+    """Return a shallow copy only when the logged event type needs renaming."""
+    name = event.get("type")
+    if not isinstance(name, str) or name not in _LEGACY_TYPES:
+        return event
+    mapped = {**event, "type": _LEGACY_TYPES[name]}
+    if name == "build":
+        mapped["name"] = "build"
+        if "errors" in mapped:
+            mapped["issues"] = mapped.pop("errors")
+    return mapped
 
 
 def now_iso() -> str:
@@ -49,6 +71,8 @@ class EventLog:
         return json.loads(line)
 
     def read(self, types: set[str] | None = None) -> list[dict]:
+        if types is not None:
+            types = canonical_types(types)
         events = []
         with self._lock:
             try:
@@ -61,7 +85,11 @@ class EventLog:
                         event = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(event, dict) and (types is None or event.get("type") in types):
+                    if not isinstance(event, dict):
+                        continue
+                    event = canonical_event(event)
+                    name = event.get("type")
+                    if types is None or (isinstance(name, str) and name in types):
                         events.append(event)
         return events
 

@@ -730,10 +730,12 @@ class SettingsView(Vertical):
         def run() -> tuple[DoctorReport, str]:
             config = load_config(self.config.path)
             report = run_doctor(config, name, build=build, abort=abort)
-            capable = report.capabilities.get("sandbox_build") is True and (
-                not config.project(name).tests or report.capabilities.get("sandbox_tests") is True)
+            project = config.project(name)
+            capable = project.supports_sandbox_validation(report.capabilities)
             mode = "agent+verify" if capable else "orchestrator"
-            return report, mode
+            keys = ("sandbox_checks",) if project.checks is not None else ("sandbox_build", "sandbox_tests")
+            summary = "   ".join(f"{key}: {report.capabilities.get(key)}" for key in (*keys, "sandbox_write"))
+            return report, f"{summary}\nvalidation: auto → {mode}"
         try:
             self.reports[name] = await asyncio.to_thread(run)
             self.message("Doctor aborted" if abort.is_set() else "Doctor finished")
@@ -757,9 +759,8 @@ class SettingsView(Vertical):
         caps = self.query_one("#doctor-capabilities", Static)
         caps.update("")
         if self.scope in self.reports:
-            report, mode = self.reports[self.scope]
+            report, summary = self.reports[self.scope]
             for check in sorted(report.checks, key=lambda c: c.status != "fail"):
                 style = {"ok": "green", "fail": "red", "skip": "dim"}.get(check.status, "")
                 table.add_row(Content(check.name), Content.styled(check.status, style), Content(check.detail), height=None)
-            caps.update("   ".join(f"{key}: {report.capabilities.get(key)}" for key in
-                                  ("sandbox_build", "sandbox_tests", "sandbox_write")) + f"\nvalidation: auto → {mode}")
+            caps.update(summary)

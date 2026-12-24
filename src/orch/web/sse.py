@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any, Iterator
 
+from orch.events import canonical_event
 from orch.web.api import APIError, TASK_ID
 
 
@@ -78,6 +79,7 @@ class EventStream:
                         except ValueError:
                             continue
                         if isinstance(event, dict):
+                            event = canonical_event(event)
                             yield self.token, {"task": task, "line": cursor.line, "event": event}
             except FileNotFoundError:
                 continue

@@ -44,15 +44,15 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
     assert record.meta["session"] == session and Path(record.meta["worktree"]) == worktree
     events = record.events.read()
     verification = [event for event in events if event.get("round") == 2]
-    assert not any(event["type"] == "codex" for event in verification)
+    assert not any(event["type"] == "agent_turn" for event in verification)
     assert any(event["type"] == "audit" for event in verification)
-    assert any(event["type"] == "build" for event in verification)
+    assert any(event["type"] == "check" and event.get("name") == "build" for event in verification)
     assert all(event["verify_only"] for event in verification if event["type"] == "state")
     if needs_fix:
         assert record.round == 3
         call = env.history()[1]
         assert call["argv"][:2] == ["exec", "resume"] and call["argv"][-2] == session
-        assert "build step failed in round 2" in call["stdin"]
+        assert "build check failed in round 2" in call["stdin"]
         assert record.meta["tokens_billable"] == 206
         assert record.events.tail(1)[0]["over_budget"]
         assert "Billable tokens: 206 (this cycle: 103 / 102)" in pipeline.build_report(record)
@@ -103,7 +103,7 @@ def test_verify_only_checks_sandbox(pipeline_env: PipelineEnv, monkeypatch: pyte
     assert record.events.tail(1)[0]["verify_only"]
     preflight = record.events.read({"audit"})[-1]
     assert preflight["check"] == "sandbox_preflight" and preflight["round"] == 2 and not preflight["ok"]
-    assert len(record.events.read({"build"})) == 1
+    assert [event["name"] for event in record.events.read({"check"})] == ["build"]
 
 
 @pytest.mark.parametrize("problem", ["abandoned", "merged", "worktree"])

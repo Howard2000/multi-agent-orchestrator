@@ -59,10 +59,10 @@
 ## 2. 任务生命周期（状态机）
 
 ```
-draft ─submit─► queued ─► preparing(worktree) ─► coding ─► building ─┬─ok─► testing ─┬─ok─► auto_review ─► awaiting_review
-                                                   ▲                  │               │                        │
-                                                   │      build_failed│   test_failed │                        │
-                                                   └──── fixing ◄─────┴───────────────┘                        │
+draft ─submit─► queued ─► preparing(worktree) ─► coding ─► checking（按顺序执行 checks）─┬─ok─► auto_review ─► awaiting_review
+                                                   ▲                                   │                       │
+                                                   │                       check_failed│                       │
+                                                   └──── fixing ◄──────────────────────┘                       │
                                                          (自动 resume 回灌, ≤ max_fix_rounds)                  │
                                                                                                                ▼
                                    changes_requested ◄──── Claude 审查 ─────────────────────────── review_passed
@@ -72,8 +72,9 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► bui
 任意阶段：timeout / 超出轮次 / 超预算 / 审计违规 ─► failed（保留 worktree 供排查）；人可 abort ─► abandoned
 ```
 
-- **fixing 循环是本设计的关键**：编排器拿到 MSBuild 错误后，截取前 N 条去重错误（file:line + msg），自动 `codex exec resume <session> -` 发回，不经 Claude，零 Claude token。
-- 每次状态迁移写一条事件（§5），看板据此渲染。
+- **fixing 循环是本设计的关键**：编排器拿到检查（编译、类型检查、lint、测试）的错误后，截取前 N 条去重错误（file:line + msg），自动 `codex exec resume <session> -` 发回，不经 Claude，零 Claude token。
+- 每次状态迁移写一条事件（§6），看板据此渲染。
+- **checking（O-024）**：每轮进入一次，按配置顺序执行检查，遇到第一个失败即停止并回灌；修复后从第一个检查重新开始。没有配置检查时跳过该状态。审计违规时不执行检查，直接进入 `awaiting_review`。旧状态 `building`/`testing` 只为读取旧任务保留，不再进入。
 - 实测（首个项目 19 个任务）：`agent+verify` 下 Worker 在回合内自编译 10~30 次，编排器复核编译 100% 一次通过，fixing 几乎只由环境问题触发；返工主要来自审查打回，失败全部来自基础设施（驱动被杀、模型容量、沙箱凭据、文件占用）。
 
 **驱动死亡与恢复（R-01）**：meta 记录驱动 `pid` + `pid_created`（防 PID 复用）、Worker 一产生 session 即落盘、驱动启动的子进程记入 `children`。`reconcile` 在每次调度前运行（驱动退出、submit、`orch serve` 定时、`orch wait`）：运行态但驱动已死 → 按身份校验杀掉残留子进程 → `failed (driver_died)`；每周期最多自动 reopen `limits.auto_recover_driver` 次（默认 1，走原地复核，记 `recovery` 事件），再死则停在 `failed` 等人处理。
@@ -175,6 +176,21 @@ projects:
         pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
 ```
 
+**检查列表 `checks`（O-023/O-024）**：`build` + `tests` 的通用替代，三者不能同时配置（`exclusive_tests` 也由每项的 `exclusive` 取代）。`build` 与 `tests` 继续支持，内部转换为同一个列表（编译在前，名为 `build`）。
+
+```yaml
+    checks:
+      - { name: types, cmd: npx.cmd tsc --noEmit --pretty false, parser: tsc, timeout_sec: 300 }
+      - { name: lint, cmd: npx.cmd eslint . --format json, parser: eslint-json }
+      - { name: unit, cmd: npm.cmd test, exclusive: true }
+```
+
+- 字段：`name`（项目内唯一，`[A-Za-z0-9][A-Za-z0-9._-]*`）、`cmd`、`cwd`、`timeout_sec`（默认 600）、`parser`、`pattern`、`warning_baseline`、`timeout_is_pass`（默认 `false`，与 `tests` 的默认 `true` 不同）、`pass_if`、`exclusive`。
+- `parser`：`none`（默认）、`msbuild`、`tsc`、`eslint-json`、`regex`。`regex` 须给出 `pattern`，命名组 `file`、`msg` 必填，`line`、`col`、`severity`、`code` 可选。解析出 error 即失败，即使退出码为 0。
+- 回灌内容：有解析出的错误时给前 20 条；否则依次给结果摘要、新增 warning、stderr 末尾、日志末尾。
+- 集成分支合入后的验证执行同一列表，同样在第一个失败处停止。
+- `orch doctor` 对配置了 `checks` 的项目探测 `sandbox_checks`（沙箱内逐个执行，全部通过才为真），沙箱内不通过或跳过时再执行 `host_checks`。`validation: auto` 只在 `sandbox_checks` 为真时选 `agent+verify`；使用 `build`/`tests` 的项目仍看 `sandbox_build`/`sandbox_tests`。
+
 ---
 
 ## 5. 任务说明格式（Planner 产出）
@@ -202,6 +218,8 @@ acceptance:
 ## 验收标准
 ```
 
+`acceptance` 中的 `check: <name>` 引用项目配置的检查：名称不存在时拒绝提交，报告按最后一轮列出 `passed | failed | not run`。其他条目（包括 `build: pass`、`test: smoke`）是给 Worker 和审查者看的自由文本。
+
 ---
 
 ## 6. 事件模型（监控与评测的唯一数据源）
@@ -209,15 +227,17 @@ acceptance:
 每任务一个 `events.jsonl`，追加写；看板通过 SSE 订阅。
 
 ```json
-{"ts":"2026-11-06T14:03:11+08:00","task":"T-0007","round":2,"type":"state","from":"building","to":"fixing"}
-{"ts":"...","task":"T-0007","round":2,"type":"build","exit":1,"errors":[{"file":"src/engine/Engine.cpp","line":812,"code":"C2065","msg":"..."}],"duration_s":143}
-{"ts":"...","task":"T-0007","round":2,"type":"codex","session":"01a1...","profile":"deep","model":"gpt-6-astra","effort":"high","tokens_in":51234,"tokens_out":2210,"duration_s":96}
-{"ts":"...","task":"T-0007","round":2,"type":"codex_event","kind":"command","cmd":"Get-Content ...","exit":0}
+{"ts":"2026-11-06T14:03:11+08:00","task":"T-0007","round":2,"type":"state","from":"checking","to":"fixing"}
+{"ts":"...","task":"T-0007","round":2,"type":"check","name":"build","ok":false,"exit":1,"issues":[{"file":"src/engine/Engine.cpp","line":812,"code":"C2065","msg":"..."}],"error_count":1,"duration_s":143}
+{"ts":"...","task":"T-0007","round":2,"type":"agent_turn","worker":"codex","session":"01a1...","profile":"deep","model":"gpt-6-astra","effort":"high","tokens_in":51234,"tokens_out":2210,"duration_s":96}
+{"ts":"...","task":"T-0007","round":2,"type":"agent_event","kind":"command","cmd":"Get-Content ...","exit":0}
 {"ts":"...","task":"T-0007","round":2,"type":"audit","head_moved":false,"changed":["src/engine/Engine.cpp"],"violations":[]}
 {"ts":"...","task":"T-0007","type":"review","by":"claude","verdict":"changes_requested","comments":3}
 ```
 
-事件类型：`state`, `codex`（每轮汇总）, `codex_event`（来自 `--json` 的细粒度事件，可采样）, `build`, `test`, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）。
+事件类型：`state`, `agent_turn`（每轮 Worker 汇总）, `agent_event`（Worker 输出的细粒度事件，可采样）, `check`（每个检查结束时一条）, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）。
+
+**旧日志兼容（O-022/O-026）**：旧名称 `codex`、`codex_event`、`build`、`test` 不再写入；读取时统一映射为 `agent_turn`、`agent_event`、`check`、`check`（`build` 的 `errors` 映射为 `issues`），不改写文件。API 的 `?types=` 过滤仍接受旧名称，返回新名称。失败原因 `codex_failed`/`codex_timeout` 改为 `worker_failed`/`worker_timeout`，旧日志中的原值保留。
 
 ---
 
@@ -232,7 +252,7 @@ acceptance:
 | 视图 | 内容 | 用途 |
 |---|---|---|
 | **任务看板** | 按状态分列的卡片：id、标题、profile、当前轮次、耗时、token、红/绿灯 | 一眼看全局 |
-| **任务详情** | ① 时间线（状态迁移 + 每轮 codex/build/test/review 色块，横轴时间）② 当前 diff（worktree vs base）③ 最近一次编译错误表 ④ Codex 实时输出流（`--json` 事件）⑤ 各轮 result.md ⑥ 审计结果 | 排查与审查 |
+| **任务详情** | ① 时间线（状态迁移 + 每轮 Worker/检查/审查色块，横轴时间）② 当前 diff（worktree vs base）③ 最近一轮检查的错误表 ④ Worker 实时输出流 ⑤ 各轮 result.md ⑥ 审计结果 | 排查与审查 |
 | **Agent 池** | 正在运行的 worker：PID、模型、effort、已运行时长、token、所在任务；可 abort | 资源与卡死监控 |
 | **评测/统计** | 按 model×effort：一次编译通过率、平均修复轮次、平均耗时、平均 token、审查打回率、最终成功率；按 tag 拆分 | **回答"哪个模型/强度适合哪类任务"** |
 | **项目甘特** | 按 milestone 分组的任务条：计划条（plan）与实际条（events）叠放，依赖连线，今日线；点击进任务详情（网页看板用内联 SVG，TUI 用字符条，数据同 `orch gantt --format json`） | 项目整体进度、延期与阻塞 |
@@ -242,7 +262,7 @@ acceptance:
 
 **调度（M2）**：不强制常驻 daemon。`submit`/`review --request-changes` 只在运行中的 driver 数 < `limits.max_parallel_workers` 时立即启动，否则停在 `queued`/`changes_requested` 等待；每个 driver 退出时、以及 `orch serve` 每隔数秒，按创建时间 FIFO 拉起下一个可运行任务（依赖未合入的跳过）。拉起动作用数据目录下的锁文件串行化，锁持有者 pid 已死则视为过期。
 
-**项目级并发与测试锁（M2-04）**：`projects.<p>.max_parallel_tasks` 限制同一项目同时运行的任务数（目标程序有全局单实例互斥等共享资源时设 1）；`exclusive_tests: true` 只串行化编排器执行的测试（覆盖不到 Worker 在自己回合里启动的程序）。
+**项目级并发与测试锁（M2-04）**：`projects.<p>.max_parallel_tasks` 限制同一项目同时运行的任务数（目标程序有全局单实例互斥等共享资源时设 1）；`exclusive_tests: true`（或检查项的 `exclusive: true`）只串行化编排器执行的检查，相邻的 exclusive 检查共用一次加锁（覆盖不到 Worker 在自己回合里启动的程序）。
 
 **预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。
 
@@ -256,7 +276,7 @@ acceptance:
 - **操作层与写接口（M5-02）**：L1 操作（submit / reopen（可换 profile）/ abort / schedule）集中在 `orch/ops.py`，CLI、API、TUI 共用，事件记 `by`。写接口只在 `/api/v1/` 下、只接受 `POST` JSON：`Authorization: Bearer <server.json token>`、`Content-Type: application/json`、`Origin`（若有）须为本服务、64 KiB 上限。L2 路由不存在（测试保证）。
 - **TUI（M5-03）**：左侧任务列表（状态灯：◆ 需要我处理 / ✕ 失败 / 运行中 = 绿色盲文点阵动画，按阶段区分：preparing `dots ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`、coding `dots3 ⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓`、building `fill ⡀⡄⡆⡇⣇⣧⣷⣿⣶⣤⣀`、testing `bounce ⠁⠂⠄⡀⢀⠠⠐⠈`、fixing `dots2 ⣾⣽⣻⢿⡿⣟⣯⣷`，可关闭（退回 ●） / ◐ 排队 / ○ 草稿 / ✓ 合入；可按任务号/标题筛选、按状态组筛选、四种排序），顶部项目标签（含"全部"），右侧主区域标签页（概览/时间线/Diff/日志/报告/事件），底栏只显示当前状态可用的操作。server 在则经 API（L1 写带令牌），不在则直接读文件 + 本地 ops；**approve 始终在 TUI 进程内调用 `ops.approve`**，确认时须输入完整任务号（与 CLI 一致）。每个项目的筛选/排序/选中任务记在 `<data_dir>/tui-state.json`。M5-03a = 框架、列表、概览、操作；M5-03b = 其余标签页、项目甘特视图（项目标签下的视图标签 `Tasks | Gantt`，`g` 或点击切换；甘特默认铺满、左侧任务列表收起，`b` 展开/收起，两个视图各自记住；计划 `░` 与实际 `█` 叠放、颜色随状态、半格表示不足一天、依赖以 `⇠` 标注、按里程碑分组、日/周/月缩放，数据同 `orch gantt --format json`）、SSE、窄终端。操作栏、按键栏和设置提示栏中的提示均可点击，点击与按键调用同一个 App 动作并通过 `check_action` 检查，因此启用条件相同，帮助对话框由 `HELP_KEYS` 生成并覆盖所有按键绑定。
 - **任务 / 会话 / agent（M5-04a）**：任务从提交到合入；通常只有 **1 个 Worker 会话**，所有轮次与返工都 `exec resume` 续用（仅无会话重启时新开）；**agent** = 某一轮正在运行的 Worker 进程（meta `children` 中 `role: worker`），由该任务的驱动进程拉起。TUI 视图标签 `Tasks | Gantt | Agents n/limit`：Agents 视图列出运行中的驱动与 Worker（模型/强度、会话、耗时、本周期 token、内存、当前动作、进程树）与槽位占用；概览里显示该任务的会话历史。
-- `GET /api/v1/agents` 的每行包含 `turns`，从 `codex` 事件提取最近 20 次 Worker 执行的轮次、计费 token、耗时与成功状态，按时间从早到晚排列。
+- `GET /api/v1/agents` 的每行包含 `turns`，从 `agent_turn` 事件提取最近 20 次 Worker 执行的轮次、计费 token、耗时与成功状态，按时间从早到晚排列。
 - **配置编辑（M5-04b，计划）**：TUI 的 Settings 视图编辑全局与项目配置，用 `ruamel.yaml` 保留注释（`orch[tui]` 可选依赖），保存前用 `parse_config` 校验并显示前后对比；只在 TUI 进程内写文件，**不开 HTTP 写接口**（build/test 命令会被执行，等同代码执行权限）。写回规划仓库后默认不自动提交（显示未提交提示与"提交这次改动"按钮，可开启自动提交）。
 - **形态**：`orch server`（托盘 + 按需打开 TUI 窗口：优先 Windows Terminal，退回 conhost，运行 `orch tui`）；`orch server --tui`（当前终端内）；`orch server --headless`（无界面）。`orch tui` 可连接已运行的 server。
 - **运行身份**：登录后的普通用户进程（托盘 / 任务计划程序"登录时"），**不做 Windows 服务**——Codex 配置、凭据、沙箱都绑定当前用户，session 0/SYSTEM 下不可用。
@@ -325,7 +345,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨进行中：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server 已完成；余下 O-011、O-012、O-013、O-018、O-020，之后 MCP。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨进行中：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server 已完成；余下 O-011、O-012、O-013、O-018、O-020，之后 MCP。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）已于 2026-12-24 由 Autopilot 完成。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|

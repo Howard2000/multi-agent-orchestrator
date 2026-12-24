@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 import threading
@@ -6,7 +7,7 @@ import threading
 import pytest
 
 from orch import proc, runner
-from orch.config import BuildSpec, PassIf, TestSpec as Spec
+from orch.config import BuildSpec, CheckSpec, PassIf, TestSpec as Spec
 
 
 SAMPLE = Path(__file__).parent / "data" / "msbuild_sample.log"
@@ -178,3 +179,99 @@ def test_placeholders_with_spaces_are_quoted(tmp_path, monkeypatch):
     worktree = tmp_path / "wt with space"
     args = runner.split_command(runner.expand('{python} -c "print(1)" {worktree}', worktree), worktree)
     assert args == [fake, "-c", "print(1)", str(worktree)]
+
+
+def test_check_parsers_and_env() -> None:
+    assert runner.PARSERS == ("none", "msbuild", "tsc", "regex", "eslint-json")
+    spec = CheckSpec("plain", "run")
+    assert runner.parse_issues(spec, WARNING, None) == []
+    for parser in runner.PARSERS:
+        expected = {"VSLANG": "1033", "MSBUILDDISABLENODEREUSE": "1"} if parser == "msbuild" else {}
+        assert runner.check_env(replace(spec, parser=parser)) == expected
+
+
+@pytest.mark.parametrize("parser", ["msbuild", "tsc", "regex"])
+def test_check_paths_and_duplicates(parser: str) -> None:
+    pattern = (r"(?P<file>.+)\((?P<line>\d+),(?P<col>\d+)\): "
+               r"(?P<severity>\w+) (?P<code>\w+): (?P<msg>.*)")
+    spec = CheckSpec("types", "check", cwd="web", parser=parser, pattern=pattern if parser == "regex" else None)
+    root = Path(r"C:\repo")
+    files = ["src/a.ts", "../shared/b.ts", "../../outside.ts", r"C:\repo\lib\c.ts", r"C:\other\d.ts"]
+    output = "\n".join(f"{file}(12,5): error TS2322: mismatch" for file in files)
+    expected = [*files[:3], "lib/c.ts", files[4]]
+    if parser != "msbuild":
+        expected[:2] = ["web/src/a.ts", "shared/b.ts"]
+    assert runner.parse_issues(spec, output + "\n" + output, root) == [
+        runner.Issue("error", file, 12, 5, "TS2322", "mismatch") for file in expected
+    ]
+    assert [issue.file for issue in runner.parse_issues(spec, output, None)] == files
+
+
+def test_regex_optional_groups(tmp_path: Path) -> None:
+    spec = CheckSpec("lint", "lint", parser="regex", pattern=r"file=(?P<file>\S+) (?P<msg>.+)")
+    assert runner.parse_issues(spec, "unrelated\n[lint] file=a.py invalid", tmp_path) == [
+        runner.Issue("error", "a.py", None, None, "", "invalid")]
+    spec.pattern = r"(?P<file>\S+) (?P<line>\S+) (?P<col>\S+) (?P<severity>\w+) (?P<msg>.*)"
+    assert runner.parse_issues(spec, "b.py - 5 WaRning unused\nc.py 7 ? info bad", tmp_path) == [
+        runner.Issue("warning", "b.py", None, 5, "", "unused"),
+        runner.Issue("error", "c.py", 7, None, "", "bad")]
+
+
+def test_eslint_json_surrounding_text_and_malformed_entries(tmp_path: Path) -> None:
+    warning = {"ruleId": "no-var", "severity": 1, "message": "use let", "line": 2, "column": 4}
+    outside = str(tmp_path.parent / "external.js")
+    entries = [
+        None, {}, {"filePath": 2, "messages": [warning]}, {"filePath": "bad", "messages": None},
+        {"filePath": str(tmp_path / "src/a.js"), "messages": [
+            warning, None, {}, dict(warning, column=6), dict(warning, severity=3),
+            dict(warning, line=[]), dict(warning, message={}), dict(warning, ruleId=[]),
+        ]},
+        {"filePath": outside, "messages": [{"severity": 2, "ruleId": None, "message": "syntax"}]},
+    ]
+    spec = CheckSpec("lint", "eslint", parser="eslint-json")
+    output = "[info] starting\n" + json.dumps(entries, indent=2) + " done\n[]"
+    assert runner.parse_issues(spec, output, tmp_path) == [
+        runner.Issue("warning", "src/a.js", 2, 4, "no-var", "use let"),
+        runner.Issue("error", outside, None, None, "", "syntax")]
+
+
+@pytest.mark.parametrize("output", ["", "not JSON", "[log]\n[{", "[null, 42, {}]"])
+def test_invalid_eslint_json(output: str) -> None:
+    spec = CheckSpec("lint", "eslint", parser="eslint-json")
+    assert runner.parse_issues(spec, output, None) == []
+
+
+def test_run_check_diagnostics(tmp_path: Path) -> None:
+    spec = CheckSpec("types", command("print('a.ts(12,5): error TS2322: mismatch')"), parser="tsc")
+    log = tmp_path / "types.log"
+    result = runner.run_check(spec, tmp_path, log)
+    assert result.exit_code == 0 and not result.ok and not result.crashed
+    assert result.errors == [runner.Issue("error", "a.ts", 12, 5, "TS2322", "mismatch")]
+
+    spec.cmd = command("print('a.ts(2,1): warning TS1234: unused')")
+    spec.warning_baseline = "missing.txt"
+    result = runner.run_check(spec, tmp_path, log)
+    assert result.ok and result.exit_code == 0 and result.baseline_missing
+    assert result.warnings == [runner.Issue("warning", "a.ts", 2, 1, "TS1234", "unused")]
+    assert result.new_warnings == []
+
+
+def test_run_check_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def timeout(*args: object, **kwargs: object) -> tuple[proc.ProcResult, str]:
+        return proc.ProcResult(None, True, False, 1.0, pipe_left_open=False), "a.ts(1,2): error TS123: broken"
+
+    monkeypatch.setattr(runner, "_run", timeout)
+    spec = CheckSpec("smoke", "run", timeout_sec=1)
+    log = tmp_path / "smoke.log"
+    result = runner.run_check(spec, tmp_path, log)
+    assert result.timed_out and not result.ok and not result.crashed
+    spec.timeout_is_pass = True
+    assert runner.run_check(spec, tmp_path, log).ok
+    spec.parser = "tsc"
+    assert not runner.run_check(spec, tmp_path, log).ok
+
+
+def test_run_check_log_forbid(tmp_path: Path) -> None:
+    spec = CheckSpec("smoke", command("print('bad')"), pass_if=PassIf(log_forbid=["bad"]))
+    result = runner.run_check(spec, tmp_path, tmp_path / "smoke.log")
+    assert not result.ok and result.forbidden_hits == ["bad"]

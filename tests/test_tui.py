@@ -24,7 +24,8 @@ from textual.style import Style
 from textual.widgets import DataTable
 
 from orch import cli, ops
-from orch.config import BuildSpec, Config, ConfigError, Limits, Profile, Project, Routing, ServerConfig, load_config
+from orch.config import (BuildSpec, CheckSpec, Config, ConfigError, Limits, Profile, Project, Routing, ServerConfig,
+                         load_config)
 from orch.quota import block_worker, clear_worker
 from orch.server_state import ServerState, remove_state, write_state
 from orch.states import State
@@ -139,7 +140,7 @@ def test_heartbeat() -> None:
 @pytest.mark.parametrize(("states", "symbol", "style"), [
     (["draft"], "○", "grey50"), (["awaiting_human", "awaiting_review"], "◆", "bold yellow"),
     (["preparing"], "⡀", "green"), (["coding"], "⣄", "green"), (["auto_review"], "⣿", "green"),
-    (["building"], "⣦", "green"), (["testing"], "⣷", "green"), (["fixing"], "⣄", "orange"),
+    (["building"], "⣦", "green"), (["testing", "checking"], "⣷", "green"), (["fixing"], "⣄", "orange"),
     (["queued", "changes_requested", "review_passed"], "◐", "blue"), (["failed"], "✕", "red"),
     (["merged"], "✓", "dim green"), (["abandoned"], "–", "dim grey50"),
     (["approved"], "◇", "cyan"),
@@ -155,8 +156,8 @@ def test_lights(states: list[str], symbol: str, style: str) -> None:
 
 
 def test_spinner_and_dead_driver() -> None:
-    phases = {"preparing": "⡀⢀", "coding": "⣄⣠", "building": "⣦⣴", "testing": "⣷⣾", "fixing": "⣄⣠",
-              "auto_review": "⣿⣿"}
+    phases = {"preparing": "⡀⢀", "coding": "⣄⣠", "building": "⣦⣴", "testing": "⣷⣾", "checking": "⣷⣾",
+              "fixing": "⣄⣠", "auto_review": "⣿⣿"}
     for state, frames in phases.items():
         task = {"state": state}
         assert "".join(light(task, frame)[0] for frame in range(4)) == frames * 2
@@ -211,15 +212,26 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
     task = {"project": "demo", "state": "testing", "round": 2}
     detail = {"meta": {"round": 2}, "events": [
         {"type": "state", "round": number, "to": "fixing"} for number in (1, 2, 2)]}
-    bright, dim = overview_phases(config, task, detail)
-    assert "round 2 · fix 2/4" in bright.plain and "build – ── test ● ── review ○" in bright.plain
-    assert bright.plain == dim.plain and not bright.is_same(dim)
-    config.project("demo").build = BuildSpec("build")
+    for state in ("building", "testing", "checking"):
+        task["state"] = state
+        bright, dim = overview_phases(config, task, detail)
+        assert bright.plain == f" {state} · round 2 · fix 2/4\nprepare ✓ ── code ✓ ── check ● ── review ○"
+        assert bright.plain == dim.plain and not bright.is_same(dim)
+    task["state"] = "coding"
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── check – ── review ○")
+    project = config.project("demo")
+    project.checks = [CheckSpec("lint", "lint")]
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── check ○ ── review ○")
+    project.validation = "agent+verify"
+    assert overview_phases(config, task, detail)[0].plain.endswith("code ● ── verify ○ ── review ○")
+    project.validation = "auto"
+    project.checks = None
+    project.build = BuildSpec("build")
     for state in ("auto_review", "awaiting_review", "review_passed", "awaiting_human", "approved"):
         task["state"] = state
         phases = overview_phases(config, task, detail)[0]
         marker = "●" if state in {"auto_review", "awaiting_review"} else "✓"
-        assert phases.plain.endswith(f"build ✓ ── test ✓ ── review {marker}")
+        assert phases.plain.endswith(f"check ✓ ── review {marker}")
     for state in ("merged", "failed", "draft"):
         task["state"] = state
         assert "\n" not in overview_phases(config, task, detail)[0].plain
@@ -274,9 +286,9 @@ def test_overview_from_persisted_events(config: Config) -> None:
     task_spec.depends_on = ["T-1"]
     record = backend.store.create(task_spec, "deep")
     record.update(round=2, tokens_billable=100, budget_base=70)
-    record.events.append("build", round=1, ok=False)
-    record.events.append("build", round=2, ok=True)
-    record.events.append("test", round=2, name="suite", ok=False)
+    record.events.append("check", name="build", round=1, ok=False)
+    record.events.append("check", name="build", round=2, ok=True)
+    record.events.append("check", round=2, name="suite", ok=False)
     record.events.append("audit", round=2, violations=[], changed=["app.py"])
     record.events.append("review", round=2, verdict="pass")
     record.events.append("error", round=2, message="failure", hint="retry")
@@ -285,7 +297,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     assert "main (project default)" in summary
     record.update(base_branch="topic/recorded")
     assert "→ topic/recorded\n" in overview(config, task, backend.task_detail("T-4"), [task])
-    for field in ("100 total · 30 /", "Build   passed", "suite failed", "failure · retry", "app.py",
+    for field in ("100 total · 30 /", "Checks   build passed, suite failed", "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary
 
@@ -321,7 +333,7 @@ def test_live_backend_and_http_boundary(config: Config, monkeypatch: pytest.Monk
             assert backend.task_detail("T-1")["meta"]["title"] == "Live"
             assert backend.list_tasks()[0]["id"] == "T-1"
             record = backend.store.load("T-1")
-            record.events.append("codex", round=1, session="session-live", profile="quick")
+            record.events.append("agent_turn", round=1, session="session-live", profile="quick")
             assert backend.slots()["projects"]["demo"]["waiting"] == 1
             assert backend.task_sessions("T-1")[0]["session"] == "session-live"
             with pytest.raises(api.APIError) as exc:
@@ -506,7 +518,7 @@ def test_separate_merge_dialog(config: Config, monkeypatch: pytest.MonkeyPatch) 
 
 def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("textual")
-    from textual.widgets import Checkbox, Input, Select, SelectionList, Static
+    from textual.widgets import Button, Checkbox, Input, Select, SelectionList, Static
     from orch.tui.app import OrchApp
 
     path = spec(config, "T-7", "Submit me")
@@ -533,7 +545,10 @@ def test_submit_abort_groups_and_poll_error(config: Config, monkeypatch: pytest.
             await until(lambda: "topic/spec" in str(error.content))
             await pilot.pause()
             base.value = "topic/tui"
-            await pilot.click("#confirm")
+            confirm = app.screen.query_one("#confirm", Button)
+            # Textual ignores a second click while the first press animation is active.
+            await until(lambda: not confirm.disabled and not confirm.has_class("-active"))
+            assert await pilot.click(confirm)
             await pilot.pause()
             await until(lambda: app.task is not None and app.task["profile"] == "deep")
             assert app.backend.store.load("T-7").meta["base_branch"] == "topic/tui"
@@ -593,22 +608,24 @@ def test_diff_files_and_hunk_styles() -> None:
 def test_event_projections() -> None:
     events = [
         {"type": "state", "round": 1, "to": "coding", "ts": "2026-11-10T07:00:00Z"},
-        {"type": "codex_event", "kind": "command", "cmd": "git status", "exit": 0},
-        {"type": "codex_event", "kind": "file_change", "paths": ["a.py", "b.py"]},
-        {"type": "codex_event", "kind": "error", "msg": "stream interrupted"},
+        {"type": "agent_event", "kind": "command", "cmd": "git status", "exit": 0},
+        {"type": "agent_event", "kind": "file_change", "paths": ["a.py", "b.py"]},
+        {"type": "agent_event", "kind": "error", "msg": "stream interrupted"},
         {"type": "state", "round": 1, "to": "building", "ts": "2026-11-10T07:00:10Z"},
-        {"type": "build", "round": 1, "ok": False, "duration_s": 5},
-        {"type": "test", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
+        {"type": "check", "name": "build", "round": 1, "ok": False, "duration_s": 5},
+        {"type": "check", "round": 2, "name": "unit", "ok": True, "ts": "2026-11-10T07:00:20Z"},
     ]
     state, building, build, test = timeline_rows(events, 40)
     # Bars scale against working time (here the 10 s coding stretch), not the whole span.
     assert state.duration == 10 and state.blocks == 40 and state.style == "green"
     assert building.blocks == 0 and build.blocks == 20 and build.style == "red"
-    assert test.round == 2
+    assert build.label == "check build failed"
+    assert test.round == 2 and test.label == "check unit passed"
     feed = "\n".join(log_rows(events, "Finished"))
-    for text in ["git status (exit 0)", "a.py, b.py", "stream interrupted", "build  failed", "unit passed", "Finished"]:
+    for text in ["git status (exit 0)", "a.py, b.py", "stream interrupted", "check  build failed",
+                 "check  unit passed", "Finished"]:
         assert text in feed
-    assert [n for n, _ in filtered_events(events, {"build", "test"})] == [6, 7]
+    assert [n for n, _ in filtered_events(events, {"check"})] == [6, 7]
     assert filtered_events(events, set()) == []
 
 
@@ -801,8 +818,8 @@ def test_detail_pages_and_gantt(config: Config) -> None:
     note = notes / "A.md"
     note.write_text("Handoff text", encoding="utf-8")
     record.events.append("handoff", path=str(note))
-    record.events.append("build", round=1, ok=False, duration_s=4)
-    record.events.append("codex_event", round=1, kind="command", cmd="dir", exit=0)
+    record.events.append("check", name="build", round=1, ok=False, duration_s=4)
+    record.events.append("agent_event", round=1, kind="command", cmd="dir", exit=0)
     patch = record.dir / "approved.patch"
     patch.write_text(PATCH, encoding="utf-8")
     record.update(patch=str(patch))
@@ -838,7 +855,7 @@ def test_detail_pages_and_gantt(config: Config) -> None:
             await until(lambda: table.row_count == 4)
             await pilot.press("t")
             choices = app.screen.query_one(SelectionList)
-            choices.deselect_all().select("build")
+            choices.deselect_all().select("check")
             await pilot.click("#confirm")
             assert table.row_count == 1 and table.get_row_at(0)[0] == "3"
             table.focus()
@@ -885,7 +902,7 @@ def test_server_live_log_and_task_row(config: Config, live_server: data.ServerBa
             app.query_one("#pages", Tabs).active = "page-log"
             await until(lambda: not app.live_refresh_pending and app.loading_detail is None)
             record.update(round=2, state="coding")
-            record.events.append("codex_event", round=2, kind="command", cmd="live command", exit=0)
+            record.events.append("agent_event", round=2, kind="command", cmd="live command", exit=0)
             body = app.query_one("#page-text", Static)
             await until(lambda: "live command" in str(body.content))
             row = app.query_one("#tasks", DataTable).get_row("A")
@@ -971,17 +988,17 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             record = store.create(parse_task(spec(config, "A", "Running task")), "quick")
             record.update(state="coding", round=4)
             for number in range(1, 4):
-                record.events.append("codex", round=number, session="session1-original", profile="quick")
+                record.events.append("agent_turn", round=number, session="session1-original", profile="quick")
             record.events.append("state", round=3, restart=True)
-            record.events.append("codex", round=4, session="session2-restarted", profile="deep")
-            record.events.append("codex_event", round=4, kind="command", cmd=activity)
+            record.events.append("agent_turn", round=4, session="session2-restarted", profile="deep")
+            record.events.append("agent_event", round=4, kind="command", cmd=activity)
             rows.append({"task": "A", "state": "coding", "project": "demo", "round": 4, "model": "gpt-model",
                          "effort": "high", "session": "session2-restarted", "elapsed_s": 500, "tokens_cycle": 150,
                          "budget": 100, "children": [{"pid": 4120, "name": "codex.exe", "rss_mb": 63.5}],
                          "worker": {"pid": 4120, "role": "worker", "elapsed_s": 65, "rss_mb": 63.5,
                                     "tree": [{"pid": 4188, "ppid": 4120, "name": "node", "rss_mb": 4},
                                              {"pid": 5090, "ppid": 4188, "name": "rg", "rss_mb": 2}]},
-                         "last_activity": {"ts": None, "type": "codex_event", "kind": "command", "summary": activity}})
+                         "last_activity": {"ts": None, "type": "agent_event", "kind": "command", "summary": activity}})
             app.refresh_data()
             await until(lambda: table.row_count == 1)
             assert str(badge.label) == "Agents 1/2" and table.has_focus
@@ -1133,7 +1150,7 @@ def test_log_scroll_and_event_cursor(config: Config, monkeypatch: pytest.MonkeyP
     store = TaskStore(config.server.data_dir)
     record = store.create(parse_task(spec(config, "A", "Long log")), "quick")
     for i in range(50):
-        record.events.append("codex_event", kind="command", cmd=f"command {i}")
+        record.events.append("agent_event", kind="command", cmd=f"command {i}")
     cursors: list[int] = []
     fetch = data.LocalBackend.task_events
 
@@ -1154,7 +1171,7 @@ def test_log_scroll_and_event_cursor(config: Config, monkeypatch: pytest.MonkeyP
             for follow in (False, True):
                 scroll.scroll_to(y=scroll.max_scroll_y if follow else 5, animate=False, immediate=True)
                 command = f"follow={follow}"
-                record.events.append("codex_event", kind="command", cmd=command)
+                record.events.append("agent_event", kind="command", cmd=command)
                 app.refresh_data()
                 await until(lambda cmd=command: cmd in str(body.content))
                 # Following happens on the next layout refresh; under full-suite load one

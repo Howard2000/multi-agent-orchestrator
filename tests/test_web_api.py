@@ -28,6 +28,7 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import api, server
+from orch.web.sse import EventStream, decode_token, encode_token
 
 
 @pytest.fixture
@@ -137,6 +138,69 @@ def test_detail_events_and_files(config: Config) -> None:
     record.round_path(2, "log").write_bytes(b"a" * (api.FILE_LIMIT + 1))
     truncated = api.task_file(store, record.id, "rounds", "r2.log")
     assert truncated == "a" * api.FILE_LIMIT + api.TRUNCATED
+
+
+def test_check_activity_and_filters(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(round=2)
+    expected = []
+    for raw, check, summary in [
+        ({"type": "build", "errors": [], "exit": 1},
+         {"type": "check", "name": "build", "issues": [], "exit": 1}, "build failed"),
+        ({"type": "test", "name": "unit", "ok": False, "timed_out": True},
+         {"type": "check", "name": "unit", "ok": False, "timed_out": True}, "unit failed (timed out)"),
+        ({"type": "check", "name": "lint", "ok": True},
+         {"type": "check", "name": "lint", "ok": True}, "lint passed"),
+    ]:
+        with record.events.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**raw, "round": 2}) + "\n")
+        expected.append({**check, "round": 2})
+        assert api._last_activity(record) == {"ts": None, "type": "check", "kind": None, "summary": summary}
+    for name in ("build", "test", "check"):
+        assert api.task_events(store, record.id, types={name}) == {"events": expected, "next": 4}
+
+
+def test_checking_is_running(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(state="checking", round=1, session="s1")
+    session, = api.task_sessions(store, record.id)
+    assert session["session"] == "s1" and session["running"]
+    task, = api.list_tasks(config, store)
+    assert task["driver_dead"] and "stalled" in task["alerts"]
+
+
+@pytest.mark.parametrize("turn_type,activity_type", [("codex", "codex_event"), ("agent_turn", "agent_event")])
+def test_worker_log_projections(config: Config, turn_type: str, activity_type: str) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(round=1)
+    turn = {"type": "agent_turn", "round": 1, "session": "s1", "tokens_in": 11, "tokens_out": 3}
+    activity = {"type": "agent_event", "round": 1, "kind": "command", "cmd": "git status"}
+    path = record.events.path
+    path.write_text(json.dumps({**turn, "type": turn_type}) + "\ninvalid\n[]\n"
+                    + json.dumps({**activity, "type": activity_type}) + "\n", encoding="utf-8")
+
+    assert api.task_events(store, record.id) == {"events": [turn, activity], "next": 4}
+    for name in ("codex", "agent_turn"):
+        assert api.task_events(store, record.id, types={name}) == {"events": [turn], "next": 4}
+    assert api.task_sessions(store, record.id) == [
+        {"session": "s1", "rounds": [1], "first_ts": None, "last_ts": None, "profiles": [],
+         "restarted": False, "running": False, "path": None},
+    ]
+    assert api._last_activity(record) == {"ts": None, "type": "agent_event", "kind": "command",
+                                          "summary": "$ git status"}
+    with api._turn_lock:
+        assert api._read_turns(path) == [{"round": 1, "tokens": 14, "duration_s": None, "ok": None}]
+
+    stream = EventStream(store.tasks_dir, since=encode_token({record.id: 0}))
+    first, last = stream.poll()
+    assert first[1] == {"task": record.id, "line": 1, "event": turn}
+    assert last[1] == {"task": record.id, "line": 4, "event": activity}
+    assert decode_token(first[0]) == {record.id: 1}
+    assert decode_token(last[0]) == {record.id: 4}
+    assert list(EventStream(store.tasks_dir, since=first[0]).poll()) == [last]
 
 
 @pytest.mark.parametrize("name", ["..", ".", "../meta.json", "a/b", "a\\b", "C:foo", "bad name"])
@@ -281,7 +345,7 @@ def test_agent_turn_history(config: Config, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(api.psutil, "Process", denied)
     path = record.events.path
     for round_number in range(1, 26):
-        record.events.append("codex", round=round_number, tokens_in=100 + round_number,
+        record.events.append("agent_turn", round=round_number, tokens_in=100 + round_number,
                              tokens_cached_in=40, tokens_out=5, duration_s=12, ok=True)
     with path.open("ab") as output:
         output.write(b'bad\n[]\n{"type":"build","round":25}\n')
@@ -292,19 +356,19 @@ def test_agent_turn_history(config: Config, monkeypatch: pytest.MonkeyPatch) -> 
 
     assert turns() == [{"round": number, "tokens": 65 + number, "duration_s": 12.0, "ok": True}
                        for number in range(6, 26)]
-    record.events.append("codex", round=26, tokens_in="bad", tokens_cached_in=True, tokens_out=14, ok=False)
+    record.events.append("agent_turn", round=26, tokens_in="bad", tokens_cached_in=True, tokens_out=14, ok=False)
     assert turns()[-1] == {"round": 26, "tokens": 14, "duration_s": None, "ok": False}
     with path.open("ab") as output:
-        output.write(b'{"type":"codex","round":27}')
+        output.write(b'{"type":"agent_turn","round":27}')
     assert turns()[-1]["round"] == 26
     with path.open("ab") as output:
         output.write(b"\n")
     assert [turn["round"] for turn in turns()] == list(range(8, 28))
 
-    path.write_bytes(b'{"type":"codex","round":1}\n')
+    path.write_bytes(b'{"type":"agent_turn","round":1}\n')
     assert turns() == [{"round": 1, "tokens": 0, "duration_s": None, "ok": None}]
     replacement = path.with_suffix(".new")
-    replacement.write_bytes(b'{"type":"codex","round":2,"duration_s":3.5}\n')
+    replacement.write_bytes(b'{"type":"agent_turn","round":2,"duration_s":3.5}\n')
     replacement.replace(path)
     assert turns() == [{"round": 2, "tokens": 0, "duration_s": 3.5, "ok": None}]
 
@@ -344,12 +408,12 @@ def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.Mon
         "    child.terminate()\n"
         "    child.wait()\n"
     )
-    record.events.append("codex_event", round=3, kind="command", cmd="outside tail")
+    record.events.append("agent_event", round=3, kind="command", cmd="outside tail")
     with record.events.path.open("ab") as stream:
         stream.write(b" " * (8 * 1024 * 1024) + b"\n")
-    record.events.append("codex_event", round=3, kind="command", cmd="earlier command")
-    newest = record.events.append("codex_event", round=3, kind="command", cmd="latest\ncommand")
-    record.events.append("codex_event", round=2, kind="command", cmd="different round")
+    record.events.append("agent_event", round=3, kind="command", cmd="earlier command")
+    newest = record.events.append("agent_event", round=3, kind="command", cmd="latest\ncommand")
+    record.events.append("agent_event", round=2, kind="command", cmd="different round")
     record.events.append("review", round=3, verdict="pass")
     path = record.events.path
     size = path.stat().st_size
@@ -385,7 +449,7 @@ def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.Mon
                 "demo", "Example", "default", "example-model", "high")
             assert (agent["round"], agent["session"], agent["validation_mode"]) == (3, "session-id", "agent+verify")
             assert (agent["tokens_billable"], agent["tokens_cycle"], agent["budget"]) == (90, 70, 80)
-            assert agent["last_activity"] == {"ts": newest["ts"], "type": "codex_event", "kind": "command",
+            assert agent["last_activity"] == {"ts": newest["ts"], "type": "agent_event", "kind": "command",
                                               "summary": "$ latest command"}  # same form as the Log page
             assert reads == [(size - 65536, 65536)]
             running = agent["worker"]
@@ -397,7 +461,7 @@ def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.Mon
             assert node["ppid"] == psutil.Process(grandchild).ppid()
             assert node["ppid"] in tree.keys() | {child.pid} and node["name"] and node["rss_mb"] > 0
             record.update(profile="missing", children=[dict(tracked, created=tracked["created"] - 10)])
-            record.events.append("build", round=3, ok=False, exit=1)
+            record.events.append("check", name="build", round=3, ok=False, exit=1)
             stale, = api.list_agents(config, store)
             assert stale["worker"] is None and stale["model"] is None and stale["effort"] is None
             assert stale["last_activity"]["summary"] == "build failed"
@@ -423,25 +487,25 @@ def test_task_sessions(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     record = create_task(store)
     assert api.task_sessions(store, record.id) == []
     monkeypatch.setattr("orch.events.now_iso", lambda: "2026-11-24T00:00:00+00:00")
-    first = record.events.append("codex", round=1, session="first", profile="quick")
-    record.events.append("codex", round=2, session="first", profile="quick")
+    first = record.events.append("agent_turn", round=1, session="first", profile="quick")
+    record.events.append("agent_turn", round=2, session="first", profile="quick")
     record.events.append("state", round=2, reopened=True)
     monkeypatch.setattr("orch.events.now_iso", lambda: "2026-11-25T00:00:00+00:00")
-    third = record.events.append("codex", round=3, session="first", profile="deep")
-    record.events.append("codex", round=3, session="first", profile="deep")
+    third = record.events.append("agent_turn", round=3, session="first", profile="deep")
+    record.events.append("agent_turn", round=3, session="first", profile="deep")
     original = {"session": "first", "rounds": [1, 2, 3], "first_ts": first["ts"], "last_ts": third["ts"],
                 "profiles": ["quick", "deep"], "restarted": False, "running": False, "path": None}
     assert api.task_sessions(store, record.id) == [original]
     record.events.append("state", round=3, restart=True)
-    record.events.append("codex", round=4, session=None, profile="quick")
-    restarted = record.events.append("codex", round=5, session="second", profile="quick")
+    record.events.append("agent_turn", round=4, session=None, profile="quick")
+    restarted = record.events.append("agent_turn", round=5, session="second", profile="quick")
     assert api.task_sessions(store, record.id) == [original, {
         "session": "second", "rounds": [5], "first_ts": restarted["ts"], "last_ts": restarted["ts"],
         "profiles": ["quick"], "restarted": True, "running": False, "path": None}]
 
 
 def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
-    # Real run: the first turn's `codex` event is written only when the turn ends, so the
+    # Real run: the first turn's `agent_turn` event is written only when the turn ends, so the
     # Overview said "No sessions recorded" while the worker was mid-turn.
     store = TaskStore(config.server.data_dir)
     record = create_task(store)
@@ -449,7 +513,7 @@ def test_task_sessions_include_the_turn_still_running(config: Config) -> None:
     assert api.task_sessions(store, record.id) == [{
         "session": "live-session", "rounds": [1], "first_ts": None, "last_ts": None,
         "profiles": ["default"], "restarted": False, "running": True, "path": None}]
-    record.events.append("codex", round=1, session="live-session", profile="default")
+    record.events.append("agent_turn", round=1, session="live-session", profile="default")
     record.update(state=State.AWAITING_REVIEW.value)
     assert [s["running"] for s in api.task_sessions(store, record.id)] == [False]
 
@@ -478,9 +542,9 @@ def test_task_sessions_rollout_path(config: Config, tmp_path: Path, monkeypatch:
     start = datetime(2026, 12, 15, 10, 2, 11).astimezone()
     monkeypatch.setattr("orch.events.now_iso", lambda: "invalid timestamp")
     worker = {"worker": event_worker} if event_worker else {}
-    record.events.append("codex", round=1, session="session-id", profile=profile, **worker)
+    record.events.append("agent_turn", round=1, session="session-id", profile=profile, **worker)
     monkeypatch.setattr("orch.events.now_iso", start.isoformat)
-    record.events.append("codex", round=2, session="session-id", profile="default")
+    record.events.append("agent_turn", round=2, session="session-id", profile="default")
     assert api.task_sessions(store, record.id, config)[0]["path"] is None
     paths = {name: rollout_file(tmp_path / name, "session-id", start) for name in ("codex", "alternate")}
     assert api.task_sessions(store, record.id, config)[0]["path"] == (str(paths[expected_worker]) if expected_worker else None)
@@ -498,7 +562,7 @@ def test_task_sessions_running_rollout_path(config: Config, tmp_path: Path) -> N
 
 
 def test_activity_summary_shows_the_command_not_its_powershell_launcher() -> None:
-    event = {"type": "codex_event", "kind": "command",
+    event = {"type": "agent_event", "kind": "command",
              "cmd": r'"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n \"x\" src"'}
     assert api._activity_summary(event) == '$ rg -n "x" src'
 
@@ -507,7 +571,7 @@ def test_agents_slots_and_sessions_routes(config: Config, tmp_path: Path) -> Non
     store = TaskStore(config.server.data_dir)
     record = create_task(store)
     record.transition(State.QUEUED)
-    record.events.append("codex", round=1, session="session-id", profile="default")
+    record.events.append("agent_turn", round=1, session="session-id", profile="default")
     config.profiles["default"] = Profile("default", "fake", "low")
     config.workers["codex"] = CodexConfig(Path("codex"), [], home=tmp_path)
     path = rollout_file(tmp_path, "session-id", datetime.now())

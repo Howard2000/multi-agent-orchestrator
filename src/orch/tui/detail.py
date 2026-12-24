@@ -112,7 +112,7 @@ class TaskPages(Vertical):
     def on_mount(self) -> None:
         self.strip = self.query_one("#overview-strip", Static)
         # Explicit widths: auto-width columns keep their header's width, truncating
-        # "codex_event" to "code" and summaries to eight characters.
+        # "agent_event" to "agen" and summaries to eight characters.
         table = self.query_one("#events", DataTable)
         for name, width in (("Line", 5), ("Time", 8), ("Type", 11), ("Round", 5), ("Summary", 100)):
             table.add_column(name, width=width)

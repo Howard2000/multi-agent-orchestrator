@@ -20,12 +20,12 @@ def write_task_note(config: Config, record: TaskRecord, *, diffstat: str) -> Pat
     events = record.events.read()
     approval: dict[str, Any] = next((e for e in reversed(events)
                                     if e.get("type") == "human" and e.get("action") in {"approve", "mark_merged"}), {})
-    codex = [e for e in events if e.get("type") == "codex"]
-    tokens_in = sum(e.get("tokens_in", 0) for e in codex)
-    tokens_out = sum(e.get("tokens_out", 0) for e in codex)
+    turns = [e for e in events if e.get("type") == "agent_turn"]
+    tokens_in = sum(e.get("tokens_in", 0) for e in turns)
+    tokens_out = sum(e.get("tokens_out", 0) for e in turns)
     fix_rounds = sum(e.get("type") == "state" and e.get("to") == "fixing" for e in events)
     profile = record.meta.get("profile", "unknown")
-    model = codex[-1].get("model") if codex else None
+    model = turns[-1].get("model") if turns else None
     if model is None and profile in config.profiles:
         model = config.profiles[profile].model
     lines = [f"# {record.id}: {spec.title}", "",

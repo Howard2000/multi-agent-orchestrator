@@ -8,21 +8,22 @@ import os
 from pathlib import Path, PureWindowsPath
 import threading
 import time
+from urllib.parse import quote
 
 import psutil
 
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, get_worker
-from orch.config import CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
+from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import fix_prompt, initial_prompt, review_prompt
 from orch.quota import block_worker, clear_worker, worker_block
-from orch.runner import TestResult, expand, format_issues, log_tail, run_build, run_test, split_command
+from orch.runner import CheckResult, check_groups, expand, format_issues, log_tail, run_check, split_command
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
-from orch.taskspec import TaskSpec, parse_task
+from orch.taskspec import TaskSpec, TaskSpecError, parse_task
 from orch.worktree import (
     ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, create_worktree, diff, in_place, merge_dir,
     open_worktree, snapshot, verify_base_branch, verify_branch_name,
@@ -45,10 +46,7 @@ def resolve_validation_mode(config: Config, project: Project, worker: str) -> st
         return project.validation
     report = load_capabilities(config, project.name)
     if report is not None and report.get("worker") == worker:
-        capabilities = report["capabilities"]
-        if capabilities.get("sandbox_build") is True and (
-            not project.tests or capabilities.get("sandbox_tests") is True
-        ):
+        if project.supports_sandbox_validation(report["capabilities"]):
             return "agent+verify"
     return "orchestrator"
 
@@ -67,12 +65,31 @@ def _exception(record: TaskRecord, exc: Exception, **state_fields: object) -> No
         record.transition(State.FAILED, reason=str(exc), **state_fields)
 
 
+def _acceptance_checks(spec: TaskSpec) -> Iterator[str]:
+    for item in spec.acceptance:
+        if isinstance(item, str) and item.startswith("check: "):
+            name = item.removeprefix("check: ")
+        elif isinstance(item, dict) and item.keys() == {"check"}:
+            name = item["check"]
+        else:
+            continue
+        if isinstance(name, str) and CHECK_NAME.fullmatch(name):
+            yield name
+
+
 def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
                profile: str | None = None, *, foreground: bool = False,
                base_branch: str | None = None) -> TaskRecord:
     """Create and queue a task without running a worker."""
     spec = spec_path if isinstance(spec_path, TaskSpec) else parse_task(spec_path)
     project = config.project(spec.project)
+    configured = [check.name for check in project.check_list()]
+    for name in _acceptance_checks(spec):
+        if name not in configured:
+            raise TaskSpecError(
+                f"{spec.source or spec.id}: unknown acceptance check {name!r} for {project.name}; "
+                f"configured checks: {', '.join(configured) or '(none)'}"
+            )
     selected = resolve_profile(config, spec.tags, profile or spec.profile)
     base = base_branch if base_branch is not None else spec.base_branch or project.base_branch
     branch = project.task_branch(spec.id, base) if project.isolation == "worktree" else base
@@ -130,6 +147,17 @@ def run_task(config: Config, spec_path: Path, store: TaskStore,
     return drive_task(config, start_task(config, spec_path, store, opts.profile, foreground=True), opts)
 
 
+def _check_feedback(result: CheckResult) -> str:
+    if result.errors:
+        return format_issues(result.errors[:20])
+    summary = (f"{result.name}: exit={result.exit_code}, timed_out={result.timed_out}, "
+               f"crashed={result.crashed}, forbidden_hits={result.forbidden_hits}")
+    stderr = result.log_path.with_name(result.log_path.name + ".stderr")
+    parts = [summary, format_issues(result.new_warnings[:20]),
+             log_tail(stderr) if stderr.exists() else "", log_tail(result.log_path)]
+    return "\n\n".join(part.rstrip() for part in parts if part.strip())
+
+
 class _TaskDriver:
     """Per-cycle execution state and stage methods for drive_task."""
 
@@ -159,6 +187,8 @@ class _TaskDriver:
         )
         self.spec: TaskSpec
         self.project: Project
+        self.checks: list[CheckSpec]
+        self.exclusive: bool
         self.profile: Profile
         self.worker: Worker
 
@@ -276,7 +306,7 @@ class _TaskDriver:
             ):
                 self.self_validation_runs += 1
         if kind in {"command", "file_change", "error"}:
-            self.record.events.append("codex_event", round=self.record.round, **event)
+            self.record.events.append("agent_event", round=self.record.round, **event)
 
     def _run_worker_turn(self, turn_prompt: str, cwd: Path) -> WorkerTurn:
         self.self_validation_runs = 0
@@ -294,7 +324,7 @@ class _TaskDriver:
             - turn.tokens_cached_in + turn.tokens_out,
         )
         self.record.events.append(
-            "codex", round=self.round, session=self.record.meta["session"],
+            "agent_turn", round=self.round, session=self.record.meta["session"],
             profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
@@ -307,19 +337,6 @@ class _TaskDriver:
         if turn.aborted:
             self.abort.set()
         return turn
-
-    def _validate_tests(self, worktree: Path) -> list[TestResult]:
-        results = []
-        for test in self.project.tests:
-            if self.abort.is_set():
-                break
-            with self._track_child(test.name) as on_spawn:
-                result = run_test(test, worktree, self.record.round_path(self.round, f"test.{test.name}.log"),
-                                  abort=self.abort, on_spawn=on_spawn)
-            results.append(result)
-            if result.aborted or not result.ok:
-                break
-        return results
 
     def _prepare_worktree(self) -> Worktree | None:
         if self.verify_only or self.restart:
@@ -366,23 +383,21 @@ class _TaskDriver:
                 f"{self.config.path}: projects.{self.project.name}.standing_rules "
                 f"({self.project.standing_rules}): {exc}"
             ) from exc
-        commands: list[tuple[str, str, str]] = []
-        if self.project.build is not None:
-            commands.append(("build", str(wt.path / self.project.build.cwd), expand(self.project.build.cmd, wt.path)))
-        commands.extend((test.name, str(wt.path / test.cwd), expand(test.cmd, wt.path))
-                        for test in self.project.tests)
+        commands = [(check.name, str(wt.path / check.cwd), expand(check.cmd, wt.path))
+                    for check in self.checks]
         if self.validation_mode == "agent+verify":
             self.validation_executables = {
                 PureWindowsPath(split_command(cmd, Path(cwd))[0]).name.casefold()
                 for _, cwd, cmd in commands
             }
         self.first_prompt = initial_prompt(
-            self.spec, self.project, standing_rules, self.validation_mode, commands, restart=self.restart,
+            self.spec, self.project, standing_rules, self.validation_mode, commands, self.exclusive,
+            restart=self.restart,
         )
         if not self.rework:
             return self.first_prompt
         comments = Path(self.record.meta["review_comments_path"]).read_text(encoding="utf-8-sig")
-        return review_prompt(comments, self.validation_mode, commands, self.project.exclusive_tests)
+        return review_prompt(comments, self.validation_mode, commands, self.exclusive)
 
     def _run_sandbox_preflight(self, wt: Worktree) -> bool:
         worker_config = self.config.workers.get(self.profile.worker)
@@ -457,12 +472,69 @@ class _TaskDriver:
         if self._cancelled():
             return False
         if not turn.ok:
-            reason = "codex_timeout" if turn.timed_out else "codex_failed"
+            reason = "worker_timeout" if turn.timed_out else "worker_failed"
             self.record.events.append("error", round=self.round, reason=reason,
-                                      message="; ".join(turn.errors) or f"Codex exited {turn.exit_code}")
+                                      message="; ".join(turn.errors) or f"{self.worker.name} exited {turn.exit_code}")
             self._transition(State.FAILED, reason=reason)
             return False
         return True
+
+    @contextmanager
+    def _check_lock(self, exclusive: bool) -> Iterator[bool]:
+        if not exclusive:
+            yield True
+            return
+        waiting_since = time.monotonic()
+        path = test_lock_path(self.config.server.data_dir, self.project.name)
+        while not (self._cancelled() or self._expired()):
+            with FileLock(path, timeout=0.05, abort=self.abort) as lock:
+                if not lock.acquired:
+                    continue
+                if self._cancelled() or self._expired():
+                    break
+                self.record.events.append(
+                    "lock", round=self.round, name=f"{self.project.name}.tests",
+                    waited_s=time.monotonic() - waiting_since,
+                )
+                yield True
+                return
+        yield False
+
+    def _run_check(self, check: CheckSpec, index: int, worktree: Path) -> CheckResult:
+        suffix = f"check.{index:02d}.{quote(check.name, safe='')}.log"
+        log = self.record.round_path(self.round, suffix)
+        with self._track_child(check.name) as on_spawn:
+            result = run_check(check, worktree, log, abort=self.abort, on_spawn=on_spawn)
+        self.record.events.append(
+            "check", round=self.round, name=result.name, ok=result.ok, exit=result.exit_code,
+            timed_out=result.timed_out, aborted=result.aborted, duration_s=result.duration_s,
+            crashed=result.crashed, forbidden_hits=result.forbidden_hits,
+            issues=[asdict(issue) for issue in result.errors[:20]], error_count=len(result.errors),
+            warning_count=len(result.warnings),
+            new_warnings=[asdict(issue) for issue in result.new_warnings[:20]],
+            log_path=str(result.log_path),
+        )
+        if result.aborted:
+            self.abort.set()
+        return result
+
+    def _validate_checks(self, worktree: Path) -> CheckResult | None:
+        self._transition(State.CHECKING)
+        index = 0
+        for group in check_groups(self.checks):
+            with self._check_lock(group[0].exclusive) as ready:
+                if not ready:
+                    return None
+                for check in group:
+                    if self._cancelled() or self._expired():
+                        return None
+                    index += 1
+                    result = self._run_check(check, index, worktree)
+                    if self._cancelled() or self._expired():
+                        return None
+                    if not result.ok:
+                        return result
+        return None
 
     def _validate_and_audit(self, wt: Worktree, before: Snapshot) -> tuple[bool, str, str]:
         result = audit(before, snapshot(wt), self.project.forbidden_paths,
@@ -477,91 +549,31 @@ class _TaskDriver:
         if self._expired():
             return True, "", ""
 
-        kind = ""
-        feedback = ""
-        validation_before = snapshot(wt) if self.project.build is not None or self.project.tests else None
-        try:
-            if self.project.build is not None:
-                self._transition(State.BUILDING)
-                if self._cancelled():
-                    return True, "", ""
-                with self._track_child("build") as on_spawn:
-                    build = run_build(self.project.build, wt.path,
-                                      self.record.round_path(self.round, "build.log"),
-                                      abort=self.abort, on_spawn=on_spawn)
-                self.record.events.append(
-                    "build", round=self.round, exit=build.exit_code, ok=build.ok,
-                    timed_out=build.timed_out, duration_s=build.duration_s,
-                    errors=[asdict(issue) for issue in build.errors[:20]],
-                    error_count=len(build.errors), warning_count=len(build.warnings),
-                    new_warnings=[asdict(issue) for issue in build.new_warnings[:20]],
-                )
-                if build.aborted:
-                    self.abort.set()
-                if self._cancelled() or self._expired():
-                    return True, "", ""
-                if not build.ok:
-                    kind = "build"
-                    feedback = format_issues(build.errors[:20]) or log_tail(build.log_path)
-            if not kind and self.project.tests:
-                self._transition(State.TESTING)
-                if self._cancelled():
-                    return True, "", ""
-                if self.project.exclusive_tests:
-                    waiting_since = time.monotonic()
-                    while True:
-                        if self._cancelled() or self._expired():
-                            return True, "", ""
-                        with FileLock(test_lock_path(self.config.server.data_dir, self.project.name),
-                                      timeout=0.05, abort=self.abort) as lock:
-                            if not lock.acquired:
-                                continue
-                            if self._cancelled() or self._expired():
-                                return True, "", ""
-                            self.record.events.append(
-                                "lock", round=self.round, name=f"{self.project.name}.tests",
-                                waited_s=time.monotonic() - waiting_since,
-                            )
-                            tests = self._validate_tests(wt.path)
-                            break
-                else:
-                    tests = self._validate_tests(wt.path)
-                for test in tests:
-                    fields = asdict(test)
-                    fields["exit"] = fields.pop("exit_code")
-                    fields["log_path"] = str(test.log_path)
-                    self.record.events.append("test", round=self.round, **fields)
-                    if test.aborted:
-                        self.abort.set()
-                if self._cancelled() or self._expired():
-                    return True, "", ""
-                failed = [test for test in tests if not test.ok]
-                if failed:
-                    kind = "test"
-                    feedback = "\n".join(
-                        f"{test.name}: exit={test.exit_code}, timed_out={test.timed_out}, "
-                        f"crashed={test.crashed}, forbidden_hits={test.forbidden_hits}"
-                        for test in failed
-                    ) + "\n\n" + log_tail(failed[0].log_path)
-        finally:
-            if validation_before is not None:
-                validation_after = snapshot(wt)
-                missing = object()
-                # M1: once classified, outputs stay ignored even if the worker edits them.
-                self.validation_outputs.update(
-                    path for path in validation_before.files.keys() | validation_after.files.keys()
-                    if validation_before.files.get(path, missing)
-                    != validation_after.files.get(path, missing)
-                )
-                self.record.update(validation_outputs=sorted(self.validation_outputs))
-        if self._cancelled():
-            return True, "", ""
-        if not kind:
+        if not self.checks:
             self._review_ready()
             return True, "", ""
-        return False, kind, feedback
 
-    def _handle_validation_failure(self, kind: str, feedback: str, fix_rounds: int) -> tuple[int, str] | None:
+        validation_before = snapshot(wt)
+        try:
+            failure = self._validate_checks(wt.path)
+        finally:
+            validation_after = snapshot(wt)
+            missing = object()
+            # M1: once classified, outputs stay ignored even if the worker edits them.
+            self.validation_outputs.update(
+                path for path in validation_before.files.keys() | validation_after.files.keys()
+                if validation_before.files.get(path, missing)
+                != validation_after.files.get(path, missing)
+            )
+            self.record.update(validation_outputs=sorted(self.validation_outputs))
+        if self.record.state in TERMINAL or self._cancelled():
+            return True, "", ""
+        if failure is None:
+            self._review_ready()
+            return True, "", ""
+        return False, failure.name, _check_feedback(failure)
+
+    def _handle_validation_failure(self, name: str, feedback: str, fix_rounds: int) -> tuple[int, str] | None:
         if self._over_budget():
             self._transition(State.FAILED, reason="token_budget")
             return None
@@ -580,13 +592,13 @@ class _TaskDriver:
                 switched = old_worker != self.profile.worker
                 if switched:
                     self.record.update(session=None)
-                    self.record.events.append("codex_event", round=self.round, kind="worker_switch",
+                    self.record.events.append("agent_event", round=self.round, kind="worker_switch",
                                               **{"from": old_worker, "to": self.profile.worker})
                 self.record.update(profile=self.profile.name)
-                self.record.events.append("codex_event", round=self.round, kind="escalate",
+                self.record.events.append("agent_event", round=self.round, kind="escalate",
                                           **{"from": old, "to": self.profile.name})
         self._transition(State.FIXING)
-        prompt = fix_prompt(kind, feedback, self.round, self.validation_mode, self.project.exclusive_tests)
+        prompt = fix_prompt(name, feedback, self.round, self.validation_mode, self.exclusive)
         if switched:
             prompt = self.first_prompt + "\n\n## Previous attempt\n\n" + prompt
         self.verify_only = False
@@ -597,6 +609,8 @@ class _TaskDriver:
         try:
             self.spec = self.record.spec()
             self.project = self.config.project(self.spec.project)
+            self.checks = self.project.check_list()
+            self.exclusive = any(check.exclusive for check in self.checks)
             self.profile = self.config.profile(self.record.meta["profile"])
             saved_mode = self.record.meta.get("validation_mode") if self.rework or self.resume_mode else None
             self.validation_mode = saved_mode or resolve_validation_mode(
@@ -641,10 +655,10 @@ class _TaskDriver:
                     before = Snapshot(wt.base_commit, {})
                 elif not self._execute_worker_turn_with_retries(wt, prompt):
                     return self.record
-                done, kind, feedback = self._validate_and_audit(wt, before)
+                done, name, feedback = self._validate_and_audit(wt, before)
                 if done:
                     return self.record
-                next_step = self._handle_validation_failure(kind, feedback, fix_rounds)
+                next_step = self._handle_validation_failure(name, feedback, fix_rounds)
                 if next_step is None:
                     return self.record
                 fix_rounds, prompt = next_step
@@ -684,6 +698,7 @@ def drive_task(config: Config, record: TaskRecord,
         raise StoreError(f"{record.id}: driver pid {pid} is still alive")
     return _TaskDriver(config, record, opts).run()
 
+
 def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     """Render persisted results, including tasks that failed before preparation."""
     meta = record.meta
@@ -718,23 +733,38 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     for event in events:
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
+    try:
+        acceptance = list(_acceptance_checks(record.spec()))
+    except TaskSpecError:
+        # Recovery can still report the event history when task.md is unreadable.
+        acceptance = []
+    if acceptance:
+        statuses = {
+            event.get("name"): "passed" if event.get("ok") else "failed"
+            for event in rounds.get(record.round, []) if event["type"] == "check" and "ok" in event
+        }
+        for name in acceptance:
+            lines.append(f"- Acceptance check {name}: {statuses.get(name, 'not run')}")
     for round, entries in sorted(rounds.items()):
         lines.extend(["", f"## Round {round}", ""])
         warnings = []
         for event in entries:
-            if event["type"] == "codex":
+            if event["type"] == "agent_turn":
+                worker = f" ({event['worker']})" if "worker" in event else ""
                 lines.append(
-                    f"- Codex: {event['model']} / {event['effort']}; ok={event['ok']}; "
+                    f"- Worker turn{worker}: {event['model']} / {event['effort']}; ok={event['ok']}; "
                     f"tokens in={event['tokens_in']}, cached={event['tokens_cached_in']}, "
                     f"out={event['tokens_out']}, reasoning={event['tokens_reasoning_out']}; "
                     f"duration={event['duration_s']:.2f}s"
                 )
-            elif event["type"] == "build":
-                lines.append(f"- Build: ok={event['ok']}; errors={event['error_count']}")
-            elif event["type"] == "test":
-                lines.append(f"- Test {event['name']}: ok={event['ok']}; exit={event['exit']}; "
-                             f"timed_out={event['timed_out']}; crashed={event['crashed']}; "
-                             f"forbidden_hits={event['forbidden_hits']}")
+            elif event["type"] == "check":
+                line = (f"- Check {event.get('name', '?')}: ok={event.get('ok')}; exit={event.get('exit')}; "
+                        f"timed_out={event.get('timed_out')}")
+                for key in ("error_count", "crashed", "forbidden_hits"):
+                    if key in event:
+                        label = "errors" if key == "error_count" else key
+                        line += f"; {label}={event.get(key)}"
+                lines.append(line)
             elif event["type"] == "audit":
                 if event.get("check") == "sandbox_preflight":
                     lines.append(f"- Sandbox preflight: ok={event['ok']}, "
@@ -760,7 +790,7 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
         final = final_path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         final = "(No final message.)"
-    lines.extend(["", "## Final Codex message", "", final, "", "## Diff --stat", ""])
+    lines.extend(["", "## Final worker message", "", final, "", "## Diff --stat", ""])
     try:
         if wt is None and meta.get("worktree") and meta.get("base_commit"):
             path = Path(meta["worktree"])

@@ -25,10 +25,11 @@ def make_task(
 def test_task_stats(tmp_path: Path) -> None:
     record = make_task(TaskStore(tmp_path), "T1", state="merged", tags=["core"])
     record.update(tokens_billable=999)
-    record.events.append("codex", profile="default", tokens_in=100, tokens_cached_in=40, tokens_out=20, duration_s=4.5)
-    record.events.append("codex", profile="default", tokens_in=50, tokens_cached_in=5, tokens_out=10, duration_s=8)
-    record.events.append("build", exit=1)
-    record.events.append("build", exit=0)
+    record.events.append("agent_turn", profile="default", tokens_in=100, tokens_cached_in=40,
+                         tokens_out=20, duration_s=4.5)
+    record.events.append("agent_turn", profile="default", tokens_in=50, tokens_cached_in=5, tokens_out=10, duration_s=8)
+    record.events.append("check", name="build", exit=1)
+    record.events.append("check", name="build", exit=0)
     record.events.append("review", verdict="changes_requested")
     record.events.append("review", verdict="pass")
     with record.events.path.open("a", encoding="utf-8") as stream:
@@ -54,17 +55,44 @@ def test_task_stats(tmp_path: Path) -> None:
     assert result.wall_s == 245
 
 
+def test_legacy_build_stats(tmp_path: Path) -> None:
+    legacy = make_task(TaskStore(tmp_path / "old"), "T1")
+    current = make_task(TaskStore(tmp_path / "new"), "T1")
+    with legacy.events.path.open("a", encoding="utf-8") as stream:
+        for fields in ({"exit": 1}, {"exit": 0, "timed_out": True}, {"exit": 0, "ok": False}):
+            stream.write(json.dumps({"type": "build", **fields}) + "\n")
+            current.events.append("check", name="build", **fields)
+        stream.write('{"type":"test","name":"unit","exit":1}\n')
+    current.events.append("check", name="unit", exit=1)
+    old, new = task_stats(legacy), task_stats(current)
+    assert (old.builds, old.failed_builds) == (new.builds, new.failed_builds) == (3, 2)
+
+
+def test_legacy_worker_stats(tmp_path: Path) -> None:
+    legacy = make_task(TaskStore(tmp_path / "old"), "T1")
+    current = make_task(TaskStore(tmp_path / "new"), "T1")
+    for record, turn_type, activity_type in ((legacy, "codex", "codex_event"),
+                                             (current, "agent_turn", "agent_event")):
+        record.events.path.write_text(
+            json.dumps({"type": turn_type, "profile": "deep", "tokens_in": 11, "duration_s": 2}) + "\n"
+            + json.dumps({"type": activity_type, "kind": "command"}) + "\n", encoding="utf-8",
+        )
+    result = task_stats(legacy)
+    assert result == task_stats(current)
+    assert (result.codex_turns, result.tokens_billable, result.worker_s) == (1, 11, 2)
+
+
 def test_aggregate(tmp_path: Path) -> None:
     store = TaskStore(tmp_path)
     merged = make_task(store, "T1", state="merged", tags=["ui", "core", "core"])
-    merged.events.append("codex", profile="default", tokens_in=100, duration_s=10)
+    merged.events.append("agent_turn", profile="default", tokens_in=100, duration_s=10)
     merged.events.append("review", verdict="changes_requested")
     merged.events.append("review", verdict="pass")
-    merged.events.append("build", exit=0, timed_out=True)
+    merged.events.append("check", name="build", exit=0, timed_out=True)
     merged.update(profile="deep")
     failed = make_task(store, "T2", state="failed", tags=["core"])
     failed.update(profile="deep")
-    failed.events.append("codex", profile="deep", tokens_in=30, duration_s=90)
+    failed.events.append("agent_turn", profile="deep", tokens_in=30, duration_s=90)
     failed.events.append("review", verdict="pass")
     abandoned = make_task(store, "T3", state="abandoned")
     abandoned.meta.pop("tags")
@@ -103,8 +131,8 @@ def test_aggregate(tmp_path: Path) -> None:
 
 def test_malformed_events(tmp_path: Path) -> None:
     record = make_task(TaskStore(tmp_path), "T1")
-    record.events.append("codex", tokens_in=25, tokens_out="bad", duration_s="bad")
-    record.events.append("codex", profile="deep", tokens_out=float("nan"), duration_s=float("inf"))
+    record.events.append("agent_turn", tokens_in=25, tokens_out="bad", duration_s="bad")
+    record.events.append("agent_turn", profile="deep", tokens_out=float("nan"), duration_s=float("inf"))
     with record.events.path.open("a", encoding="utf-8") as stream:
         stream.write('garbage\n{"type": "state", "to": "queued"}\n')
         stream.write('{"type": "state", "to": "queued", "ts": "bad"}\n')

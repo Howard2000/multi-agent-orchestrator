@@ -221,7 +221,7 @@ def test_review_cycle_resets_fix_limit(pipeline_env: PipelineEnv,
     record.transition(State.CHANGES_REQUESTED)
     drive_task(env.config, record)
     assert record.round == 4 and record.state == State.AWAITING_REVIEW
-    assert len({event["session"] for event in record.events.read({"codex"})}) == 1
+    assert len({event["session"] for event in record.events.read({"agent_turn"})}) == 1
 
 
 def test_review_notes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
