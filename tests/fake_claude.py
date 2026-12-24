@@ -91,6 +91,9 @@ def main() -> int:
                 stream.write(json.dumps(log, ensure_ascii=False) + "\n")
         print("fake planner stderr", file=sys.stderr, flush=True)
         return planner_result(mode, args.resume)
+    if mode in {"review-pass", "review-changes"}:
+        emit({"type": "system", "subtype": "init", "session_id": PLANNER_SESSION})
+        return planner_result(mode, args.resume)
     session = args.resume or str(uuid.uuid4())
     emit({"type": "system", "subtype": "init", "session_id": session})
     print("fake Claude stderr", file=sys.stderr, flush=True)

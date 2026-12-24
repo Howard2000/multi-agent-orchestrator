@@ -115,5 +115,5 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
 class SchedulerLock(FileLock):
     """Serialize scheduling passes, recovering locks left by dead processes."""
 
-    def __init__(self, data_dir: Path, *, timeout: float = 5.0) -> None:
+    def __init__(self, data_dir: Path, *, timeout: float | None = 5.0) -> None:
         super().__init__(data_dir / "scheduler.lock", timeout=timeout)

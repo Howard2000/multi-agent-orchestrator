@@ -96,6 +96,15 @@ def main() -> int:
             emit({"type": "item.completed", "item": {
                 "type": "command_execution", "command": command, "exit_code": 0,
             }})
+    if mode in {"review-edit", "review-edit-timeout"}:
+        Path("answer.txt").write_bytes(b"fixed\n\n")
+    elif mode == "review-add":
+        Path("extra.txt").write_text("added by reviewer", encoding="utf-8")
+    elif mode == "review-commit":
+        # Move HEAD without changing the diff against the task base.
+        subprocess.run(["git", "commit", "--allow-empty", "-m", "demo review"], check=True)
+    if mode in {"review-timeout", "review-edit-timeout"}:
+        time.sleep(60)
     if mode == "garbage":
         print('not JSON\n{"type":\n[]', flush=True)
     if mode != "unavailable_without_session":
@@ -157,6 +166,12 @@ def main() -> int:
         "exit_code": 0, "status": "completed",
     }})
     message = prompt[:40]
+    if mode == "review-invalid" or (mode == "review-retry" and not resume):
+        message = '{"verdict": "invalid"}'
+    elif mode == "review-changes":
+        message = json.dumps({"verdict": "changes_requested", "comments": "Add a test.", "notes": ""})
+    elif mode.startswith("review-"):
+        message = json.dumps({"verdict": "pass", "comments": "", "notes": "Looks good."})
     emit({"type": "item.completed", "item": {
         "id": "item_2", "type": "agent_message", "text": message,
     }})

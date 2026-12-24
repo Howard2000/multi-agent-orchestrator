@@ -392,6 +392,12 @@ class CodexWorker:
     def version(self) -> str | None:
         return _version(str(self.config.wrapper), self.config.encoding, self.config.env)
 
+    def supports_read_only(self) -> bool:
+        return True
+
+    def reports_cost(self) -> bool:
+        return False
+
     def supports_sandbox_exec(self) -> bool:
         return True
 

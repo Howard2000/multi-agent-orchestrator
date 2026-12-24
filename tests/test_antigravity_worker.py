@@ -157,6 +157,8 @@ def test_cancellation(agy_worker: AntigravityWorker, tmp_path: Path, cancel: boo
 def test_version_and_sandbox(agy_worker: AntigravityWorker, tmp_path: Path) -> None:
     assert agy_worker.version() == "1.5.28"
     assert not agy_worker.supports_sandbox_exec()
+    assert not agy_worker.supports_read_only()
+    assert not agy_worker.reports_cost()
     with pytest.raises(NotImplementedError):
         agy_worker.sandbox_exec([], cwd=tmp_path, sandbox="workspace-write", env=None,
                                 timeout_s=1, log_path=tmp_path / "sandbox.log")

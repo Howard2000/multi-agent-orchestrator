@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import threading
 
-from orch.config import ClaudeCodeConfig, Profile
+from orch.config import PLANNER_DISALLOWED_TOOLS, ClaudeCodeConfig, Profile
 from orch.proc import ProcResult, run_streaming
 from orch.workers import WorkerTurn, _version, merge_env
 
@@ -98,11 +98,16 @@ class EventParser:
 
 
 def build_args(config: ClaudeCodeConfig, profile: Profile,
-               resume_session: str | None = None) -> list[str]:
+               resume_session: str | None = None, *, sandbox: str = "workspace-write") -> list[str]:
     # Effort is recorded by the pipeline; Claude Code has no stable effort flag.
     args = [config.executable, "-p", "--output-format", "stream-json", "--verbose",
-            "--model", profile.model, "--permission-mode", config.permission_mode,
-            *config.common_args]
+            "--model", profile.model]
+    if sandbox == "read-only":
+        args.extend([*config.common_args, "--permission-mode", "default",
+                     "--allowedTools", "Read", "Grep", "Glob",
+                     "--disallowedTools", *PLANNER_DISALLOWED_TOOLS])
+    else:
+        args.extend(["--permission-mode", config.permission_mode, *config.common_args])
     if resume_session is not None:
         args.extend(["--resume", resume_session])
     return args
@@ -122,7 +127,6 @@ class ClaudeCodeWorker:
         abort: threading.Event | None = None, env: dict[str, str] | None = None,
         on_spawn: Callable[[int], None] | None = None,
     ) -> WorkerTurn:
-        # Claude Code has no equivalent sandbox flag; isolation comes from the worktree.
         out_dir = out_dir.resolve()
         final_path = out_dir / f"r{round}.final.md"
         parser = EventParser()
@@ -138,7 +142,7 @@ class ClaudeCodeWorker:
                             on_event(event)
 
                 result = run_streaming(
-                    build_args(self.config, profile, resume_session), cwd=cwd,
+                    build_args(self.config, profile, resume_session, sandbox=sandbox), cwd=cwd,
                     stdin_text=prompt, encoding=self.config.encoding, timeout_s=timeout_s,
                     on_spawn=on_spawn, on_stdout_line=stdout_line, stderr_path=out_dir / f"r{round}.claude.stderr.txt",
                     abort=abort, env=merge_env(self.config.env, env),
@@ -163,6 +167,12 @@ class ClaudeCodeWorker:
 
     def version(self) -> str | None:
         return _version(self.config.executable, self.config.encoding, self.config.env)
+
+    def supports_read_only(self) -> bool:
+        return True
+
+    def reports_cost(self) -> bool:
+        return True
 
     def supports_sandbox_exec(self) -> bool:
         return False

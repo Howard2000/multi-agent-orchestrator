@@ -340,6 +340,27 @@ def test_doctor_configured_checks(path: Path, monkeypatch: pytest.MonkeyPatch) -
     asyncio.run(exercise())
 
 
+def test_reviewer_profile_cannot_be_removed(path: Path) -> None:
+    source = SOURCE.replace("[default, quick]", "[default]") + "roles: {reviewer: {profile: quick}}\n"
+    path.write_text(source, encoding="utf-8")
+    doc = ConfigDoc.load(path)
+    doc.set(("roles", "reviewer", "timeout_min"), 20)
+    assert "timeout_min" not in doc.render()
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path))
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.press("comma")
+            await section(app, pilot, "Profiles")
+            app.query_one("#settings-table", DataTable).move_cursor(row=1)
+            await click(app, pilot, "#entry-remove")
+            message = app.query_one("#settings-message", Static)
+            await until(lambda: "roles.reviewer.profile" in str(message.content))
+            assert rows(app) == 2
+
+    asyncio.run(exercise())
+
+
 def test_collection_forms_and_disk_conflict(path: Path) -> None:
     async def exercise() -> None:
         app = OrchApp(load_config(path))
