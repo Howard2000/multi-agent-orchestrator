@@ -212,3 +212,25 @@ def test_review_failure_and_failed_rollback(tmp_path: Path) -> None:
     task.append("error", reason="integration_verify_failed", step="lint", message="could not roll back demo")
     result = explain(run_data("integration_verify_failed:T-7"), store)
     assert "Rollback failed" in result.summary and "undone" not in result.summary
+
+
+@pytest.mark.parametrize(("status", "phrase", "resume"), [
+    ("pending", "server will restart", False), ("restarting", "server is restarting", False),
+    ("no_server", "No server is running", True), ("limit", "restart limit", True),
+    ("stop_requested", "stop was requested", True), ("disabled", "disabled", True),
+])
+def test_restart_explanation(tmp_path: Path, status: str, phrase: str, resume: bool) -> None:
+    run = run_data("") | dict(status="running", dead=True, restart_status=status)
+    result = explain(run, TaskStore(tmp_path))
+    assert phrase in result.summary
+    assert any(" resume " in item.command for item in result.commands) == resume
+
+
+def test_retry_limit_explanations(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    run = run_data("planner_error:T-7")
+    run["events"] = [dict(step="error", kind="unavailable", retries=2)]
+    assert "after 2 retries" in explain(run, store).summary
+    run["events"] = [dict(step="error", kind="quota", reset_at="2099-01-01T00:00:00Z", quota_wait_s=3600)]
+    summary = explain(run, store).summary
+    assert "3600" in summary and "2099-01-01" in summary

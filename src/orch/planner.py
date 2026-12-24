@@ -16,10 +16,12 @@ from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerCo
 from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
+from orch.quota import FailureKind, claude_failure
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
 from orch.workers import Worker, WorkerTurn, get_worker, merge_env
+from orch.workers.claude_code import ClaudeCodeWorker, result_errors
 from orch.worktree import Worktree, WorktreeError, audit, open_worktree, snapshot
 
 
@@ -46,7 +48,10 @@ class PlannerUsage:
 class PlannerError(Exception):
     """A planner job could not produce a usable result."""
 
-    def __init__(self, message: str, usage: PlannerUsage = PlannerUsage()) -> None:
+    def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
+                 kind: FailureKind = "other", reset_at: datetime | None = None) -> None:
+        self.kind = kind
+        self.reset_at = reset_at
         super().__init__(message)
         self.usage = usage
 
@@ -56,10 +61,9 @@ class ReviewerQuotaError(PlannerError):
 
     def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
                  reset_at: datetime | None = None) -> None:
-        self.reset_at = reset_at
         if reset_at is not None:
             message += f" (resets at {reset_at.isoformat()})"
-        super().__init__(message, usage)
+        super().__init__(message, usage, kind="quota", reset_at=reset_at)
 
 
 @dataclass(frozen=True)
@@ -244,11 +248,12 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                     break
                 except FileExistsError:
                     continue
+            stderr = directory / f"{stem}.stderr.txt"
             with log:
                 process = run_streaming(
                     build_args(config.planner, resume), cwd=cwd, stdin_text=prompt,
                     timeout_s=config.planner.timeout_min * 60, on_stdout_line=log.write,
-                    stderr_path=directory / f"{stem}.stderr.txt", abort=abort,
+                    stderr_path=stderr, abort=abort,
                     on_spawn=on_spawn, env=merge_env(config.planner.env),
                 )
             output_error = None
@@ -263,14 +268,18 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                 raise PlannerError(f"{out}: planner aborted", usage)
             if process.timed_out:
                 raise PlannerError(f"{out}: planner timed out", usage)
-            if process.exit_code != 0:
-                raise PlannerError(f"{out}: planner exited with code {process.exit_code}", usage)
-            if result.get("is_error") is True:
-                detail = result.get("result") or result.get("subtype") or "unknown error"
-                raise PlannerError(f"{out}: Claude Code reported an error: {detail}", usage)
+            errors = result_errors(result)
+            if process.exit_code != 0 or errors or output_error:
+                kind, reset, detail = claude_failure(
+                    errors, stderr, quota_patterns=config.planner.quota_patterns,
+                    unavailable_patterns=config.planner.unavailable_patterns,
+                )
+                problem = (f"planner exited with code {process.exit_code}" if process.exit_code != 0
+                           else output_error or "Claude Code reported an error")
+                if detail:
+                    problem += f": {detail}"
+                raise PlannerError(f"{out}: {problem}", usage, kind=kind, reset_at=reset)
             try:
-                if output_error is not None:
-                    raise ValueError(output_error)
                 answer = _validated_answer(_string(result, "result"), validate)
             except (ValueError, RecursionError) as exc:
                 prompt = _retry_prompt(exc, attempt, out, usage)
@@ -382,23 +391,23 @@ def _review_directory(record: TaskRecord) -> Path:
 
 def _turn_error(turn: WorkerTurn, usage: PlannerUsage) -> PlannerError:
     detail = turn.errors[-1] if turn.errors else ""
+    if turn.aborted or turn.timed_out:
+        message = "reviewer aborted" if turn.aborted else "reviewer timed out"
+        return PlannerError(f"{message}: {detail}" if detail else message, usage)
     if turn.quota:
         return ReviewerQuotaError(turn.quota_message or detail or "Reviewer quota exhausted",
                                   usage, reset_at=turn.quota_reset_at)
-    if turn.aborted or turn.timed_out:
-        message = "reviewer aborted" if turn.aborted else "reviewer timed out"
-        if detail:
-            message += f": {detail}"
-    else:
-        message = (turn.sandbox_error or turn.unavailable_message or detail
-                   or f"reviewer exited with code {turn.exit_code}")
-    return PlannerError(message, usage)
+    message = (turn.sandbox_error or turn.unavailable_message or detail
+               or f"reviewer exited with code {turn.exit_code}")
+    return PlannerError(message, usage, kind="unavailable" if turn.unavailable else "other")
 
 
 def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Worktree,
                    worker: Worker, profile: Profile, prompt: str, *, timeout_s: int,
                    abort: threading.Event | None,
                    on_spawn: Callable[[int], None] | None) -> tuple[dict, PlannerUsage]:
+    if isinstance(worker, ClaudeCodeWorker):
+        worker.planner = config.planner
     out = _review_directory(record)
     before = snapshot(wt)
     usage = PlannerUsage()

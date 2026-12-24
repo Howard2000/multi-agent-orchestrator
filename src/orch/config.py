@@ -154,6 +154,8 @@ class PlannerConfig:
     max_diff_kb: int = 200
     instructions: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
+    quota_patterns: list[str] = field(default_factory=list)
+    unavailable_patterns: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -175,6 +177,7 @@ class AutopilotConfig:
     planner_cost_budget_usd: float | None = None
     max_failures: int = 1
     poll_interval_s: int = 10
+    auto_restart: int = 1
 
 
 @dataclass
@@ -596,13 +599,14 @@ def parse_config(data: dict, source: Path) -> Config:
                              or (isinstance(cost, float) and not math.isfinite(cost))):
         auto.fail("planner_cost_budget_usd", "must be a positive number or null")
     autopilot = AutopilotConfig(planner_cost_budget_usd=cost, **{
-        key: auto.integer(key, default) for key, default in vars(auto_defaults).items()
+        key: auto.integer(key, default, allow_zero=key == "auto_restart")
+        for key, default in vars(auto_defaults).items()
         if key != "planner_cost_budget_usd"
     })
     planner_reader = root.section("planner")
     defaults = PlannerConfig()
     planner_reader.reject_unknown(set(vars(defaults)))
-    for key in ("common_args", "allowed_tools"):
+    for key in ("common_args", "allowed_tools", "quota_patterns", "unavailable_patterns"):
         if key in planner_reader.data and not isinstance(planner_reader.data[key], list):
             planner_reader.fail(key, "must be a list")
     if "env" in planner_reader.data and not isinstance(planner_reader.data["env"], dict):
@@ -626,6 +630,8 @@ def parse_config(data: dict, source: Path) -> Config:
         instructions=(planner_reader.path("instructions")
                       if planner_reader.data.get("instructions") is not None else None),
         env=planner_reader.environment("env"),
+        quota_patterns=planner_reader.regexes("quota_patterns", ()),
+        unavailable_patterns=planner_reader.regexes("unavailable_patterns", ()),
     )
     w = root.section("workers")
     if "codex" in data and "codex" in w.data:

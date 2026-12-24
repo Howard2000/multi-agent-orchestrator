@@ -87,8 +87,20 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
                 log = str(output)
         last = f" while handling {task}" if task else ""
         inspect = Command(f"orch status {task}") if task else progress
-        return Explanation(f"The Autopilot process exited unexpectedly{last}. Check for work still in progress.",
-                           log, [inspect, resume])
+        status = data.get("restart_status", "no_server")
+        recovery = {
+            "pending": "The server will restart this run on a scheduler tick.",
+            "restarting": "The server is restarting this run.",
+            "disabled": "Automatic restart is disabled (autopilot.auto_restart is 0).",
+            "limit": "The automatic restart limit has been reached.",
+            "stop_requested": "A stop was requested, so the server will leave this run stopped.",
+            "no_server": "No server is running with scheduling enabled.",
+        }[status]
+        commands = [inspect] if status in {"pending", "restarting"} else [inspect, resume]
+        if events and events[-1].get("step") == "auto_restart_failed":
+            recovery += f" Last restart failed ({_detail(events[-1].get('message', ''))})."
+            log = str(history.path)
+        return Explanation(f"The Autopilot process exited unexpectedly{last}. {recovery}", log, commands)
     if kind == "completed":
         return Explanation(f"Autopilot finished {goal}. Review the integration branch before acceptance.", log, [show])
     if kind in {"stop_requested", "interrupted"}:
@@ -132,6 +144,15 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
             summary += f" ({detail})"
         return Explanation(f"{summary}. Correct the reported problem before resuming.", log,
                            [show if kind == "integration_error" else progress, resume])
+    if kind in {"reviewer_quota", "planner_error"} and error.get("kind") == "quota":
+        reset = f" Quota resets at {error['reset_at']}." if error.get("reset_at") else ""
+        return Explanation(f"The next quota wait for {subject} exceeds the run limit "
+                           f"({error.get('quota_wait_s', 0):g} seconds already reserved).{reset} "
+                           "Wait for quota before resuming.", log, [resume])
+    if kind == "planner_error" and error.get("kind") == "unavailable":
+        return Explanation(f"Planning or review for {subject} remained unavailable after "
+                           f"{error.get('retries', 0)} retries. Check service availability before resuming.",
+                           log, [resume])
     if kind == "reviewer_quota":
         when = f" ({detail})" if detail else ""
         return Explanation(f"The reviewer ran out of quota on {subject}{when}. "

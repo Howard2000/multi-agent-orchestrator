@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 
 from yaml import SafeLoader
 
-from orch.config import (AntigravityConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
-                         PassIf, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
+from orch.config import (AntigravityConfig, AutopilotConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
+                         PassIf, PlannerConfig, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
@@ -326,6 +326,10 @@ class ConfigDoc:
                 return "~/.orch"
             case ("server", _):
                 schema = ServerConfig
+            case ("autopilot", _):
+                schema = AutopilotConfig
+            case ("planner", _):
+                schema = PlannerConfig
             case ("limits", _):
                 schema = Limits
             case ("roles", "reviewer", _):

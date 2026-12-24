@@ -356,3 +356,15 @@ def test_autopilot_notifications(tmp_path: Path) -> None:
     assert tracker.update([], [], [run]) == [
         Notification("Autopilot M1 completed", "demo", "autopilot:demo:M1:completed:t3")]
     assert NotificationTracker(path, []).update([], [], [run]) == []
+
+
+def test_dead_autopilot_notifications(tmp_path: Path) -> None:
+    tracker = NotificationTracker(tmp_path / "notify-state.json", ["autopilot"])
+    tracker.update([], [])
+    run = dict(project="demo", milestone="M1", status="running", updated="t1", dead=True)
+    for status in ("pending", "restarting"):
+        assert tracker.update([], [], [dict(run, restart_status=status)]) == []
+    run["restart_status"] = "limit"
+    assert tracker.update([], [], [run]) == [
+        Notification("Autopilot M1 dead", "demo", "autopilot:demo:M1:dead:t1")]
+    assert tracker.update([], [], [run]) == []

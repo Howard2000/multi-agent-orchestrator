@@ -308,3 +308,52 @@ def test_serve_interrupt_closes(config: Config, monkeypatch: pytest.MonkeyPatch,
     serve(config, host="127.0.0.1", port=0, open_browser=True)
     assert closed and opened == ["http://127.0.0.1:12345/"]
     assert "http://127.0.0.1:12345/" in capsys.readouterr().out
+
+
+def test_restart_does_not_block_scheduler(config: Config, monkeypatch: pytest.MonkeyPatch,
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    from orch.web import server as module
+
+    started = threading.Event()
+    ticking = threading.Event()
+    release = threading.Event()
+    recovered = threading.Event()
+    calls = []
+
+    def restart(current: Config) -> None:
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            started.set()
+            release.wait(5)
+            raise RuntimeError("demo restart failed")
+        recovered.set()
+
+    def schedule(*args: Any, **kwargs: Any) -> list[str]:
+        if started.is_set():
+            ticking.set()
+        return []
+
+    monkeypatch.setattr(module.autopilot, "restart_dead_runs", restart)
+    monkeypatch.setattr(module.scheduler, "schedule", schedule)
+    server = make_server(config, host="127.0.0.1", port=0, schedule_interval=0.02)
+    try:
+        assert ticking.wait(3) and len(calls) == 1
+        release.set()
+        assert recovered.wait(3)
+    finally:
+        release.set()
+        server.server_close()
+    assert len(set(calls)) == 1 and not server.restarter.is_alive()
+    assert "demo restart failed" in capsys.readouterr().err
+
+
+def test_autopilot_api_reports_wait(config: Config) -> None:
+    directory = config.server.data_dir / "autopilot" / "demo" / "m1"
+    directory.mkdir(parents=True)
+    waiting = dict(reason="unavailable", until="2099-01-01T00:00:00Z", attempt=2)
+    state = dict(project="demo", milestone="M1", status="running", pid=0, waiting=waiting)
+    (directory / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    with running(config) as server:
+        code, _, body = request(server, "/api/autopilot")
+        assert code == 200
+        assert json.loads(body)[0]["waiting"] == waiting

@@ -291,6 +291,8 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             for run in runs:
                 print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}")
                 print(f"  current task: {run['current_task'] or '-'}  stop reason: {run['stop_reason'] or '-'}")
+                if waiting := run.get("waiting"):
+                    print(f"  waiting for {waiting['reason']} until {waiting['until']} (retry {waiting['attempt']})")
                 if explanation := run.get("explanation"):
                     print(f"  {explanation['summary']}")
                     if explanation["log"]:
@@ -1466,8 +1468,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except KeyboardInterrupt:
         return 1
+    except planner.PlannerError as exc:
+        reset = exc.reset_at.isoformat() if exc.reset_at else "unknown"
+        print(f"{exc} (kind={exc.kind}, reset_at={reset})", file=sys.stderr)
+        return 2
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError, packs.PackError, planner.PlannerError, autopilot.AutopilotError,
+            PlanError, SchedulerError, ops.OpsError, packs.PackError, autopilot.AutopilotError,
             integration.IntegrationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

@@ -124,13 +124,17 @@ Use `orch server restart` or **Restart server** in the Windows tray to restart w
 
 Install the Windows tray and notifications with `uv sync --extra app`, then choose **Open TUI** from the server's tray icon. If a TUI for this config is already open, the tray brings its window to the front instead of opening another one.
 
-When a Codex or Antigravity worker runs out of quota, affected tasks pause until the window resets, then reuse their existing session.
+When a worker runs out of quota, affected tasks pause until the window resets and reuse the existing session if available.
 
 ## Autopilot
 
 Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and, by default, review changes. It then merges and verifies reviewed tasks on the milestone's integration branch.
 
 Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
+
+If the planner or reviewer is temporarily unavailable, Autopilot retries twice by default, after 60 and 300 seconds. For quota errors it waits until the reset plus a minute, or 30 minutes if the reset is unknown. Quota waits total at most 24 hours per run by default. Failed calls count toward the budget. Check `orch autopilot status` for the reason and retry time. Direct `orch planner spec` and `orch planner review` commands report the error immediately.
+
+Keep `orch server` running with scheduling enabled to recover from a process exit. By default the server tries once between task merges. A failed preflight counts as an attempt. A merge or manual resume resets the count. Set `autopilot.auto_restart` to `0` to disable recovery. The server leaves stopping and stopped runs alone.
 
 1. Start with a small milestone. With Claude Code available and `demo` defined as a one-task milestone in `plans/cpp-app.yaml` (relative to the project's planning directory), add low budgets to `my-orch.yaml` and start the run.
 

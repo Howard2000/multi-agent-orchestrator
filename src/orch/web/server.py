@@ -73,6 +73,8 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.stop = threading.Event()
         self.ticker: threading.Thread | None = None
+        self.restarter: threading.Thread | None = None
+        self.restart_scan = threading.Event()
         super().__init__(*args, **kwargs)
 
     def shutdown(self) -> None:
@@ -84,6 +86,9 @@ class _Server(ThreadingHTTPServer):
         super().server_close()
         if self.ticker is not None:
             self.ticker.join()
+        if self.restarter is not None:
+            self.restart_scan.set()
+            self.restarter.join()
 
 
 def make_server(config: Config, *, host: str, port: int, static_dir: Path | None = None,
@@ -340,8 +345,24 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
 
     server = (IPv6Server if host == "::1" else _Server)((host, port), Handler)
     if schedule_interval > 0:
+        def restart_runs() -> None:
+            while not server.stop.is_set():
+                server.restart_scan.wait()
+                if server.stop.is_set():
+                    return
+                try:
+                    autopilot.restart_dead_runs(config)
+                except Exception as exc:
+                    print(f"orch serve autopilot: {exc}", file=sys.stderr, flush=True)
+                finally:
+                    server.restart_scan.clear()
+
+        server.restarter = threading.Thread(target=restart_runs, name="orch-autopilot-restart", daemon=True)
+        server.restarter.start()
+
         def tick() -> None:
             while not server.stop.wait(schedule_interval):
+                server.restart_scan.set()
                 before = time.monotonic()
                 error = None
                 launched = 0
