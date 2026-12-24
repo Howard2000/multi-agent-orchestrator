@@ -99,6 +99,22 @@ def test_union_events_flags_and_read_only(planning_config: Config) -> None:
     assert before == {p: p.read_bytes() for p in config.path.parent.rglob("*") if p.is_file()}
 
 
+def test_open_issue_unknown_target(planning_config: Config) -> None:
+    config = planning_config
+    write_plan(config, [{"id": "Planned"}])
+    directory = config.project("demo").tasks_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "Spec.md").write_text(task_text("Spec"), encoding="utf-8")
+    pending = add_record(config, "Recorded")
+    pending.events.append("review", verdict="pass", open_issues=[{"for": "Later", "text": "Pending"}])
+    record = add_record(config, "A")
+    record.events.append("review", verdict="pass", open_issues=[{"for": "Obsolete", "text": "Old"}])
+    record.events.append("review", verdict="pass", open_issues=[
+        {"for": target, "text": "Check parser."} for target in (None, "Planned", "Spec", "Recorded", "Missing")])
+    merge(record)
+    assert collect_progress(config, "demo").warnings == ["A: open issue refers to unknown task Missing"]
+
+
 def test_conflicts_cycles_and_order(planning_config: Config) -> None:
     config = planning_config
     project = config.project("demo")

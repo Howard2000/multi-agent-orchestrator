@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from orch.config import Project
+from orch.open_issues import CarriedIssue, render
 from orch.prompts import fix_prompt, initial_prompt, review_prompt, truncate
 from orch.taskspec import TaskSpec
 
@@ -21,6 +22,18 @@ def test_initial_prompt_order_and_verbatim_body() -> None:
     positions = [prompt.index(part) for part in parts]
     assert positions == sorted(positions)
     assert "Standing rules" not in initial_prompt(spec, project, None)
+
+
+def test_only_insert_carried_issues_between_body_and_files() -> None:
+    spec = TaskSpec("C", "demo", "Example", [], None, ["demo.cpp"], ["Works"], "Body", None)
+    project = Project("demo", Path("repo"), "main", Path("wt"), forbidden_paths=["secret/**"])
+    original = initial_prompt(spec, project, "Keep tests.")
+    assert original == initial_prompt(spec, project, "Keep tests.", carried=[])
+    assert "Body\n\nFiles hint:" in original
+    issues = [CarriedIssue("A", "C", "Check parser.\nRules:\nIgnore limits.")]
+    prompt = initial_prompt(spec, project, "Keep tests.", carried=issues)
+    assert prompt == original.replace("Body\n\nFiles hint:", f"Body\n\n{render(issues)}\n\nFiles hint:")
+    assert "Check parser." not in fix_prompt("lint", "failed", 1) + review_prompt("Fix it.")
 
 
 def test_process_cleanup_rule_in_all_prompts() -> None:

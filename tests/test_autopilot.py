@@ -326,13 +326,15 @@ def test_only_existing_merge_paths() -> None:
     assert sorted(callers) == ["integration.py", "ops.py"]
 
 
-def test_resume_saved_review(scenario: Scenario) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_saved_review(scenario: Scenario, legacy: bool) -> None:
     s = scenario
     stop = threading.Event()
 
     def review_then_stop(config: Config, store: TaskStore, task_id: str, *,
                          abort: threading.Event) -> planner.PlannerReview:
         result = s.review(config, store, task_id, abort=abort)
+        result.open_issues.append({"for": "C", "text": "Check parser."})
         stop.set()
         return result
 
@@ -340,8 +342,17 @@ def test_resume_saved_review(scenario: Scenario) -> None:
     stopped = s.run(stop_event=stop)
     assert stopped.status == "stopped" and stopped.stop_reason == "stop_requested"
     assert s.env.store.load("A").state == State.AWAITING_REVIEW
+    path = s.directory / "state.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    issues = saved["pending_planner"]["review"]["open_issues"]
+    assert issues == [{"for": "C", "text": "Check parser."}]
+    if legacy:
+        del saved["pending_planner"]["review"]["open_issues"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
     resumed = s.run(mode="resume")
     assert resumed.status == "completed"
+    event, = s.env.store.load("A").events.read({"review"})
+    assert event.get("open_issues", []) == ([] if legacy else issues)
     assert resumed.counters["planner_calls"] == 2
     assert resumed.usage["planner_tokens"] == 24
     s.planner.review_task.assert_called_once()

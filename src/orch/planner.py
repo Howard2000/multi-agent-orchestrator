@@ -10,7 +10,7 @@ import threading
 
 import yaml
 
-from orch import ops, rejections
+from orch import open_issues, ops, rejections
 from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerConfig, Project
 from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
@@ -63,6 +63,7 @@ class PlannerReview:
     usage: PlannerUsage
     categories: list[str] = field(default_factory=list)
     lesson: str = ""
+    open_issues: list[dict[str, str | None]] = field(default_factory=list)
 
 
 def build_args(config: PlannerConfig, resume_session: str | None = None) -> list[str]:
@@ -173,6 +174,8 @@ def validate_review(answer: dict) -> None:
         raise ValueError("categories must be empty for pass")
     if "lesson" in answer:
         rejections.normalize_lesson(_string(answer, "lesson"))
+    if open_issues.normalize(answer.get("open_issues", [])) and verdict != "pass":
+        raise ValueError("open_issues must be empty for changes_requested")
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -291,6 +294,9 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
     ]
     if goal is not None:
         sections.append(f"Goal:\n{goal}")
+    issues = open_issues.carried(TaskStore(config.server.data_dir), project.name, task_id, depends_on)
+    if issues:
+        sections.append(open_issues.render(issues))
     for label, path in (("Standing rules", project.standing_rules),
                         ("Planner instructions", config.planner.instructions)):
         if path is not None:
@@ -374,7 +380,8 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
 
     log(True, usage, answer["verdict"])
     return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
-                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""))
+                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""),
+                         open_issues=open_issues.normalize(answer.get("open_issues", [])))
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
@@ -386,4 +393,5 @@ def apply_review(config: Config, store: TaskStore, task_id: str, review: Planner
     notes = review.notes if review.notes.strip() else None
     return ops.review(config, store, task_id, verdict=review.verdict,
                       comments=review.comments, notes=notes, by=by, launch=launch,
-                      categories=review.categories or None, lesson=review.lesson or None)
+                      categories=review.categories or None, lesson=review.lesson or None,
+                      open_issues=review.open_issues)
