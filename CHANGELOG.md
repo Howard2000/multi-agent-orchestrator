@@ -3,6 +3,8 @@
 ## Unreleased
 
 **Autopilot**
+- Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.
+- The server can restart a run whose process exited unexpectedly. The default allows one attempt between merges. Set `autopilot.auto_restart` to `0` to disable it.
 - Start and resume check the required programs and worker sandboxes before launching. Autopilot verifies the integration branch before selecting a task and reuses a matching verification record when available.
 - `orch autopilot status` and the TUI explain stopped and dead runs, point to the relevant log, and suggest commands. Human-only commands are marked. JSON status includes an `explanation` for these runs.
 

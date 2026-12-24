@@ -219,6 +219,10 @@ def test_planner_defaults(data: dict, tmp_path: Path) -> None:
     assert (planner.timeout_min, planner.max_turns, planner.max_diff_kb) == (20, 30, 200)
     assert planner.model is planner.instructions is None
     assert planner.common_args == [] and planner.env == {}
+    assert planner.quota_patterns == planner.unavailable_patterns == []
+    data["planner"] = {"quota_patterns": ["credits"], "unavailable_patterns": ["busy"]}
+    planner = parse_config(data, tmp_path / "orch.yaml").planner
+    assert planner.quota_patterns == ["credits"] and planner.unavailable_patterns == ["busy"]
 
 
 def test_planner_paths_and_env(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,6 +249,7 @@ def test_planner_forbidden_tools(data: dict, tmp_path: Path, tool: str) -> None:
     ("timeout_min", 0), ("timeout_min", True), ("max_turns", -1), ("max_diff_kb", 2.5),
     ("instructions", []), ("executable", 42), ("model", False), ("env", []),
     ("common_args", "verbose"), ("allowed_tools", [4]),
+    ("quota_patterns", ["("]), ("unavailable_patterns", "busy"),
 ])
 def test_planner_validation(data: dict, tmp_path: Path, field: str, value: Any) -> None:
     data["planner"] = {field: value}
@@ -892,9 +897,9 @@ def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
     defaults = parse_config(data, path).autopilot
     assert vars(defaults) == dict(max_tasks=20, worker_token_budget=3_000_000,
                                  planner_token_budget=2_000_000, planner_cost_budget_usd=None,
-                                 max_failures=1, poll_interval_s=10)
+                                 max_failures=1, poll_interval_s=10, auto_restart=1)
     data["autopilot"] = dict(max_tasks=2, worker_token_budget=500, planner_token_budget=200,
-                             planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1)
+                             planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1, auto_restart=0)
     assert vars(parse_config(data, path).autopilot) == data["autopilot"]
 
 
@@ -902,7 +907,7 @@ def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
     ("max_tasks", True), ("worker_token_budget", 0), ("planner_token_budget", 5.5),
     ("max_failures", -1), ("poll_interval_s", "2"), ("planner_cost_budget_usd", False),
     ("planner_cost_budget_usd", 0), ("planner_cost_budget_usd", float("nan")),
-    ("planner_cost_budget_usd", float("inf")),
+    ("planner_cost_budget_usd", float("inf")), ("auto_restart", -1), ("auto_restart", True),
 ])
 def test_autopilot_invalid(data: dict, tmp_path: Path, key: str, value: Any) -> None:
     data["autopilot"] = {key: value}

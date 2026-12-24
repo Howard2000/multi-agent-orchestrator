@@ -1,6 +1,7 @@
 """Milestone orchestration using the offline Git/pipeline sandbox."""
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 import json
@@ -331,6 +332,8 @@ def test_reviewer_quota_resume_and_token_budget(scenario: Scenario) -> None:
     env.config.roles.reviewer = ReviewerConfig("deep")
     env.config.autopilot.planner_token_budget = 103
     env.config.codex.env["FAKE_CODEX_MODE"] = "quota"
+    env.config.codex.env["FAKE_CODEX_QUOTA_MESSAGE"] = "429 try again in 2 hours"
+    env.config.limits.quota_max_wait_h = 1
     state = s.stopped("reviewer_quota:T1")
     assert state.current_task == record.id and not state.pending_planner
     assert env.store.load(record.id).state == State.AWAITING_REVIEW
@@ -720,3 +723,249 @@ def test_stop_during_baseline(scenario: Scenario) -> None:
     assert observed == [True] and not s.launches
     assert not (config.server.data_dir / "verified").exists()
     assert not s.events.tail(2)[0]["ok"]
+
+
+def test_unavailable_retries_account_all_attempts(scenario: Scenario) -> None:
+    s = scenario
+    limits = s.env.config.limits
+    limits.unavailable_retries = 2
+    limits.unavailable_backoff_s = [30, 90]
+    busy = planner.PlannerError("overloaded", s.usage, kind="unavailable")
+    s.planner.review_task.side_effect = [busy, busy, planner.PlannerReview("pass", "", "ok", s.usage)]
+    waits = []
+
+    def sleep(seconds: float) -> None:
+        run, = autopilot.list_runs(s.env.config)
+        assert run["waiting"]["attempt"] == len(waits) + 1
+        assert run["waiting"]["reason"] == "unavailable"
+        waits.append(seconds)
+
+    state = s.run(sleep=sleep)
+    assert waits == pytest.approx([30, 90], abs=3)
+    assert state.status == "completed" and state.waiting is None
+    assert state.counters["planner_calls"] == 4
+    assert state.usage["planner_tokens"] == 48 and state.usage["planner_cost_usd"] == 0.5
+    assert [e["attempt"] for e in s.events.read() if e["step"] == "waiting"] == [1, 2]
+
+
+@pytest.mark.parametrize("budget", [12, 100])
+def test_unavailable_stops_at_budget_or_retry_limit(scenario: Scenario, budget: int) -> None:
+    s = scenario
+    s.env.config.autopilot.planner_token_budget = budget
+    s.env.config.limits.unavailable_retries = 1
+    s.env.config.limits.unavailable_backoff_s = [60]
+    s.planner.write_spec.side_effect = planner.PlannerError("busy", s.usage, kind="unavailable")
+    sleep = Mock()
+    state = s.run(sleep=sleep)
+    assert state.stop_reason == ("budget:planner_token_budget" if budget == 12 else "planner_error:A")
+    assert sleep.call_count == (0 if budget == 12 else 1)
+    assert state.usage["planner_tokens"] == 12 * (sleep.call_count + 1)
+    assert not s.launches
+
+
+def test_quota_deadlines_and_cumulative_limit(scenario: Scenario) -> None:
+    s = scenario
+    limits = s.env.config.limits
+    limits.quota_margin_s = 15
+    limits.quota_default_wait_min = 30
+    limits.quota_max_wait_h = 1
+    reset = datetime.now().astimezone() + timedelta(minutes=10)
+    quota = planner.ReviewerQuotaError("quota", s.usage)
+    s.planner.review_task.side_effect = [planner.ReviewerQuotaError("quota", s.usage, reset_at=reset), quota, quota]
+    waits: list[float] = []
+    state = s.run(sleep=waits.append)
+    assert state.stop_reason == "reviewer_quota:A" and state.waiting is None
+    assert waits == pytest.approx([615, 1800], abs=15)
+    assert state.quota_wait_s == pytest.approx(sum(waits), abs=3)
+    assert state.usage["planner_tokens"] == 48
+    first, second = [e for e in s.events.read() if e["step"] == "waiting"]
+    assert first["until"] == (reset + timedelta(seconds=15)).isoformat()
+    assert second["reason"] == "quota" and second["attempt"] == 2
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_continue_quota_wait(scenario: Scenario, automatic: bool) -> None:
+    s = scenario
+    config = s.env.config
+    config.limits.quota_default_wait_min = 30
+    s.planner.review_task.side_effect = [planner.ReviewerQuotaError("quota", s.usage),
+                                         planner.PlannerReview("pass", "", "ok", s.usage)]
+
+    def stop_wait(seconds: float) -> None:
+        assert seconds > 0
+        autopilot.stop(config, "demo")
+
+    stopped = s.run(sleep=stop_wait)
+    assert stopped.stop_reason == "stop_requested" and stopped.waiting
+    assert stopped.waiting["attempt"] == 1 and stopped.quota_wait_s == 1800
+    if automatic:
+        # Restore the running snapshot as if the process had died mid-wait.
+        (s.directory / "STOP").unlink()
+        autopilot._write(s.directory, replace(stopped, status="running", pid=0, stop_reason=None))
+        with patch.object(autopilot, "subprocess") as processes:
+            processes.Popen.return_value.pid = os.getpid()
+            autopilot.restart_dead_runs(config)
+            processes.Popen.assert_called_once()
+
+    def continue_wait(seconds: float) -> None:
+        run, = autopilot.list_runs(config)
+        assert run["waiting"] == stopped.waiting and 0 < seconds <= 1800
+        assert run["restarts"] == int(automatic)
+
+    resumed = s.run(mode="handoff" if automatic else "resume", sleep=continue_wait)
+    assert resumed.status == "completed" and resumed.restarts == 0
+    assert resumed.quota_wait_s == 1800 and resumed.waiting is None
+    assert [e["step"] for e in s.events.read()].count("waiting") == 1
+
+
+def dead_run(s: Scenario) -> autopilot.RunState:
+    directory, state, _ = autopilot._prepare(s.env.config, "demo", "M1", "start")
+    state.pid = 0
+    state.counters["failures"] = 1
+    state.usage["planner_tokens"] = 25
+    autopilot._write(directory, state)
+    return state
+
+
+def test_restart_once_and_manual_resume_legacy(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    state = dead_run(s)
+    data = asdict(state)
+    for key in ("waiting", "restarts", "quota_wait_s", "unavailable_attempts"):
+        del data[key]
+    (s.directory / "state.json").write_text(json.dumps(data), encoding="utf-8")
+    config.autopilot.planner_token_budget = 100
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = 0
+        autopilot.restart_dead_runs(config)
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+        run, = autopilot.list_runs(config)
+        assert run["dead"] and run["restart_status"] == "limit" and run["restarts"] == 1
+        assert run["budgets"] == state.budgets and "auto_restart" not in state.budgets
+        assert run["usage"] == state.usage and run["counters"] == state.counters
+        assert run["started"] == state.started and run["milestone"] == "M1"
+        assert s.events.tail(1)[0]["step"] == "auto_restarted"
+        _, resumed = autopilot.launch_background(config, "demo", "M1", resume=True)
+        assert resumed.restarts == 0
+
+
+def test_restart_again_after_merge(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+    completed = s.run(mode="handoff")
+    assert completed.status == "completed" and completed.counters["tasks_merged"] == 1
+    assert completed.restarts == 0
+    autopilot._write(s.directory, replace(completed, status="running", pid=0, stop_reason=None))
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+
+
+def test_restart_exclusions(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    state = dead_run(s)
+    with patch.object(autopilot, "launch_background") as launch:
+        for status in ("stopping", "stopped", "completed"):
+            autopilot._write(s.directory, replace(state, status=status))
+            autopilot.restart_dead_runs(config)
+        pid = os.getpid()
+        autopilot._write(s.directory, replace(state, pid=pid, pid_created=autopilot.process_created(pid)))
+        autopilot.restart_dead_runs(config)
+        autopilot._write(s.directory, state)
+        (s.directory / "STOP").touch()
+        autopilot.restart_dead_runs(config)
+        (s.directory / "STOP").unlink()
+        config.autopilot.auto_restart = 0
+        autopilot.restart_dead_runs(config)
+        launch.assert_not_called()
+
+
+def test_restart_concurrent_servers(scenario: Scenario) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    config.autopilot.auto_restart = 2
+    ready = threading.Barrier(2)
+
+    def scan() -> None:
+        ready.wait(timeout=5)
+        autopilot.restart_dead_runs(config)
+
+    with patch.object(autopilot, "subprocess") as processes, ThreadPoolExecutor(max_workers=2) as pool:
+        processes.Popen.return_value.pid = os.getpid()
+        futures = [pool.submit(scan) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=15)
+        processes.Popen.assert_called_once()
+    assert autopilot.list_runs(config)[0]["restarts"] == 1
+
+
+@pytest.mark.parametrize("failure", ["preflight", "launch"])
+def test_restart_failure_consumes_attempt(scenario: Scenario, failure: str) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    with patch.object(autopilot, "_preflight") as preflight, patch.object(autopilot, "subprocess") as processes:
+        if failure == "preflight":
+            preflight.side_effect = autopilot.AutopilotError("demo preflight failed")
+        else:
+            processes.Popen.side_effect = OSError("demo launch failed")
+        autopilot.restart_dead_runs(config)
+        autopilot.restart_dead_runs(config)
+        preflight.assert_called_once()
+        assert processes.Popen.call_count == int(failure == "launch")
+    event, = s.events.read()
+    assert event["step"] == "auto_restart_failed" and f"demo {failure} failed" in event["message"]
+    run, = autopilot.list_runs(config, explain_stops=True)
+    assert run["dead"] and run["restarts"] == 1
+    assert "limit" in run["explanation"]["summary"]
+
+
+def test_dead_run_restart_status(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    assert autopilot.list_runs(config)[0]["restart_status"] == "no_server"
+    with patch.object(autopilot, "read_state", return_value=SimpleNamespace(schedule_interval=5, pid=os.getpid())):
+        run, = autopilot.list_runs(config, explain_stops=True)
+        assert run["restart_status"] == "pending" and "server will restart" in run["explanation"]["summary"]
+        with autopilot._ownership(config, "demo"):
+            assert autopilot.list_runs(config)[0]["restart_status"] == "restarting"
+        (s.directory / "STOP").touch()
+        assert autopilot.list_runs(config)[0]["restart_status"] == "stop_requested"
+
+
+def test_stop_arrives_during_restart_preflight(scenario: Scenario) -> None:
+    s = scenario
+    dead_run(s)
+    with patch.object(autopilot, "_preflight", side_effect=lambda *_: (s.directory / "STOP").touch()), \
+            patch.object(autopilot, "subprocess") as processes:
+        autopilot.restart_dead_runs(s.env.config)
+        processes.Popen.assert_not_called()
+    assert (s.directory / "STOP").exists()
+    assert s.events.tail(1)[0]["step"] == "auto_restart_failed"
+
+
+def test_resume_does_not_reset_backoff_attempts(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    config.limits.unavailable_retries = 1
+    config.limits.unavailable_backoff_s = [300]
+    s.planner.write_spec.side_effect = planner.PlannerError("busy", s.usage, kind="unavailable")
+    stop = threading.Event()
+    stopped = s.run(sleep=lambda _: stop.set(), stop_event=stop)
+    assert stopped.stop_reason == "stop_requested" and stopped.waiting is not None
+    assert stopped.waiting["attempt"] == 1
+    sleep = Mock()
+    result = s.run(sleep=sleep, mode="resume")
+    assert result.stop_reason == "planner_error:A" and result.waiting is None
+    assert result.counters["planner_calls"] == 2 and result.usage["planner_tokens"] == 24
+    assert sleep.call_count == 1 and 0 < sleep.call_args.args[0] <= 300
+    assert [e["step"] for e in s.events.read()].count("waiting") == 1

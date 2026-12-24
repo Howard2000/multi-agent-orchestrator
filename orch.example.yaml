@@ -58,9 +58,11 @@ limits:
   turn_timeout_min: 30
   task_timeout_min: 180
   token_budget_per_task: 400000
+  # unavailable_retries: 2  # Per worker, planner or reviewer call.
+  # unavailable_backoff_s: [60, 300]
   # quota_default_wait_min: 30  # Wait when the error does not give a reset time.
   # quota_margin_s: 60  # Extra time to wait after a reported reset.
-  # quota_max_wait_h: 24  # Maximum cumulative quota wait per task driver invocation.
+  # quota_max_wait_h: 24  # Maximum quota wait per driver invocation or Autopilot run.
 
 # Use a read-only worker profile for reviews. Omit roles to keep claude -p.
 # roles:
@@ -74,6 +76,8 @@ limits:
 #   timeout_min: 20
 #   max_turns: 30
 #   max_diff_kb: 200
+#   quota_patterns: []  # Extra case-insensitive regexes for failed Claude calls.
+#   unavailable_patterns: []
 #   instructions: null
 #   env: {}
 
@@ -84,6 +88,7 @@ limits:
 #   planner_cost_budget_usd: null  # Optional cost limit.
 #   max_failures: 1  # Stop at the first failed task.
 #   poll_interval_s: 10
+#   auto_restart: 1  # Server attempts after process death. A merge or manual resume resets the count. 0 disables.
 
 projects:
   cpp-app:

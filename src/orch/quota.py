@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 import time
+from typing import Literal
 from urllib.parse import quote
 
 from orch.locks import LockError, file_write_lock, read_text_with_retry
@@ -26,6 +27,40 @@ BUILTIN_QUOTA_PATTERNS: tuple[str, ...] = (
 
 def match_quota(message: str, patterns: Sequence[re.Pattern[str]]) -> bool:
     return any(pattern.search(message) for pattern in patterns)
+
+
+FailureKind = Literal["quota", "unavailable", "other"]
+
+_CLAUDE_PERMANENT = re.compile(
+    r"authentication[ _-]?(?:error|failed|required)|\bunauthorized\b|invalid api[ _-]?key"
+    r"|not logged in|^\s*usage:\s*claude\b|\bunknown option\b", re.I | re.M,
+)
+_CLAUDE_UNAVAILABLE = re.compile(
+    r"overloaded|\b(?:529|50[0234])\b|connection (?:was )?(?:reset|refused|timed out)"
+    r"|network (?:is )?unreachable|\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH)\b", re.I,
+)
+
+
+def claude_failure(errors: Sequence[str], stderr: Path, *, encoding: str = "utf-8",
+                   quota_patterns: Sequence[str] = (), unavailable_patterns: Sequence[str] = ()
+                   ) -> tuple[FailureKind, datetime | None, str]:
+    """Classify diagnostics only after a Claude call has failed."""
+    try:
+        diagnostic = stderr.read_text(encoding=encoding, errors="replace").strip()
+    except OSError:
+        diagnostic = ""
+    diagnostics = list(filter(None, [*errors, diagnostic]))
+    message = "\n".join(diagnostics)
+    if _CLAUDE_PERMANENT.search(message):
+        return "other", None, message
+    patterns = [re.compile(p, re.I) for p in (*BUILTIN_QUOTA_PATTERNS, *quota_patterns)]
+    if any(match_quota(text, patterns) for text in diagnostics):
+        return "quota", parse_reset(message, datetime.now().astimezone()), message
+    if _CLAUDE_UNAVAILABLE.search(message) or any(
+        re.search(p, text, re.I) for text in diagnostics for p in unavailable_patterns
+    ):
+        return "unavailable", None, message
+    return "other", None, message
 
 
 _UNITS = {

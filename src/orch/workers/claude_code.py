@@ -7,13 +7,28 @@ import math
 from pathlib import Path
 import threading
 
-from orch.config import PLANNER_DISALLOWED_TOOLS, ClaudeCodeConfig, Profile
+from orch.config import PLANNER_DISALLOWED_TOOLS, ClaudeCodeConfig, PlannerConfig, Profile
 from orch.proc import ProcResult, run_streaming
+from orch.quota import claude_failure
 from orch.workers import WorkerTurn, _version, merge_env
 
 
 class ClaudeCodeError(Exception):
     """A Claude Code turn's artifacts could not be read or written."""
+
+
+def result_errors(event: dict) -> list[str]:
+    """Do not treat text in a successful result as a diagnostic."""
+    subtype = event.get("subtype", "success")
+    if not event.get("is_error") and subtype == "success":
+        return []
+    reported = event.get("errors")
+    errors = ([text for text in reported if isinstance(text, str) and text]
+              if isinstance(reported, list) else [])
+    detail = event.get("result")
+    if isinstance(detail, str) and detail and detail not in errors:
+        errors.append(detail)
+    return errors or [f"Claude Code result: {subtype}"]
 
 
 @dataclass
@@ -60,7 +75,7 @@ class EventParser:
                     elif (block.get("name") in ("Edit", "Write", "MultiEdit")
                           and isinstance(inputs.get("file_path"), str)):
                         events.append({"kind": "file_change", "paths": [inputs["file_path"]]})
-        elif kind == "result" and isinstance(event.get("subtype"), str):
+        elif kind == "result" and (isinstance(event.get("subtype"), str) or event.get("is_error") is True):
             self.result_seen = True
             result = event.get("result")
             self.final_message = result if isinstance(result, str) else ""
@@ -85,13 +100,9 @@ class EventParser:
                            "tokens_cached_in": self.tokens_cached_in,
                            "tokens_out": self.tokens_out, "tokens_reasoning_out": 0,
                            "cost_usd": self.cost_usd})
-            if event.get("is_error") or event["subtype"] != "success":
-                reported = event.get("errors")
-                errors = ([text for text in reported if isinstance(text, str) and text]
-                          if isinstance(reported, list) else [])
-                for error in errors or [self.final_message or f"Claude Code result: {event['subtype']}"]:
-                    self.errors.append(error)
-                    events.append({"kind": "error", "msg": error})
+            for error in result_errors(event):
+                self.errors.append(error)
+                events.append({"kind": "error", "msg": error})
         # User tool_result errors are normal tool feedback, not failed turns.
         # Unknown events are ignored for compatibility with newer CLI versions.
         return events
@@ -119,6 +130,7 @@ class ClaudeCodeWorker:
     def __init__(self, config: ClaudeCodeConfig) -> None:
         self.config = config
         self.name = config.name
+        self.planner = PlannerConfig()
 
     def run_turn(
         self, profile: Profile, prompt: str, *, cwd: Path, sandbox: str,
@@ -130,6 +142,7 @@ class ClaudeCodeWorker:
         out_dir = out_dir.resolve()
         final_path = out_dir / f"r{round}.final.md"
         parser = EventParser()
+        stderr = out_dir / f"r{round}.claude.stderr.txt"
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             final_path.unlink(missing_ok=True)
@@ -144,7 +157,7 @@ class ClaudeCodeWorker:
                 result = run_streaming(
                     build_args(self.config, profile, resume_session, sandbox=sandbox), cwd=cwd,
                     stdin_text=prompt, encoding=self.config.encoding, timeout_s=timeout_s,
-                    on_spawn=on_spawn, on_stdout_line=stdout_line, stderr_path=out_dir / f"r{round}.claude.stderr.txt",
+                    on_spawn=on_spawn, on_stdout_line=stdout_line, stderr_path=stderr,
                     abort=abort, env=merge_env(self.config.env, env),
                 )
             final_path.write_text(parser.final_message, encoding="utf-8")
@@ -152,14 +165,20 @@ class ClaudeCodeWorker:
             raise ClaudeCodeError(f"{out_dir} (round {round}): {exc}") from exc
         if not parser.result_seen and not result.timed_out and not result.aborted:
             parser.errors.append("Claude Code exited without a result event")
-        # Quota detection currently uses the Codex error stream.
+        kind, reset, message = "other", None, ""
+        if not result.timed_out and not result.aborted and (result.exit_code != 0 or parser.errors):
+            kind, reset, message = claude_failure(
+                parser.errors, stderr, encoding=self.config.encoding,
+                quota_patterns=self.planner.quota_patterns, unavailable_patterns=self.planner.unavailable_patterns,
+            )
         return WorkerTurn(
             session_id=parser.session_id, exit_code=result.exit_code,
             final_message=parser.final_message, tokens_in=parser.tokens_in,
             tokens_cached_in=parser.tokens_cached_in, tokens_out=parser.tokens_out,
             tokens_reasoning_out=0, cost_usd=parser.cost_usd, duration_s=result.duration_s,
             timed_out=result.timed_out, aborted=result.aborted, errors=parser.errors,
-            unavailable=False,
+            unavailable=kind == "unavailable", unavailable_message=message if kind == "unavailable" else None,
+            quota=kind == "quota", quota_message=message if kind == "quota" else None, quota_reset_at=reset,
             sandbox_broken=False,
             ok=(result.exit_code == 0 and not result.timed_out and not result.aborted
                 and parser.result_seen and not parser.errors),

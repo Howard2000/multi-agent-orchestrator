@@ -632,7 +632,8 @@ def test_autopilot_cli(autopilot_env: PipelineEnv,
 
     path = env.config.server.data_dir / "autopilot" / "demo" / "m1" / "state.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()))
+    data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()),
+                waiting=dict(reason="quota", until="2099-01-01T00:00:00Z", attempt=1))
     path.write_text(json.dumps(data), encoding="utf-8")
     assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
     assert "already running" in capsys.readouterr().err
@@ -640,12 +641,14 @@ def test_autopilot_cli(autopilot_env: PipelineEnv,
     running, = json.loads(capsys.readouterr().out)
     assert "explanation" not in running
     assert invoke(env, "autopilot", "status") == 0
-    assert explanation["summary"] not in capsys.readouterr().out
+    table = capsys.readouterr().out
+    assert explanation["summary"] not in table
+    assert "waiting for quota until 2099-01-01T00:00:00Z" in table
     assert invoke(env, "autopilot", "stop", "demo") == 0
     assert path.with_name("STOP").is_file()
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["status"] == "stopping"
-    data.update(status="running", pid=0)
+    data.update(status="running", pid=0, waiting=None)
     path.write_text(json.dumps(data), encoding="utf-8")
     capsys.readouterr()
     assert invoke(env, "autopilot", "status", "--json") == 0
@@ -747,3 +750,18 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     output = capsys.readouterr().out
     assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
     assert integration.get(env.config, "demo", entry.branch).accepted["by"] == "cli"
+
+
+@pytest.mark.parametrize("job", ["spec", "review"])
+def test_planner_cli_prints_kind_and_reset(planner_env: PipelineEnv, job: str,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+    env = planner_env
+    make_plan(env)
+    raw = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    raw["planner"]["env"].update(FAKE_CLAUDE_MODE="error", FAKE_CLAUDE_ERROR="429 resets at 2099-01-01T00:00:00Z")
+    env.config.path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    args = ["demo", "T2"] if job == "spec" else [env.run().id]
+    assert invoke(env, "planner", job, *args) == 2
+    error = capsys.readouterr().err
+    assert "kind=quota" in error and "reset_at=2099-01-01T00:00:00+00:00" in error
+    assert len(history(env)) == 1

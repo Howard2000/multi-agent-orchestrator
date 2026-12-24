@@ -165,7 +165,9 @@ class NotificationTracker:
         if "autopilot" in self.kinds:
             for run in autopilot_runs:
                 status = run["status"]
-                if status in {"completed", "stopped"}:
+                if run.get("dead") and run.get("restart_status") not in {"pending", "restarting"}:
+                    status = "dead"
+                if status in {"completed", "stopped", "dead"}:
                     milestone = run["milestone"]
                     title = f"Autopilot {milestone} {status}"
                     if status == "stopped":

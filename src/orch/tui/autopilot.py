@@ -152,6 +152,9 @@ class AutopilotView(Horizontal):
                           f"{_status(run)} · {run.get('stop_reason') or '—'}\n"
                           f"Current task: {run.get('current_task') or '—'}\n\n" + "\n".join(budget_lines(run)))
         lines = [content]
+        if waiting := run.get("waiting"):
+            lines.append(Content(f"\n\nWaiting for {waiting['reason']} until {waiting['until']} "
+                                 f"(retry {waiting['attempt']})"))
         if _status(run) in {"stopped", "dead"}:
             explanation = explain(run, cast("OrchApp", self.app).store)
             lines.append(Content(f"\n\n{explanation.summary}"))
