@@ -116,6 +116,10 @@ def _evidence(record: TaskRecord, events: list[dict]) -> str:
         else:
             result = "; ".join(event["violations"]) or "no violations"
             lines.append(f"- Audit: {result}, ignored {len(event.get('ignored', []))} validation outputs")
+    for event in events:
+        if event["type"] == "human" and event.get("action") == "accept_dependencies":
+            names = ", ".join(event["inputs"])
+            lines.append(f"- Changed dependency inputs {names} accepted by {event['by']} in round {event['round']}.")
     for name, status in acceptance_statuses(record, current):
         lines.append(f"- Acceptance check {name}: {status}")
     for event in reversed(current):
@@ -241,7 +245,7 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
 def review_pack(config: Config, record: TaskRecord, wt: Worktree, *, include_author: bool = False) -> Pack:
     """Prepare and record the exact review text, reusing an unchanged latest delivery."""
     try:
-        events = record.events.read({"check", "audit", "state", "pack"})
+        events = record.events.read({"check", "audit", "state", "pack", "human"})
         text, sections, omitted = _render(config, record, wt, events, include_author)
         author_included = "author" in sections
         path = _save(record, text, sections, omitted, author_included, events)

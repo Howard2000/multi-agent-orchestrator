@@ -26,12 +26,23 @@ def truncate(text: str, max_chars: int = 12000) -> str:
     return text[:max_chars - len(marker)] + marker
 
 
+def dependency_rule(project: Project) -> str:
+    if not project.prepare:
+        return ""
+    inputs = list(dict.fromkeys(name for entry in project.prepare for name in entry.inputs))
+    rule = "\n- Dependencies are already installed. Do not run package installs."
+    if inputs:
+        rule += f" Changing {', '.join(inputs)} stops the task until a person approves the change."
+    return rule
+
+
 def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                    mode: str = "orchestrator",
                    commands: list[tuple[str, str, str]] | None = None, exclusive: bool = False, *,
                    restart: bool = False, carried: list[open_issues.CarriedIssue] | None = None) -> str:
     forbidden = ", ".join(project.forbidden_paths) or "(none)"
     validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive)
+    validation_rule += dependency_rule(project)
     sections = [
         "You are the coding worker for this task.",
         "Rules:\n"

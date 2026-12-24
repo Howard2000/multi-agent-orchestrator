@@ -10,10 +10,10 @@ import time
 
 import psutil
 
-from orch import rejections, scheduler
+from orch import prepare, rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
 from orch.open_issues import normalize as normalize_open_issues
-from orch.pipeline import build_report, reopen_task, start_task
+from orch.pipeline import build_report, fail_dependency_change, reopen_task, start_task
 from orch.plan.handoff import write_task_note
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -188,6 +188,54 @@ def reopen(config: Config, store: TaskStore, task_id: str, *, reason: str = "",
         if profile is not None and profile not in config.profiles:
             raise OpsError(f"{config.path}: unknown profile {profile!r}", 400)
         reopen_task(record, reason, by, profile=profile)
+    return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
+
+
+def _dependency_change(config: Config, record: TaskRecord) -> tuple[Worktree, prepare.Decision]:
+    states = record.events.read({"state"})
+    errors = record.events.read({"error"})
+    if (record.state != State.FAILED or not states or states[-1].get("to") != "failed"
+            or states[-1].get("reason") != "dependency_change" or not errors
+            or errors[-1].get("reason") != "dependency_change" or errors[-1].get("round") != record.round):
+        raise OpsError(f"{record.id}: --dependencies requires a failed task with reason dependency_change", 409)
+    project = config.project(record.meta["project"])
+    wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"], record.meta["base_commit"])
+    try:
+        decision = prepare.inspect_task(project.prepare, wt)
+    except OSError as exc:
+        raise OpsError(f"{record.id}: cannot read prepare inputs: {exc}", 409) from exc
+    if decision.digest != errors[-1].get("digest") or not decision.changed_inputs:
+        raise OpsError(f"{record.id}: prepare inputs or commands changed after the task stopped", 409)
+    return wt, decision
+
+
+def dependency_preview(config: Config, store: TaskStore, task_id: str) -> tuple[prepare.Decision, str]:
+    wt, decision = _dependency_change(config, _load(store, task_id))
+    stats = []
+    for name in decision.changed_inputs:
+        options = ["--stat", "--no-ext-diff", "--no-textconv", "--no-color"]
+        stat = git(["--literal-pathspecs", "diff", *options, wt.base_commit, "--", name], wt.path)
+        if not stat and (wt.path / name).is_file():
+            stat = git(["diff", "--no-index", *options, "--", "NUL", name], wt.path, check=False)
+        stats.append(stat.rstrip())
+    return decision, "\n".join(stats)
+
+
+def accept_dependencies(config: Config, store: TaskStore, task_id: str, *, digest: str,
+                        launch: Launch, by: str, run_schedule: Schedule = scheduler.schedule) -> Submitted:
+    with _changing_queue(config):
+        record = _load(store, task_id)
+        wt, decision = _dependency_change(config, record)
+        if digest != decision.digest:
+            raise OpsError(f"{task_id}: dependency change differs from the preview", 409)
+        if (pid := record.meta.get("pid")) and psutil.pid_exists(pid):
+            raise OpsError(f"{task_id}: driver pid {pid} is still finishing", 409)
+        project = config.project(record.meta["project"])
+        blobs = prepare.normalized_inputs(project.prepare, wt, digest)
+        record.update(accepted_prepare=digest, accepted_prepare_blobs=blobs)
+        record.events.append("human", round=record.round, action="accept_dependencies", by=by,
+                             inputs=decision.changed_inputs, digest=digest)
+        reopen_task(record, "dependencies accepted", by)
     return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
 
 
@@ -601,6 +649,21 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
     skipped: list[str] = []
     patch = record.dir / "approved.patch"
     try:
+        # A checkout can reach review on an audit violation before validation,
+        # or change after review. Never publish an unaccepted dependency change.
+        accepted = record.meta.get("accepted_prepare")
+        accepted_blobs = record.meta.get("accepted_prepare_blobs") if accepted else None
+        if project.prepare and has_checkout and not mark_merged:
+            decision = prepare.inspect_task(project.prepare, wt)
+            if decision.blocked(accepted):
+                fail_dependency_change(record, decision)
+                (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+                raise OpsError(f"{record.id}: dependency_change, review with orch approve {record.id} --dependencies", 409)
+            if decision.digest != accepted:
+                accepted_blobs = None
+            elif accepted_blobs is None:
+                # Older acceptances recorded only the raw working-file digest.
+                accepted_blobs = prepare.normalized_inputs(project.prepare, wt, decision.digest)
         if merge and method == "rebase" and not has_checkout:
             raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
         if mark_merged:
@@ -639,6 +702,10 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                 sha = commit_all(wt, commit_message,
                                  exclude=exclude, exclude_globs=artifacts)
                 record.update(commit=sha)
+            if project.prepare:
+                # The published tree can differ from the working files, e.g. a
+                # worker commit masked by an unstaged restore or an excluded path.
+                prepare.verify_commit(project.prepare, wt, sha, accepted_blobs, accepted)
             if patch.exists():
                 skipped.append("patch")
             else:

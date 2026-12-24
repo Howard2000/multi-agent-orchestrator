@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 from typing import Any, NoReturn
 
@@ -232,6 +232,14 @@ class BuildSpec:
 
 
 @dataclass
+class PrepareSpec:
+    cmd: str
+    cwd: str = "."
+    timeout_sec: int = 600
+    inputs: list[str] = field(default_factory=list)
+
+
+@dataclass
 class CheckSpec:
     name: str
     cmd: str
@@ -286,6 +294,7 @@ class Project:
     protected_branches: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_BRANCHES))
     integration_prefix: str = "dev/"
     checks: list[CheckSpec] | None = None
+    prepare: list[PrepareSpec] = field(default_factory=list)
 
     def check_list(self) -> list[CheckSpec]:
         if self.checks is not None:
@@ -485,6 +494,26 @@ def _check_pattern(item: _Reader, parser: str) -> str | None:
     if unknown:
         item.fail("pattern", f"has unknown named groups: {', '.join(sorted(unknown))}")
     return pattern
+
+
+def _prepare(project: _Reader) -> list[PrepareSpec]:
+    if project.data.get("prepare", []) is None:
+        project.fail("prepare", "must be a list")
+    entries = []
+    for index, value in enumerate(project.items("prepare")):
+        item = _Reader(value, project.source, f"{project.prefix}.prepare[{index}]")
+        item.reject_unknown(set(PrepareSpec.__dataclass_fields__))
+        if item.data.get("inputs", []) is None:
+            item.fail("inputs", "must be a list")
+        inputs = item.strings("inputs")
+        for name in inputs:
+            path = PureWindowsPath(name)
+            if (not name.strip() or not path.parts or path.anchor or ".." in path.parts
+                    or any(char in name for char in "*?[]:\x00") or name.endswith(("/", "\\"))):
+                item.fail("inputs", f"expected a literal repository-relative file path, got {name!r}")
+        entries.append(PrepareSpec(item.string("cmd"), item.string("cwd", PrepareSpec.cwd),
+                                   item.integer("timeout_sec", PrepareSpec.timeout_sec), inputs))
+    return entries
 
 
 def _checks(project: _Reader) -> list[CheckSpec] | None:
@@ -724,7 +753,7 @@ def parse_config(data: dict, source: Path) -> Config:
             project_entries.fail("", "names must be nonempty strings")
         item = project_entries.section(name)
         item.reject_unknown({"repo", "base_branch", "worktree_root", "isolation", "sandbox",
-                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests", "checks",
+                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests", "checks", "prepare",
                              "worker_temp", "validation", "artifact_paths", "planning_dir",
                              "max_parallel_tasks", "exclusive_tests", "branch_name", "merge_method",
                              "delete_branch_after_merge", "protected_branches", "integration_prefix"})
@@ -766,9 +795,11 @@ def parse_config(data: dict, source: Path) -> Config:
             item.string("branch_name", DEFAULT_BRANCH_NAME),
             item.choice("merge_method", MERGE_METHODS, "merge-commit"),
             item.boolean("delete_branch_after_merge", False),
-            protected, prefix, checks=checks,
+            protected, prefix, checks=checks, prepare=_prepare(item),
         )
         project = projects[name]
+        if project.prepare and project.isolation != "worktree":
+            item.fail("prepare", "requires isolation: worktree")
         if re.search(r"[{}]", re.sub(r"\{(?:id|project|base)\}", "", project.branch_name)):
             item.fail("branch_name", "supports only {id}, {project}, and {base} placeholders")
         branch = project.task_branch("T-0001", project.base_branch)

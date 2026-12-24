@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from orch import packs, pipeline, planner
-from orch.config import BuildSpec, CheckSpec, Config, ConfigError, TestSpec as CommandTest, load_config
+from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
 from orch.quota import block_worker, clear_worker, worker_block
@@ -1215,3 +1215,102 @@ def test_inplace_prep_failure_keeps_worktree_diff_in_report(pipeline_env: Pipeli
     report = (pipeline_env.store.load("T1").dir / "report.md").read_text(encoding="utf-8")
     assert "(No worktree.)" not in report
     assert "README.md" in report
+
+
+def configure_install(env: PipelineEnv, name: str = "answer.txt") -> None:
+    project = env.config.project("demo")
+    with (project.repo / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
+        excludes.write("\ninstalled.tmp\n")
+    installer = env.root / "install.py"
+    installer.write_text(
+        "from pathlib import Path\n"
+        f"Path('installed.tmp').write_bytes(Path('{name}').read_bytes())\n", encoding="utf-8",
+    )
+    project.prepare = [PrepareSpec(f'{{python}} "{installer}"', inputs=[name])]
+    check = env.root / "installed.py"
+    check.write_text(
+        "from pathlib import Path\n"
+        f"assert Path('installed.tmp').read_bytes() == Path('{name}').read_bytes()\n", encoding="utf-8",
+    )
+    project.checks = [CheckSpec("installed", f'{{python}} "{check}"')]
+
+
+def test_prepare_once_through_fix_and_rework(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    configure_install(env, "protected.txt")
+    project = env.config.project("demo")
+    assert project.checks
+    project.checks.append(CheckSpec("answer", env.command))
+    sequence(env, monkeypatch, "broken,fixed,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    comments = env.root / "comments.md"
+    comments.write_text("Check again.", encoding="utf-8")
+    record.update(review_comments_path=str(comments))
+    record.transition(State.CHANGES_REQUESTED)
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW
+    events = record.events.read({"prepare", "agent_turn"})
+    assert [event["type"] for event in events] == ["prepare", "agent_turn", "agent_turn", "agent_turn"]
+    assert events[0]["round"] == 1 and events[0]["ok"] and events[0]["changed_inputs"] == []
+    assert Path(events[0]["log_path"]).is_file()
+    assert all("Do not run package installs" in turn["stdin"] for turn in env.history())
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_prepare_failure(pipeline_env: PipelineEnv, timeout: bool) -> None:
+    env = pipeline_env
+    action = "import time; time.sleep(30)" if timeout else "raise SystemExit(5)"
+    env.config.project("demo").prepare = [
+        PrepareSpec(f'{{python}} -c "print(123, flush=True); {action}"', timeout_sec=1 if timeout else 30),
+    ]
+    record = env.run()
+    assert record.state == State.FAILED and not record.events.read({"agent_turn", "check"})
+    assert record.events.read({"state"})[-1]["reason"] == "prepare_failed"
+    event, = record.events.read({"prepare"})
+    assert not event["ok"] and event["timed_out"] == timeout
+    error, = record.events.read({"error"})
+    assert error["reason"] == "prepare_failed"
+    if not timeout:
+        assert "123" in error["log_tail"]
+
+
+def test_prepare_block_reopen_and_restore(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    configure_install(env)
+    record = env.run()
+    for attempt in range(2):
+        if attempt:
+            pipeline.drive_task(env.config, pipeline.reopen_task(record))
+        assert record.state == State.FAILED
+        assert record.events.read({"state"})[-1]["reason"] == "dependency_change"
+        error = record.events.read({"error"})[-1]
+        assert error["changed_inputs"] == ["answer.txt"] and len(error["digest"]) == 64
+        assert "orch approve T1 --dependencies" in error["hint"]
+        assert not record.events.read({"check"}) and "accepted_prepare" not in record.meta
+        assert len(record.events.read({"prepare"})) == len(env.history()) == 1
+    path = Path(record.meta["worktree"]) / "answer.txt"
+    path.write_bytes((env.config.project("demo").repo / path.name).read_bytes())
+    pipeline.drive_task(env.config, pipeline.reopen_task(record))
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    assert len(record.events.read({"prepare"})) == 1 and not record.meta.get("accepted_prepare")
+
+
+def test_worker_restores_prepare_input(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    configure_install(env)
+    run_turn = pipeline._TaskDriver._run_worker_turn
+
+    def restore(driver: pipeline._TaskDriver, prompt: str, cwd: Path) -> WorkerTurn:
+        path = cwd / "answer.txt"
+        original = path.read_bytes()
+        turn = run_turn(driver, prompt, cwd)
+        assert path.read_bytes() != original
+        path.write_bytes(original)
+        return turn
+
+    monkeypatch.setattr(pipeline._TaskDriver, "_run_worker_turn", restore)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    assert len(record.events.read({"prepare"})) == 1
+    assert not record.events.read({"human", "error"})

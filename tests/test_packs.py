@@ -204,3 +204,16 @@ def test_fixed_sections_never_truncated(review: Review) -> None:
         review_pack(config, record, wt)
     assert not (record.dir / "packs").exists()
     assert record.events.read() == before and record.state == State.AWAITING_REVIEW
+
+
+def test_dependency_evidence(review: Review) -> None:
+    config, record, wt = review
+    record.update(round=2)
+    original = review_pack(config, record, wt).text
+    record.events.append("human", round=1, action="reopen", by="cli")
+    assert review_pack(config, record, wt).text == original
+    record.events.append("human", round=1, action="accept_dependencies", by="demo",
+                         inputs=["demo.lock"], digest="abc")
+    text = review_pack(config, record, wt).text
+    evidence = text.split("## Evidence")[1].split("## Diff")[0]
+    assert "demo.lock accepted by demo" in evidence

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
-from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, Project, TestSpec as Spec
+from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, PrepareSpec, Project, TestSpec as Spec
 from orch.workers import get_worker, merge_env
 
 
@@ -914,3 +914,25 @@ def test_antigravity_worker_validation(data: dict, tmp_path: Path, worker: dict,
     data["workers"] = {"test": worker}
     with pytest.raises(ConfigError, match=f"workers.test.{field}"):
         parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_prepare(project_data: dict, tmp_path: Path) -> None:
+    source = tmp_path / "orch.yaml"
+    demo = project_data["projects"]["demo"]
+    assert parse_config(project_data, source).project("demo").prepare == []
+    demo["prepare"] = [{"cmd": "{python} demo.py"}, {"cmd": "{python} install.py", "cwd": "src",
+                                                       "timeout_sec": 42, "inputs": ["src/demo.lock"]}]
+    assert parse_config(project_data, source).project("demo").prepare == [
+        PrepareSpec("{python} demo.py"), PrepareSpec("{python} install.py", "src", 42, ["src/demo.lock"]),
+    ]
+    demo["isolation"] = "in-place"
+    with pytest.raises(ConfigError, match="projects.demo.prepare.*worktree"):
+        parse_config(project_data, source)
+
+
+@pytest.mark.parametrize("value", [None, 1, [1], [""], ["."], ["/demo"], ["C:/demo"], [r"..\demo"],
+                                   ["src/../demo"], ["*.txt"], ["demo?"], ["demo[0]"]])
+def test_prepare_inputs(project_data: dict, tmp_path: Path, value: object) -> None:
+    project_data["projects"]["demo"]["prepare"] = [{"cmd": "{python} demo.py", "inputs": value}]
+    with pytest.raises(ConfigError, match=r"projects.demo.prepare\[0\].inputs"):
+        parse_config(project_data, tmp_path / "orch.yaml")
