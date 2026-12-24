@@ -45,7 +45,7 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
 2. **提交**：`orch submit {{TASKS_DIR}}/<id>.md`
 3. **后台等待**：用 `run_in_background` 执行 `orch wait <id>`，等完成通知，**不要轮询**。编译/测试可能很久。
    - worker 额度耗尽时，任务可能在 `coding`/`fixing` 暂停至额度刷新。用 `orch quota` 查看；`orch wait` 会继续等待，请勿因此中止或重开任务。
-4. **审查**：`orch report <id>`（轮次、编译/测试、审计、Codex 报告）和 `orch diff <id>`（已排除编译产物）。自己读 diff 判断逻辑是否正确；测试通过不等于功能正确。
+4. **审查**：`orch pack <id> --for review` 把任务说明、项目规则、本轮检查与审计结果和 diff 汇总到一份文档中。自己读 diff 判断逻辑是否正确，若有省略的文件，到 worktree 中查看。也可用 `orch report <id>` 查看各轮结果和 Codex 报告，用 `orch diff <id>` 查看完整改动（已排除编译产物）。
    - 有问题：把意见**一次写全**到一个 md 文件，运行 `orch review <id> --request-changes <文件> --category <类别>`。可多次加 `--category` 或用逗号分隔，类别有 `requirements`、`correctness`、`tests`、`scope`、`conventions`、`encoding`、`build`、`docs`、`other`。如果问题可能反复出现，加 `--lesson "<一句可写进 standing rules 的通用规则>"`。然后回到第 3 步。用 `orch rejections <project>` 查看反复出现的打回类别。
    - 没问题：先把**决策与原因**写到一个 md 文件（为什么这样改、考虑过并放弃的方案、遗留问题/后续任务），再 `orch review <id> --pass --notes <文件>`（→ `awaiting_human`），向用户汇报改了什么、为什么、还有什么风险。这份记录会进入合入时生成的交接文件，是后来者理解这次改动的主要依据，不要省略。
 5. **批准与合入只能由用户本人执行。** 你不能也不要尝试运行这两个子命令。`orch autopilot start`、`orch autopilot resume` 和 `orch autopilot accept` 也只能由用户本人执行，Claude 可以运行 `orch autopilot status`、`orch autopilot show` 和 `orch autopilot stop`。汇报时告诉用户下一步：

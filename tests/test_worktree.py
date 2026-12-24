@@ -5,7 +5,7 @@ import pytest
 
 from orch.worktree import (
     ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, changed_files, create_worktree,
-    diff, export_patch, git, glob_match, in_place, open_worktree, remove_worktree,
+    diff, diff_bytes, diff_files, export_patch, git, glob_match, in_place, open_worktree, remove_worktree,
     snapshot, commit_all,
 )
 
@@ -221,6 +221,10 @@ def test_diff_export_and_index(wt: Worktree, tmp_path: Path) -> None:
     (wt.path / "binary.bin").write_bytes(b"\0\xff\x01")
     status = git(["status", "--porcelain=v1", "-z"], wt.path)
     index = git(["ls-files", "--stage", "-z"], wt.path)
+    entries = diff_files(wt)
+    assert len(entries) == 3 and all(entry.startswith(b"diff --git ") for entry in entries)
+    assert b"GIT binary patch" in entries[1]
+    assert b"".join(entries) == diff_bytes(wt)
     patch = diff(wt)
     assert "+working version" in patch and "+untracked content" in patch
     assert "new file mode" in patch and "目录/new file.txt" in patch

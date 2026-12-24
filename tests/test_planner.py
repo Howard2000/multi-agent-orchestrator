@@ -247,6 +247,7 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     record = env.run()
     worktree = Path(record.meta["worktree"])
     (worktree / "answer.txt").write_text("é" * 1000 + "diff beyond cap", encoding="utf-8")
+    (worktree / "small.txt").write_bytes(b"small change\n")
     (worktree / "protected.txt").write_text("excluded validation output", encoding="utf-8")
     (worktree / "artifact.log").write_text("excluded artifact", encoding="utf-8")
     previous = record.dir / "previous.md"
@@ -262,11 +263,15 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     prompt = received["stdin"]
     for category, help_text in rejections.CATEGORY_HELP.items():
         assert f"- {category}: {help_text}" in prompt
-    for marker in ("Task description:", "Report:", "Billable tokens:", "diff --git",
-                   "[diff truncated]", "Previous review feedback", 'Review rounds used: 1 /',
+    delivery, = record.events.read({"pack"})
+    assert prompt == (record.dir / delivery["path"]).read_text(encoding="utf-8")
+    assert delivery["omitted"] == ["answer.txt"] and not delivery["author_included"]
+    for marker in ("## Instructions", "## Task", "## Evidence", "## Previous comments",
+                   "## Diff", "diff --git a/small.txt b/small.txt", "+small change", "Omitted patches",
+                   "answer.txt", "Previous review feedback", "Review rounds used: 1 /",
                    '"verdict": "pass" | "changes_requested"'):
         assert marker in prompt
-    for marker in ("diff beyond cap", "protected.txt", "artifact.log"):
+    for marker in ("diff beyond cap", "protected.txt", "artifact.log", "Billable tokens:", "diff --git a/answer.txt"):
         assert marker not in prompt
     assert env.store.load(record.id).state == State.AWAITING_REVIEW
     assert env.store.load(record.id).meta["tokens_billable"] == tokens
@@ -286,6 +291,22 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     else:
         assert updated.state == State.CHANGES_REQUESTED
         assert Path(updated.meta["review_comments_path"]).read_text(encoding="utf-8") == result.comments
+
+
+def test_review_pack_error_logs_failure(planner_env: PipelineEnv) -> None:
+    env = planner_env
+    record = env.run()
+    rules = env.root / "large.md"
+    rules.write_text("x" * (201 * 1024), encoding="utf-8")
+    env.config.project("demo").standing_rules = rules
+    with pytest.raises(planner.PlannerError, match="rules="):
+        planner.review_task(env.config, env.store, record.id)
+    event, = record.events.read({"planner"})
+    assert not event["ok"] and "rules=" in event["error"]
+    assert event["tokens_in"] == 0 and event["verdict"] is None
+    assert not record.events.read({"pack"})
+    assert not (env.root / "planner.jsonl").exists()
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
 
 
 def test_review_failure_event(planner_env: PipelineEnv) -> None:
