@@ -48,7 +48,7 @@ M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-010、O-015…O-017、O-019 �
 - 路线图：`ROADMAP.md` 与 `planning/plans/orch.yaml`（`uv run orch --config planning/orch.yaml progress orch`）；完成或调整计划时同步更新这两个文件。
 
 ## 核心架构要点
-- 状态机（§2）：draft→queued→preparing→coding→building→testing→auto_review→awaiting_review→review_passed→awaiting_human→（approved：已批准未合入）→merged；build/test 失败进入 `fixing`，编排器把去重后的前 N 条错误（file:line + msg）自动 `codex exec resume` 回灌，不消耗 Claude token，上限 `max_fix_rounds`；超时/超预算/审计违规→failed（保留 worktree）。
+- 状态机（§2）：draft→queued→preparing→coding→checking→auto_review→awaiting_review→review_passed→awaiting_human→（approved：已批准未合入）→merged；`checking` 按顺序执行 `checks`（或由 `build`/`tests` 转换的列表），失败进入 `fixing`，编排器把去重后的前 N 条错误（file:line + msg）自动 `codex exec resume` 回灌，不消耗 Claude token，上限 `max_fix_rounds`；超时/超预算/审计违规→failed（保留 worktree）。
 - 隔离（§3）：每任务 worktree `<worktree_root>/<task-id>`，分支 `orch/<task-id>`；每轮前后审计 HEAD 与 dirty 文件哈希，检查 `forbidden_paths` 和 `max_changed_files`。
 - 事件（§6）：每任务 `events.jsonl` 追加写，是看板与评测统计的**唯一数据源**；新增功能应通过新增事件类型而非旁路状态。
 - 存储：文件即数据库 `~/.orch/tasks/<id>/{meta.json,events.jsonl,rounds/r<N>.*}`。

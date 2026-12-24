@@ -13,13 +13,10 @@ Dates are targets, not promises.
 
 Richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
 
-## Next: neutral events and checks
+## Done since 0.2.1
 
 - **Worker-neutral events**: turns and commands are logged as `agent_turn` and `agent_event` for every worker. Old logs stay readable without being rewritten.
 - **One list of checks**: a project can configure an ordered `checks` list (type checker, linter, tests) with parsers for tsc, ESLint, MSBuild and custom patterns. `build` and `tests` keep working. `orch doctor` probes the checks in the sandbox so that `agent+verify` works with them.
-
-## Done since 0.2.1
-
 - **Statistics (M4)**: `orch stats` (rejection rate, tokens and wall time per merged task by profile and tag) and `orch rejections` (review rejections classified by the reviewer, recurring lessons appended to standing rules). The first milestone completed end to end by Autopilot and accepted by a human.
 
 ## Released
