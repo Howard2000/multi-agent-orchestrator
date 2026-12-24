@@ -41,6 +41,8 @@ tasks:
   # Found in the MS-polish run (2026-12-15): stale TUI config, resume keeps old budgets, timed-out tests
   # counted as passed by default, planner asking Codex to run the full suite, merged-to-base items = foreign.
   - { id: O-021, milestone: MS-autopilot2, title: "Autopilot fixes: TUI start/resume reloads config; resume refreshes budgets from config; items already merged to base and contained in the integration branch count as done; planner prompt never asks Codex to run the full suite; tests default to timeout_is_pass false", start: 2027-01-12, days: 2 }
+  # Found in the MS-neutral run (2026-12-24): O-026 failed verification after its merge and could not be reopened.
+  - { id: O-027, milestone: MS-autopilot2, title: "Reopen a task whose approval commit was not merged without a false HEAD moved violation", start: 2027-01-12, days: 1 }
   # Neutral event names first, then one check model behind build and tests. Readers learn the new event and
   # state (O-026) before the pipeline writes them (O-024), so the suite stays green after every task.
   - { id: O-022, milestone: MS-neutral, title: "Worker-neutral event names (agent_turn, agent_event) with read compatibility for old logs", start: 2026-12-24, days: 2 }
