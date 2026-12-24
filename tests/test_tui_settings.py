@@ -1,6 +1,7 @@
 """Local YAML editing, file boundaries and Settings interactions."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 import subprocess
 from threading import Event
@@ -149,11 +150,43 @@ def test_git_commits_only_config(path: Path) -> None:
     assert not git_status(path)["dirty"]
 
 
+async def until(predicate: Callable[[], object]) -> None:
+    async with asyncio.timeout(10):
+        while not predicate():
+            await asyncio.sleep(0.025)
+
+
+async def click(app: OrchApp, pilot: Pilot, selector: str) -> None:
+    # Textual ignores a click while the animation of the previous one is still active.
+    await until(lambda: any(not button.disabled and not button.has_class("-active")
+                            for button in app.screen.query(selector).results(Button)))
+    assert await pilot.click(selector)
+
+
+async def switch(app: OrchApp, pilot: Pilot, action: Awaitable[object]) -> None:
+    """Await an action that opens or closes a dialog, then the resulting screen."""
+    screen = app.screen
+    await action
+    await until(lambda: app.screen is not screen and (len(app.screen_stack) == 1 or app.screen.query("#confirm")))
+    await pilot.pause()
+
+
+def rows(app: OrchApp) -> int:
+    return sum(table.row_count for table in app.query("#settings-table").results(DataTable))
+
+
 async def section(app: OrchApp, pilot: Pilot, title: str) -> None:
     options = app.query_one("#settings-sections", OptionList)
+    # The list belongs to the previous scope until its form has been rebuilt.
+    await until(lambda: any(option.id == title for option in options.options))
+    view = app.query_one(settings.SettingsView)
+    form = app.query_one(settings.SettingsForm)
+    changed, old = view.section != title, list(form.children)
     options.highlighted = options.get_option_index(title)
     options.focus()
     await pilot.press("enter")
+    if changed:
+        await until(lambda: view.section == title and form.children and form.children[0] not in old)
     await pilot.pause()
 
 
@@ -192,9 +225,9 @@ def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.Monke
             assert not note.display
             field.focus()
             assert not app.query_one("#settings-save", Button).disabled, str(app.query_one("#settings-validation", Static).content)
-            await pilot.press("ctrl+s")
+            await switch(app, pilot, pilot.press("ctrl+s"))
             assert "+  max_parallel_workers: 4" in str(app.screen.query_one("#settings-diff", Static).content)
-            await pilot.click("#confirm")
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             assert load_config(path).limits.max_parallel_workers == 4
             hints = str(app.query_one("#settings-hints", Static).content)
             assert "press R" in hints and "press C" in hints
@@ -209,17 +242,17 @@ def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.Monke
             stop.assert_called_once_with(config.server.data_dir, 10.0)
             restarted, host, port, _ = start.call_args.args
             assert (restarted.limits.max_parallel_workers, host, port) == (4, "127.0.0.1", 8765)
-            await pilot.press("C")
+            await switch(app, pilot, pilot.press("C"))
             app.screen.query_one("#commit-message", Input).value = "reviewed settings"
-            await pilot.click("#confirm")
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             stage.assert_called_once_with(path, "reviewed settings")
 
             app.query_one("#commit-after-save", Switch).value = True
             app.query_one("#field-max-parallel-workers", Input).value = "5"
             await pilot.pause()
             assert not app.query_one("#settings-save", Button).disabled, str(app.query_one("#settings-validation", Static).content)
-            await pilot.press("ctrl+s")
-            await pilot.click("#confirm")
+            await switch(app, pilot, pilot.press("ctrl+s"))
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             stage.assert_called_with(path, "orch settings: limits.max_parallel_workers")
             await section(app, pilot, "Profiles")
             app.query_one("#settings-table", DataTable).move_cursor(row=1)
@@ -287,41 +320,39 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
         async with app.run_test(size=(120, 45)) as pilot:
             await pilot.press("comma")
             await section(app, pilot, "Profiles")
-            await pilot.click("#entry-add")
+            await switch(app, pilot, click(app, pilot, "#entry-add"))
             app.screen.query_one("#field-name", Input).value = "cancelled"
-            await pilot.click("#cancel")
-            assert app.query_one("#settings-table", DataTable).row_count == 2
-            await pilot.click("#entry-add")
+            await switch(app, pilot, click(app, pilot, "#cancel"))
+            assert rows(app) == 2
+            await switch(app, pilot, click(app, pilot, "#entry-add"))
             app.screen.query_one("#field-name", Input).value = "extra"
             app.screen.query_one("#field-model", Input).value = "new-model"
-            await pilot.click("#confirm")
-            table = app.query_one("#settings-table", DataTable)
-            assert table.row_count == 3
-            table.move_cursor(row=2)
-            await pilot.click("#entry-remove")
-            assert app.query_one("#settings-table", DataTable).row_count == 2
+            await switch(app, pilot, click(app, pilot, "#confirm"))
+            await until(lambda: rows(app) == 3)
+            app.query_one("#settings-table", DataTable).move_cursor(row=2)
+            await click(app, pilot, "#entry-remove")
+            await until(lambda: rows(app) == 2)
 
             await section(app, pilot, "Routing")
-            await pilot.click("#entry-add")
+            await switch(app, pilot, click(app, pilot, "#entry-add"))
             app.screen.query_one("#field-tags", TextArea).text = "core\nfix"
-            await pilot.click("#confirm")
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             await pilot.press("2")
             await section(app, pilot, "Tests")
-            await pilot.click("#entry-add")
+            await switch(app, pilot, click(app, pilot, "#entry-add"))
             app.screen.query_one("#field-name", Input).value = "unit"
             app.screen.query_one("#field-cmd", TextArea).text = "cmd1\ncmd2"
             # The long row dialog scrolls to reveal its Apply action.
             app.screen.query_one("#confirm").focus()
-            await pilot.press("enter")
-            table = app.query_one("#settings-table", DataTable)
-            assert table.row_count == 2
-            table.move_cursor(row=1)
-            await pilot.click("#entry-edit")
+            await switch(app, pilot, pilot.press("enter"))
+            await until(lambda: rows(app) == 2)
+            app.query_one("#settings-table", DataTable).move_cursor(row=1)
+            await switch(app, pilot, click(app, pilot, "#entry-edit"))
             app.screen.query_one("#field-pass-if-log-forbid", TextArea).text = "Failure"
             app.screen.query_one("#confirm").focus()
-            await pilot.press("enter")
-            await pilot.press("ctrl+s")
-            await pilot.click("#confirm")
+            await switch(app, pilot, pilot.press("enter"))
+            await switch(app, pilot, pilot.press("ctrl+s"))
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             config = load_config(path)
             assert config.routing.rules[0].tags == ["core", "fix"]
             test = config.project("sample").tests[1]
@@ -333,15 +364,16 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
             assert not app.query_one("#field-delete-branch-after-merge", Switch).value
             app.query_one("#field-base-branch", Input).value = "unsaved"
             await pilot.pause()
-            await pilot.press("ctrl+s")
+            await switch(app, pilot, pilot.press("ctrl+s"))
             external = path.read_bytes().replace(b"base_branch: main", b"base_branch: external")
             path.write_bytes(external)
-            await pilot.click("#confirm")
+            await switch(app, pilot, click(app, pilot, "#confirm"))
             assert path.read_bytes() == external
             assert app.query_one("#conflict-line").display
             assert app.query_one("#settings-save", Button).disabled
-            await pilot.click("#settings-reload")
-            assert app.query_one("#field-base-branch", Input).value == "external"
+            await click(app, pilot, "#settings-reload")
+            await until(lambda: any(field.value == "external"
+                                    for field in app.query("#field-base-branch").results(Input)))
             assert not app.query_one("#conflict-line").display
     asyncio.run(exercise())
 
