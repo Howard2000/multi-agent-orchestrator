@@ -13,6 +13,12 @@ Dates are targets, not promises.
 
 Richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
 
+## Next: review packs and a replaceable reviewer
+
+- **Review pack**: every reviewer, whether agent or person, gets the same document with the task, rules, results and diff. orch records what was given.
+- **Open issues**: a passing review can leave notes for later tasks, and those tasks receive them.
+- **Replaceable reviewer**: run reviews with any worker profile that can work read-only, starting with Codex. Claude Code stays the default.
+
 ## Done since 0.2.1
 
 - **Worker-neutral events**: turns and commands are logged as `agent_turn` and `agent_event` for every worker. Old logs stay readable without being rewritten.

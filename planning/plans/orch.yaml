@@ -11,6 +11,7 @@ milestones:
   - { id: MS-polish, title: "TUI polish, part 2 (autopilot run)", due: 2027-01-11 }
   - { id: MS-autopilot2, title: "Autopilot fixes from the MS-polish run", due: 2027-01-13 }
   - { id: MS-neutral, title: "Worker-neutral events and one ordered list of checks", due: 2027-01-05 }
+  - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
   - { id: MS-map, title: "Project map as a Settings tour (design to be discussed)", due: 2027-01-20 }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
 tasks:
@@ -50,3 +51,7 @@ tasks:
   - { id: O-026, milestone: MS-neutral, title: "Readers understand check events and the checking state", start: 2026-12-28, days: 2, depends_on: [O-023] }
   - { id: O-024, milestone: MS-neutral, title: "Run an ordered list of checks: checks config, pipeline, integration, acceptance", start: 2026-12-30, days: 3, depends_on: [O-026] }
   - { id: O-025, milestone: MS-neutral, title: "orch doctor probes configured checks so they can use agent+verify", start: 2027-01-02, days: 1, depends_on: [O-024] }
+  # Review packs (docs/review-packs.md). Run after O-027, which fixes recovery after a failed merge verification.
+  - { id: O-028, milestone: MS-packs, title: "Review pack: one vendor-neutral document for every reviewer, with a record of what was given", start: 2027-01-14, days: 2 }
+  - { id: O-029, milestone: MS-packs, title: "Open issues: a passing review can leave notes for later tasks, and those tasks receive them", start: 2027-01-16, days: 2, depends_on: [O-028] }
+  - { id: O-030, milestone: MS-packs, title: "Replaceable reviewer: roles.reviewer runs any read-only worker profile", start: 2027-01-18, days: 3, depends_on: [O-028] }
