@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Worktree dependencies**
+- Configure `prepare` commands and their inputs for tasks, integration verification and doctor. A worker's input changes require human approval with `orch approve <id> --dependencies` before installation.
+
 **Review packs**
 - Set `roles.reviewer.profile` to review with a read-only Codex or Claude Code profile. Reports flag reviews by the same worker and model. A reviewer that changes the worktree invalidates the checks and fails the task. Autopilot stops on reviewer quota exhaustion and retries the review on resume.
 - A passing review can leave up to 10 notes for later tasks with `orch review <id> --pass --open-issues FILE` or the planner's `open_issues` field. Each note has `text` and an optional `for` task id. After merge, notes reach the named task or, by default, direct dependents. The spec writer, worker and reviewer receive them. `orch progress` warns about unknown targets.

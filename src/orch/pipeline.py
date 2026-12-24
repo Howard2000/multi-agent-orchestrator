@@ -12,14 +12,14 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues
+from orch import open_issues, prepare
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
-from orch.prompts import fix_prompt, initial_prompt, review_prompt
+from orch.prompts import dependency_rule, fix_prompt, initial_prompt, review_prompt
 from orch.quota import block_worker, clear_worker, worker_block
 from orch.runner import CheckResult, check_groups, expand, format_issues, log_tail, run_check, split_command
 from orch.states import State, TERMINAL
@@ -112,6 +112,16 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
     return record
 
 
+def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **state_fields: object) -> None:
+    record.events.append(
+        "error", round=record.round, reason="dependency_change", digest=decision.digest,
+        changed_inputs=decision.changed_inputs,
+        message="Dependency inputs changed: " + ", ".join(decision.changed_inputs),
+        hint=f"Review the changes and run orch approve {record.id} --dependencies to accept.",
+    )
+    record.transition(State.FAILED, reason="dependency_change", **state_fields)
+
+
 def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
                 profile: str | None = None) -> TaskRecord:
     """Queue a failed task for verification or a fresh session in its preserved checkout."""
@@ -127,6 +137,8 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
         raise StoreError(f"{record.id}: driver pid {pid} is still finishing")
     previous_reason = next((event.get("reason") for event in reversed(record.events.read({"state"}))
                             if event.get("to") == State.FAILED.value), None)
+    if previous_reason == "dependency_change" and record.meta.get("accepted_prepare"):
+        restart = False
     auto = by == "auto"
     fields = {"reason": reason, "previous_reason": previous_reason}
     approval_updates: dict[str, str | None] = {}
@@ -414,7 +426,7 @@ class _TaskDriver:
         if not self.rework:
             return self.first_prompt
         comments = Path(self.record.meta["review_comments_path"]).read_text(encoding="utf-8-sig")
-        return review_prompt(comments, self.validation_mode, commands, self.exclusive)
+        return review_prompt(comments, self.validation_mode, commands, self.exclusive) + dependency_rule(self.project)
 
     def _run_sandbox_preflight(self, wt: Worktree) -> bool:
         worker_config = self.config.workers.get(self.profile.worker)
@@ -535,6 +547,36 @@ class _TaskDriver:
             self.abort.set()
         return result
 
+    def _prepare_dependencies(self, wt: Worktree) -> bool:
+        if not self.project.prepare:
+            return True
+        if self._cancelled() or self._expired():
+            return False
+        with self._track_child("prepare") as on_spawn:
+            result = prepare.run(
+                self.project.prepare, wt, self.record.round_path(self.round, "prepare.log"),
+                task=True, accepted=self.record.meta.get("accepted_prepare"), abort=self.abort,
+                on_spawn=on_spawn, stop=lambda: self._cancelled() or self._expired(),
+            )
+        for step in result.steps:
+            self.record.events.append(
+                "prepare", round=self.round, ok=step.ok and (step is not result.steps[-1] or result.ok),
+                exit=step.exit_code, timed_out=step.timed_out, duration_s=step.duration_s,
+                log_path=str(step.log_path), changed_inputs=result.changed_inputs,
+            )
+        if self.record.state in TERMINAL or self._cancelled() or self._expired():
+            return False
+        if result.blocked:
+            fail_dependency_change(self.record, result.blocked, **self._resume_state_fields())
+            return False
+        if not result.ok:
+            tail = result.tail()
+            self.record.events.append("error", round=self.round, reason="prepare_failed",
+                                      message=f"{result.error}\n{tail}".rstrip(), log_tail=tail)
+            self._transition(State.FAILED, reason="prepare_failed")
+            return False
+        return True
+
     def _validate_checks(self, worktree: Path) -> CheckResult | None:
         self._transition(State.CHECKING)
         index = 0
@@ -563,7 +605,7 @@ class _TaskDriver:
         if result.violations:
             self._review_ready(reason="audit_violation")
             return True, "", ""
-        if self._expired():
+        if self._expired() or not self._prepare_dependencies(wt):
             return True, "", ""
 
         if not self.checks:
@@ -618,6 +660,8 @@ class _TaskDriver:
         prompt = fix_prompt(name, feedback, self.round, self.validation_mode, self.exclusive)
         if switched:
             prompt = self.first_prompt + "\n\n## Previous attempt\n\n" + prompt
+        else:
+            prompt += dependency_rule(self.project)
         self.verify_only = False
         self.round += 1
         return fix_rounds, prompt
@@ -656,6 +700,8 @@ class _TaskDriver:
                 return self.record
             self.round = self.record.round if self.verify_only or self.restart else self.record.round + 1
             self.record.update(round=self.round)
+            if not self._prepare_dependencies(wt):
+                return self.record
             self._transition(State.CODING, validation_mode=self.validation_mode)
             if not self._run_sandbox_preflight(wt):
                 return self.record

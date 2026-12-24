@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from orch import autopilot, integration, ops, pipeline
+from orch import autopilot, integration, ops, pipeline, prepare
 from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
@@ -18,7 +18,7 @@ from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, create_worktree, git
 from test_autopilot import plan
-from test_pipeline import PipelineEnv, pipeline_env
+from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
 def tip(directory: Path, ref: str = "HEAD") -> str:
@@ -673,3 +673,26 @@ def test_only_human_interfaces_call_accept() -> None:
             if qualified or imported:
                 callers.add(path.relative_to(package).as_posix())
     assert callers == {"cli.py", "tui/app.py"}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_merged_dependencies(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                             ready: tuple[TaskRecord, Worktree], fail: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    target = Path(registered.worktree)
+    original = tip(target)
+    project = env.config.project("demo")
+    if fail:
+        project.prepare[0].cmd = '{python} -c "raise SystemExit(2)"'
+    record.update(accepted_prepare=prepare.digest(project.prepare, wt.path))
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert Path(result.logs[0]).name == "verify.prepare.log"
+    if fail:
+        assert not result.ok and result.failure == "integration_verify_failed" and tip(target) == original
+        assert record.events.read({"error"})[-1]["step"] == "prepare" and len(result.logs) == 1
+    else:
+        assert result.ok and result.verified
+        assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
+        assert Path(result.logs[1]).name == "verify.installed.log"

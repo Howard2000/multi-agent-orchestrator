@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 from yaml import SafeLoader
 
 from orch.config import (AntigravityConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
-                         PassIf, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
+                         PassIf, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
@@ -356,6 +356,8 @@ class ConfigDoc:
                 schema = PassIf
             case ("projects", _, "tests", _, _):
                 schema = TestSpec
+            case ("projects", _, "prepare", _, _):
+                schema = PrepareSpec
             case ("projects", _, "checks", _, _):
                 schema = CheckSpec
             case ("projects", _, "planning_dir"):

@@ -99,6 +99,9 @@ projects:
     forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
     max_changed_files: 15
     standing_rules: rules/example.md
+    # Install dependencies outside the sandbox in each worktree. List all files that affect installation.
+    # prepare:
+    #   - { cmd: npm.cmd ci, timeout_sec: 600, inputs: [package.json, package-lock.json] }
     # This ordered checks list replaces build and tests.
     # checks:
     #   - name: build

@@ -96,6 +96,8 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
    ```
 4. **Approve and merge (human only)** — `orch approve T-0007 --merge`, or press `a` in the TUI. Approving without merging leaves the task `approved`; merge later with `orch merge` (`m` in the TUI) or by hand — orch detects manual merges.
 
+For local dependencies, add `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
+
 ### Let Claude Code or Antigravity drive
 
 ```powershell

@@ -16,7 +16,7 @@ import time
 from urllib.parse import quote
 from uuid import uuid4
 
-from orch import runner
+from orch import prepare, runner
 from orch.config import CheckSpec, CodexConfig, Config, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
@@ -350,6 +350,14 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         (wt.path / ORCH_TMP).mkdir(exist_ok=True)
         return "ok", str(wt.path)
 
+    def prepare_worktree() -> tuple[str, str]:
+        assert wt is not None
+        log = wt.path / ORCH_TMP / "doctor" / "prepare.log"
+        result = prepare.run(project.prepare, wt, log, abort=abort)
+        if not result.ok:
+            return "fail", f"{result.error}\n{result.tail()}".rstrip()
+        return "ok", "Dependencies prepared"
+
     def sandbox_command(args: list[str], cwd: Path, env: dict[str, str] | None,
                         timeout: float, name: str) -> tuple[ProcResult, str, Path]:
         assert wt is not None
@@ -496,16 +504,19 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         check("worker_version", version)
         repository = check("repo", repo)
         checkout = check("worktree", worktree, None if repository.status == "ok" else "repo unavailable")
+        unavailable = ("disabled by --no-build" if not build else
+                       "worktree unavailable" if checkout.status != "ok" else None)
+        prepare_failed = bool(project.prepare) and check("prepare", prepare_worktree, unavailable).status == "fail"
+        if prepare_failed:
+            unavailable = "prepare failed"
         write_skip = preflight_skip or sandbox_unavailable
         if write_skip is None and project.isolation == "worktree" and checkout.status != "ok":
             write_skip = "worktree unavailable"
         write_check = check("sandbox_write", sandbox_write, write_skip)
         if write_check.status != "skip":
             report.capabilities["sandbox_write"] = write_check.status == "ok"
-        unavailable = ("disabled by --no-build" if not build else
-                       "worktree unavailable" if checkout.status != "ok" else None)
         if project.checks is not None:
-            checks_skip = unavailable if project.checks else "no checks configured"
+            checks_skip = unavailable if project.checks or prepare_failed else "no checks configured"
             sandbox_checks = check("sandbox_checks", lambda: probe_checks(in_sandbox=True),
                                    checks_skip or sandbox_unavailable or unsupported)
             if sandbox_checks.status != "skip" and not abort.is_set():
@@ -514,7 +525,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
                 "sandbox checks succeeded" if sandbox_checks.status == "ok" else None))
         else:
             build_skip = unavailable or ("project.build is not configured" if project.build is None else None)
-            sandbox_skip = sandbox_unavailable or build_skip or unsupported
+            sandbox_skip = unavailable if prepare_failed else sandbox_unavailable or build_skip or unsupported
             sandbox_build_check = check("sandbox_build", sandbox_build, sandbox_skip)
             if sandbox_build_check.status != "skip" and not abort.is_set():
                 report.capabilities["sandbox_build"] = sandbox_build_check.status == "ok"
@@ -523,7 +534,8 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             # No "does it work with the default TEMP?" probe: writing a file to %TEMP% succeeds
             # in the sandbox while MSBuild's FileTracker still fails there (measured), so a cheap
             # probe gives a misleading answer. Workers always get a worktree-local TEMP instead.
-            tests = check("sandbox_tests", sandbox_tests, sandbox_unavailable or unavailable or (
+            tests_skip = unavailable if prepare_failed else sandbox_unavailable or unavailable
+            tests = check("sandbox_tests", sandbox_tests, tests_skip or (
                 "project.tests is not configured" if not project.tests else
                 "sandbox build did not succeed" if sandbox_build_check.status != "ok" else None))
             if tests.status != "skip" and not abort.is_set():

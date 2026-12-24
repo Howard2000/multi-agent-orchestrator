@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.config import Project
+from orch.config import PrepareSpec, Project
 from orch.open_issues import CarriedIssue, render
 from orch.prompts import fix_prompt, initial_prompt, review_prompt, truncate
 from orch.taskspec import TaskSpec
@@ -110,3 +110,16 @@ def test_exclusive_prompts(mode: str, exclusive: bool) -> None:
     for prompt in prompts:
         assert ("must not run concurrently" in prompt) == (exclusive and mode == "agent+verify")
         assert ("report it instead of changing code" in prompt) == (exclusive and mode == "agent+verify")
+
+
+def test_prepare_rules() -> None:
+    spec = TaskSpec("T1", "demo", "Task", [], None, [], [], "Body", None)
+    project = Project("demo", Path("repo"), "main", Path("wt"))
+    original = initial_prompt(spec, project, None)
+    assert "package installs" not in original
+    project.prepare = [PrepareSpec("{python} demo.py", inputs=["demo.lock", "src/demo.txt"])]
+    prompt = initial_prompt(spec, project, None)
+    rule = next(line for line in prompt.splitlines() if "Dependencies are already installed" in line)
+    assert "Do not run package installs" in rule and "demo.lock, src/demo.txt" in rule
+    assert "stops the task until a person" in rule
+    assert prompt.replace(rule + "\n", "") == original

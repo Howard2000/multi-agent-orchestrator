@@ -10,7 +10,7 @@ import re
 from typing import Any, Iterator, Literal
 from urllib.parse import quote
 
-from orch import ops, runner
+from orch import ops, prepare, runner
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -19,7 +19,7 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
 from orch.worktree import (
     WorktreeError, branch_checkout, check_merge_target, create_worktree, export_commit_patch, git,
-    merge_into_base, open_worktree, remove_worktree, verify_branch_name,
+    in_place, merge_into_base, open_worktree, remove_worktree, verify_branch_name,
 )
 
 
@@ -252,6 +252,18 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
             # also invalidates the merge.
             return name, str(log), str(exc)
         return None
+
+    if project.prepare:
+        log = out / "verify.prepare.log"
+        try:
+            result = prepare.run(project.prepare, in_place(target), log)
+            logs.extend(str(step.log_path) for step in result.steps)
+            if not result.ok:
+                if result.steps:
+                    log = result.steps[-1].log_path
+                return "prepare", str(log), f"{result.error}\n{result.tail()}".rstrip()
+        except Exception as exc:
+            return "prepare", str(log), str(exc)
 
     for group in runner.check_groups(project.check_list()):
         first = group[0]
