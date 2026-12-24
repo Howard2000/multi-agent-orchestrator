@@ -52,7 +52,7 @@ def test_reopen_verification(pipeline_env: PipelineEnv, monkeypatch: pytest.Monk
         assert record.round == 3
         call = env.history()[1]
         assert call["argv"][:2] == ["exec", "resume"] and call["argv"][-2] == session
-        assert "build step failed in round 2" in call["stdin"]
+        assert "build check failed in round 2" in call["stdin"]
         assert record.meta["tokens_billable"] == 206
         assert record.events.tail(1)[0]["over_budget"]
         assert "Billable tokens: 206 (this cycle: 103 / 102)" in pipeline.build_report(record)

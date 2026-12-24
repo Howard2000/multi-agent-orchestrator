@@ -27,10 +27,10 @@ def truncate(text: str, max_chars: int = 12000) -> str:
 
 def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                    mode: str = "orchestrator",
-                   commands: list[tuple[str, str, str]] | None = None, *,
+                   commands: list[tuple[str, str, str]] | None = None, exclusive: bool = False, *,
                    restart: bool = False) -> str:
     forbidden = ", ".join(project.forbidden_paths) or "(none)"
-    validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, project.exclusive_tests)
+    validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive)
     sections = [
         "You are the coding worker for this task.",
         "Rules:\n"
@@ -56,17 +56,15 @@ def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
     return "\n\n".join(sections)
 
 
-def fix_prompt(kind: str, details: str, round: int, mode: str = "orchestrator",
-               exclusive_tests: bool = False) -> str:
-    if kind not in {"build", "test"}:
-        raise ValueError(f"kind must be 'build' or 'test', got {kind!r}")
-    return (f"The {kind} step failed in round {round}.\n\n"
+def fix_prompt(name: str, details: str, round: int, mode: str = "orchestrator",
+               exclusive: bool = False) -> str:
+    return (f"The {name} check failed in round {round}.\n\n"
             f"{truncate(details)}\n\n"
             "Fix only this failure, follow the original rules, and report the files changed and why.\n"
             f"{_PROCESS_RULE}\n"
             + ("Re-run the validation commands yourself before finishing." if mode == "agent+verify" else
              "Do not build or compile; the orchestrator runs validation outside your sandbox.")
-            + _exclusive_rule(mode, exclusive_tests))
+            + _exclusive_rule(mode, exclusive))
 
 
 def _validation_rule(mode: str, commands: list[tuple[str, str, str]] | None) -> str:
@@ -85,15 +83,15 @@ def _validation_rule(mode: str, commands: list[tuple[str, str, str]] | None) -> 
 
 def review_prompt(comments: str, mode: str = "orchestrator",
                   commands: list[tuple[str, str, str]] | None = None,
-                  exclusive_tests: bool = False) -> str:
+                  exclusive: bool = False) -> str:
     return ("The reviewer requested changes:\n" + truncate(comments) + "\n\n"
             "Address every point, keep the original rules, and report the files changed and why.\n"
             f"{_PROCESS_RULE}\n"
-            + _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive_tests))
+            + _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive))
 
 
-def _exclusive_rule(mode: str, exclusive_tests: bool) -> str:
-    if mode == "agent+verify" and exclusive_tests:
-        return (" Project test programs must not run concurrently with other instances; "
-                "if a test exits immediately because another instance is running, report it instead of changing code.")
+def _exclusive_rule(mode: str, exclusive: bool) -> str:
+    if mode == "agent+verify" and exclusive:
+        return (" Exclusive checks must not run concurrently with other instances; "
+                "if a check exits immediately because another instance is running, report it instead of changing code.")
     return ""

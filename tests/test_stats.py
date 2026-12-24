@@ -28,8 +28,8 @@ def test_task_stats(tmp_path: Path) -> None:
     record.events.append("agent_turn", profile="default", tokens_in=100, tokens_cached_in=40,
                          tokens_out=20, duration_s=4.5)
     record.events.append("agent_turn", profile="default", tokens_in=50, tokens_cached_in=5, tokens_out=10, duration_s=8)
-    record.events.append("build", exit=1)
-    record.events.append("build", exit=0)
+    record.events.append("check", name="build", exit=1)
+    record.events.append("check", name="build", exit=0)
     record.events.append("review", verdict="changes_requested")
     record.events.append("review", verdict="pass")
     with record.events.path.open("a", encoding="utf-8") as stream:
@@ -58,10 +58,11 @@ def test_task_stats(tmp_path: Path) -> None:
 def test_legacy_build_stats(tmp_path: Path) -> None:
     legacy = make_task(TaskStore(tmp_path / "old"), "T1")
     current = make_task(TaskStore(tmp_path / "new"), "T1")
-    for fields in ({"exit": 1}, {"exit": 0, "timed_out": True}, {"exit": 0, "ok": False}):
-        legacy.events.append("build", **fields)
-        current.events.append("check", name="build", **fields)
-    legacy.events.append("test", name="unit", exit=1)
+    with legacy.events.path.open("a", encoding="utf-8") as stream:
+        for fields in ({"exit": 1}, {"exit": 0, "timed_out": True}, {"exit": 0, "ok": False}):
+            stream.write(json.dumps({"type": "build", **fields}) + "\n")
+            current.events.append("check", name="build", **fields)
+        stream.write('{"type":"test","name":"unit","exit":1}\n')
     current.events.append("check", name="unit", exit=1)
     old, new = task_stats(legacy), task_stats(current)
     assert (old.builds, old.failed_builds) == (new.builds, new.failed_builds) == (3, 2)
@@ -87,7 +88,7 @@ def test_aggregate(tmp_path: Path) -> None:
     merged.events.append("agent_turn", profile="default", tokens_in=100, duration_s=10)
     merged.events.append("review", verdict="changes_requested")
     merged.events.append("review", verdict="pass")
-    merged.events.append("build", exit=0, timed_out=True)
+    merged.events.append("check", name="build", exit=0, timed_out=True)
     merged.update(profile="deep")
     failed = make_task(store, "T2", state="failed", tags=["core"])
     failed.update(profile="deep")

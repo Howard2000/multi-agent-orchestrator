@@ -11,6 +11,8 @@ import yaml
 
 from orch.locks import read_text_with_retry
 
+CHECK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PARSERS = ("none", "msbuild", "tsc", "regex", "eslint-json")
 EFFORTS = ("low", "medium", "high", "xhigh")
 AGY_MODES = ("accept-edits", "auto", "plan")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
@@ -281,6 +283,13 @@ class Project:
         checks.extend(CheckSpec.from_test(test, exclusive=self.exclusive_tests) for test in self.tests)
         return checks
 
+    def supports_sandbox_validation(self, capabilities: dict[str, object]) -> bool:
+        if self.checks is not None:
+            return capabilities.get("sandbox_checks") is True
+        return capabilities.get("sandbox_build") is True and (
+            not self.tests or capabilities.get("sandbox_tests") is True
+        )
+
     def task_branch(self, task_id: str, base: str) -> str:
         return self.branch_name.format(id=task_id, project=self.name, base=base)
 
@@ -440,6 +449,61 @@ class _Reader:
                 item = os.path.expanduser(item)
             result[name] = item
         return result
+
+
+def _pass_if(item: _Reader) -> PassIf:
+    condition = item.section("pass_if")
+    condition.reject_unknown({"no_crash", "log_forbid"})
+    return PassIf(condition.boolean("no_crash", True), condition.strings("log_forbid"))
+
+
+def _check_pattern(item: _Reader, parser: str) -> str | None:
+    if parser != "regex":
+        if "pattern" in item.data:
+            item.fail("pattern", "is only valid for parser regex")
+        return None
+    pattern = item.string("pattern")
+    try:
+        groups = re.compile(pattern).groupindex.keys()
+    except (re.error, OverflowError, RecursionError) as exc:
+        item.fail("pattern", f"has an invalid regex: {exc}")
+    if not {"file", "msg"}.issubset(groups):
+        item.fail("pattern", "requires named groups 'file' and 'msg'")
+    unknown = groups - {"file", "msg", "line", "col", "severity", "code"}
+    if unknown:
+        item.fail("pattern", f"has unknown named groups: {', '.join(sorted(unknown))}")
+    return pattern
+
+
+def _checks(project: _Reader) -> list[CheckSpec] | None:
+    if "checks" not in project.data:
+        return None
+    for key in ("build", "tests", "exclusive_tests"):
+        if key in project.data:
+            project.fail("checks", f"cannot be combined with {key}")
+    if project.data["checks"] is None:
+        project.fail("checks", "must be a list")
+    checks = []
+    names: set[str] = set()
+    for index, value in enumerate(project.items("checks")):
+        item = _Reader(value, project.source, f"{project.prefix}.checks[{index}]")
+        item.reject_unknown(set(CheckSpec.__dataclass_fields__))
+        name = item.string("name")
+        if not CHECK_NAME.fullmatch(name):
+            item.fail("name", f"must match {CHECK_NAME.pattern}")
+        if name in names:
+            item.fail("name", f"duplicates check {name!r}")
+        names.add(name)
+        parser = item.choice("parser", PARSERS, CheckSpec.parser)
+        checks.append(CheckSpec(
+            name=name, cmd=item.string("cmd"), cwd=item.string("cwd", CheckSpec.cwd),
+            timeout_sec=item.integer("timeout_sec", CheckSpec.timeout_sec),
+            parser=parser, pattern=_check_pattern(item, parser),
+            warning_baseline=(item.string("warning_baseline") if item.data.get("warning_baseline") is not None else None),
+            timeout_is_pass=item.boolean("timeout_is_pass", CheckSpec.timeout_is_pass),
+            pass_if=_pass_if(item), exclusive=item.boolean("exclusive", CheckSpec.exclusive),
+        ))
+    return checks
 
 
 def load_config(path: str | Path) -> Config:
@@ -636,7 +700,7 @@ def parse_config(data: dict, source: Path) -> Config:
             project_entries.fail("", "names must be nonempty strings")
         item = project_entries.section(name)
         item.reject_unknown({"repo", "base_branch", "worktree_root", "isolation", "sandbox",
-                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests",
+                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests", "checks",
                              "worker_temp", "validation", "artifact_paths", "planning_dir",
                              "max_parallel_tasks", "exclusive_tests", "branch_name", "merge_method",
                              "delete_branch_after_merge", "protected_branches", "integration_prefix"})
@@ -648,6 +712,7 @@ def parse_config(data: dict, source: Path) -> Config:
             if item.data["protected_branches"] is None:
                 item.fail("protected_branches", "must be a list")
             protected = item.strings("protected_branches")
+        checks = _checks(item)
         build = None
         if item.data.get("build") is not None:
             b = item.section("build")
@@ -659,11 +724,9 @@ def parse_config(data: dict, source: Path) -> Config:
         for index, value in enumerate(item.items("tests")):
             t = _Reader(value, source, f"projects.{name}.tests[{index}]")
             t.reject_unknown({"name", "cmd", "cwd", "timeout_sec", "timeout_is_pass", "pass_if"})
-            condition = t.section("pass_if")
-            condition.reject_unknown({"no_crash", "log_forbid"})
             tests.append(TestSpec(t.string("name"), t.string("cmd"), t.string("cwd", "."),
                                   t.integer("timeout_sec", 120), t.boolean("timeout_is_pass", True),
-                                  PassIf(condition.boolean("no_crash", True), condition.strings("log_forbid"))))
+                                  _pass_if(t)))
         projects[name] = Project(
             name, item.path("repo"), item.string("base_branch"), item.path("worktree_root"),
             item.choice("isolation", ("worktree", "in-place"), "worktree"),
@@ -679,7 +742,7 @@ def parse_config(data: dict, source: Path) -> Config:
             item.string("branch_name", DEFAULT_BRANCH_NAME),
             item.choice("merge_method", MERGE_METHODS, "merge-commit"),
             item.boolean("delete_branch_after_merge", False),
-            protected, prefix,
+            protected, prefix, checks=checks,
         )
         project = projects[name]
         if re.search(r"[{}]", re.sub(r"\{(?:id|project|base)\}", "", project.branch_name)):

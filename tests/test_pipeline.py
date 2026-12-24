@@ -14,12 +14,14 @@ import pytest
 import yaml
 
 from orch import pipeline
-from orch.config import BuildSpec, Config, ConfigError, TestSpec as CommandTest, load_config
+from orch.config import BuildSpec, CheckSpec, Config, ConfigError, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
 from orch.quota import block_worker, clear_worker, worker_block
+from orch.runner import CheckResult
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
+from orch.taskspec import TaskSpecError
 from orch.worktree import WorktreeError, git
 from orch.workers import WorkerTurn
 from orch.config import ClaudeCodeConfig
@@ -108,6 +110,11 @@ def transitions(record: TaskRecord) -> list[str]:
     return [event["to"] for event in record.events.read({"state"})]
 
 
+def set_acceptance(env: PipelineEnv, items: list) -> None:
+    text = env.spec.read_text(encoding="utf-8")
+    env.spec.write_text(text.replace("[Works]", json.dumps(items)), encoding="utf-8")
+
+
 def test_happy_path(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     rules = env.root / "rules.md"
@@ -161,6 +168,14 @@ def test_report_for_mixed_checks(pipeline_env: PipelineEnv) -> None:
         "- Check smoke: ok=False; exit=2; timed_out=True; errors=0; crashed=True; forbidden_hits=['panic']",
         "- Check lint: ok=True; exit=None; timed_out=None",
     ]
+
+
+def test_report_with_unreadable_spec(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = pipeline.start_task(env.config, env.spec, env.store)
+    record.events.append("check", round=1, name="unit", ok=True)
+    (record.dir / "task.md").write_text("invalid", encoding="utf-8")
+    assert "- Check unit: ok=True" in build_report(record)
 
 
 def test_report_for_turn_without_worker(pipeline_env: PipelineEnv) -> None:
@@ -256,11 +271,11 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     sequence(env, monkeypatch, "broken,fixed")
     record = env.run()
     assert record.state == State.AWAITING_REVIEW and record.round == 2
-    assert transitions(record) == ["draft", "queued", "preparing", "coding", "building",
-                                   "fixing", "building", "awaiting_review"]
+    assert transitions(record) == ["draft", "queued", "preparing", "coding", "checking",
+                                   "fixing", "checking", "awaiting_review"]
     history = env.history()
     assert "answer.txt(3,2): error C1234: expected fixed" in history[1]["stdin"]
-    assert "build step failed in round 1" in history[1]["stdin"]
+    assert "build check failed in round 1" in history[1]["stdin"]
     turns = record.events.read({"agent_turn"})
     assert turns[0]["session"] == turns[1]["session"] == history[1]["argv"][-2]
     assert history[1]["argv"][:2] == ["exec", "resume"]
@@ -272,6 +287,110 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
         assert builds[0]["issues"][0]["code"] == "C1234"
         assert builds[1]["new_warnings"][0]["code"] == "C4321"
     assert record.meta["tokens_billable"] == 206
+
+
+def test_ordered_checks_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.validation = "agent+verify"
+    project.checks = [
+        CheckSpec("types", '{python} -c "print(123)"'),
+        CheckSpec("lint", env.command, parser="tsc"),
+        CheckSpec("unit", env.command, exclusive=True),
+    ]
+    set_acceptance(env, ["check: unit", {"check": "lint"}, "check: the page loads", "test: pytest",
+                         {"check": "nope", "other": True}, {"check": "the page loads"}])
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    assert transitions(record)[-4:] == ["checking", "fixing", "checking", "awaiting_review"]
+    checks = record.events.read({"check"})
+    assert [(e["round"], e["name"], e["ok"]) for e in checks] == [
+        (1, "types", True), (1, "lint", False), (2, "types", True), (2, "lint", True), (2, "unit", True),
+    ]
+    assert [Path(e["log_path"]).name for e in checks] == [
+        "r1.check.01.types.log", "r1.check.02.lint.log",
+        "r2.check.01.types.log", "r2.check.02.lint.log", "r2.check.03.unit.log",
+    ]
+    assert not (record.dir / "rounds" / "r1.check.03.unit.log").exists()
+    assert checks[1]["issues"][0]["code"] == "C1234"
+    assert checks[1]["error_count"] == checks[1]["warning_count"] == 1
+    assert checks[1]["crashed"] and not checks[1]["aborted"] and checks[1]["forbidden_hits"] == []
+    initial, fix = [call["stdin"] for call in env.history()]
+    assert initial.index("types (from ") < initial.index("lint (from ") < initial.index("unit (from ")
+    assert "must not run concurrently" in initial and "must not run concurrently" in fix
+    assert "The lint check failed in round 1." in fix
+    assert "answer.txt(3,2): error C1234: expected fixed" in fix
+    assert "sample warning" not in fix and "exit=1" not in fix
+    assert "check: the page loads" in initial and "test: pytest" in initial
+    assert [line for line in build_report(record).splitlines() if line.startswith("- Acceptance check")] == [
+        "- Acceptance check unit: passed", "- Acceptance check lint: passed",
+    ]
+
+
+@pytest.mark.parametrize("item", ["check: nope", {"check": "nope"}])
+def test_unknown_acceptance_check(pipeline_env: PipelineEnv, item: object) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("lint", env.command), CheckSpec("unit", env.command)]
+    set_acceptance(env, [item])
+    with pytest.raises(TaskSpecError, match="nope.*lint, unit"):
+        pipeline.start_task(env.config, env.spec, env.store)
+    assert not (env.store.tasks_dir / "T1").exists()
+
+
+@pytest.mark.parametrize("warnings", [True, False])
+def test_check_feedback_without_errors(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                       warnings: bool) -> None:
+    env = pipeline_env
+    script = env.root / "lint.py"
+    if warnings:
+        # One long JSON line would push the formatted warning past the prompt limit if shown first.
+        output = json.dumps([{"filePath": "demo.js", "padding": "x" * 13000, "messages": [
+            {"severity": 1, "ruleId": "unused", "line": 4, "message": "unused variable"},
+        ]}])
+        diagnostic = f"print({output!r})"
+    else:
+        diagnostic = "print('cannot load demo settings', file=sys.stderr)"
+    script.write_text(
+        "from pathlib import Path\nimport sys\n"
+        "if Path('answer.txt').read_text(encoding='utf-8').strip() == 'fixed': sys.exit(0)\n"
+        f"{diagnostic}\nsys.exit(1)\n", encoding="utf-8",
+    )
+    env.config.project("demo").checks = [CheckSpec("lint", f'{{python}} "{script}"', parser="eslint-json")]
+    sequence(env, monkeypatch, "broken,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    prompt = env.history()[1]["stdin"]
+    assert "lint: exit=1, timed_out=False, crashed=True, forbidden_hits=[]" in prompt
+    if warnings:
+        assert prompt.index("demo.js(4): warning unused: unused variable") < prompt.index("padding")
+        assert "[truncated]" in prompt
+    else:
+        assert "cannot load demo settings" in prompt
+
+
+def test_consecutive_exclusive_checks(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch.locks import test_lock_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("types", env.command), CheckSpec("lint", env.command, exclusive=True),
+                      CheckSpec("unit", env.command, exclusive=True)]
+    path = test_lock_path(env.config.server.data_dir, project.name)
+    original = pipeline.run_check
+    observed = []
+
+    def run_check(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        events = env.store.load("T1").events.read({"check", "lock"})
+        observed.append((check.name, path.exists(), [event["name"] for event in events]))
+        return original(check, worktree, log_path, **kwargs)
+
+    monkeypatch.setattr(pipeline, "run_check", run_check)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    assert observed == [("types", False, []), ("lint", True, ["types", "demo.tests"]),
+                        ("unit", True, ["types", "demo.tests", "lint"])]
+    assert len(record.events.read({"lock"})) == 1 and not path.exists()
 
 
 @pytest.mark.parametrize("worker_temp", ["worktree", "inherit"])
@@ -334,12 +453,14 @@ def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
 
 def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
+    set_acceptance(env, ["check: build"])
     env.config.project("demo").build = BuildSpec(env.command)
     env.config.limits.max_fix_rounds = 1
     monkeypatch.setenv("FAKE_CODEX_MODE", "broken")
     record = env.run()
     assert record.state == State.FAILED and record.round == 2
     assert record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert "- Acceptance check build: failed" in build_report(record)
     assert len(env.history()) == 2 and record.meta["pid"] is None
 
 
@@ -359,6 +480,7 @@ def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) 
 
 def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
+    set_acceptance(env, [{"check": "build"}])
     monkeypatch.setenv("FAKE_CODEX_MODE", "forbidden")
     env.config.project("demo").build = BuildSpec(env.command)
     record = env.run()
@@ -367,7 +489,22 @@ def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPa
     audit = record.events.read({"audit"})[-1]
     assert audit["forbidden"] == ["protected.txt"] and audit["violations"]
     assert not record.events.read({"check"})
-    assert "Forbidden paths changed: protected.txt" in build_report(record)
+    report = build_report(record)
+    assert "Forbidden paths changed: protected.txt" in report
+    assert "- Acceptance check build: not run" in report
+
+
+def test_acceptance_ignores_prior_round_on_audit_violation(pipeline_env: PipelineEnv,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("unit", env.command)]
+    set_acceptance(env, ["check: unit"])
+    sequence(env, monkeypatch, "broken,forbidden")
+    record = env.run()
+    assert record.round == 2 and record.events.tail(1)[0]["reason"] == "audit_violation"
+    failed, = record.events.read({"check"})
+    assert failed["round"] == 1 and not failed["ok"]
+    assert "- Acceptance check unit: not run" in build_report(record)
 
 
 def test_codex_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -641,11 +778,12 @@ def test_test_failure_fix(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
         expected = [("build", True), ("smoke", False), ("build", True), ("smoke", True)]
     assert [(check["name"], check["ok"]) for check in checks] == expected
     prompt = env.history()[1]["stdin"]
-    for text in ("test step failed", "smoke: exit=1", "timed_out=False", "crashed=True",
+    for text in ("smoke check failed", "smoke: exit=1", "timed_out=False", "crashed=True",
                  "forbidden_hits=[]", "expected fixed"):
         assert text in prompt
     states = transitions(record)
-    assert states[states.index("fixing") + 1] == ("building" if with_build else "testing")
+    assert states.count("fixing") == 1
+    assert states[states.index("fixing") + 1] == "checking"
     assert "Check smoke: ok=True" in build_report(record)
 
 
@@ -796,7 +934,7 @@ def test_abort_during_validation(pipeline_env: PipelineEnv, step: str) -> None:
     assert abort.is_set() and record.state == State.ABANDONED
     validation, = record.events.read({"check"})
     assert validation["name"] == ("build" if step == "build" else "hanging")
-    assert not validation["ok"] and not validation["timed_out"]
+    assert validation["aborted"] and not validation["ok"] and not validation["timed_out"]
     assert record.meta["pid"] is None
     assert_dead(int(ready.read_text(encoding="utf-8")))
 
@@ -862,7 +1000,7 @@ def test_escalation_switches_worker(pipeline_env: PipelineEnv, monkeypatch: pyte
     assert len(calls) == 1 and calls[0]["resume_session"] is None
     assert calls[0]["prompt"].startswith(env.history()[0]["stdin"])
     assert "## Previous attempt" in calls[0]["prompt"]
-    assert "build step failed in round 1" in calls[0]["prompt"]
+    assert "build check failed in round 1" in calls[0]["prompt"]
     assert "expected fixed" in calls[0]["prompt"]
     switches = [event for event in record.events.read({"agent_event"}) if event["kind"] == "worker_switch"]
     assert len(switches) == 1 and switches[0]["from"] == "codex" and switches[0]["to"] == destination
@@ -898,6 +1036,24 @@ def test_validation_auto(pipeline_env: PipelineEnv, worker: str | None, build: b
     for explicit in ("orchestrator", "agent+verify"):
         project.validation = explicit
         assert pipeline.resolve_validation_mode(env.config, project, "other") == explicit
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_validation_auto_checks(pipeline_env: PipelineEnv, empty: bool) -> None:
+    from orch.doctor import capabilities_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [] if empty else [CheckSpec("unit", env.command)]
+    path = capabilities_path(env.config, project.name)
+    path.parent.mkdir(parents=True)
+    for capabilities, expected in [
+        ({"sandbox_build": True, "sandbox_tests": True}, "orchestrator"),
+        ({"sandbox_build": False, "sandbox_checks": True}, "agent+verify"),
+    ]:
+        path.write_text(json.dumps({"worker": "codex", "capabilities": capabilities}), encoding="utf-8")
+        assert pipeline.resolve_validation_mode(env.config, project, "codex") == expected
+        assert pipeline.resolve_validation_mode(env.config, project, "other") == "orchestrator"
 
 
 def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -952,13 +1108,17 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
     monkeypatch.setattr(FileLock, "__enter__", enter)
     called: list[float] = []
 
-    def run_test(test: CommandTest, worktree: Path, log_path: Path, **kwargs: Any) -> pipeline.TestResult:
+    original_check = pipeline.run_check
+
+    def run_check(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        if check.name == "build":
+            return original_check(check, worktree, log_path, **kwargs)
         assert release.is_set()
         assert path.exists()
-        called.append(test.timeout_sec)
-        return pipeline.TestResult(test.name, True, 0, False, False, 0, False, [], log_path)
+        called.append(check.timeout_sec)
+        return CheckResult(check.name, True, 0, False, False, 0, False, [], [], [], [], False, log_path)
 
-    monkeypatch.setattr(pipeline, "run_test", run_test)
+    monkeypatch.setattr(pipeline, "run_check", run_check)
     observed: list[bool] = []
     holder = FileLock(path, timeout=1)
     with holder:
@@ -966,7 +1126,7 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
             if not waiting.wait(10):
                 abort.set()
                 return
-            observed.append(env.store.load("T1").state == State.TESTING)
+            observed.append(env.store.load("T1").state == State.CHECKING)
             # Waiting exceeds the test's timeout; its configured timeout stays intact.
             time.sleep(0.2)
             if outcome == "abort":

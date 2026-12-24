@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+from itertools import groupby
 import json
 import ntpath
 import os
@@ -13,10 +14,7 @@ import sys
 import threading
 
 from . import proc
-from .config import BuildSpec, CheckSpec, TestSpec
-
-
-PARSERS = ("none", "msbuild", "tsc", "regex", "eslint-json")
+from .config import PARSERS as PARSERS, BuildSpec, CheckSpec, TestSpec
 
 
 class RunnerError(Exception):
@@ -244,6 +242,12 @@ class CheckResult:
     new_warnings: list[Issue]
     baseline_missing: bool
     log_path: Path
+
+
+def check_groups(checks: list[CheckSpec]) -> Iterator[list[CheckSpec]]:
+    """Group adjacent checks that share a lock requirement, preserving order."""
+    for _, group in groupby(checks, key=lambda check: check.exclusive):
+        yield list(group)
 
 
 def check_env(spec: CheckSpec) -> dict[str, str]:
