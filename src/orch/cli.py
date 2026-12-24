@@ -226,8 +226,13 @@ def _print_acceptance(view: dict[str, Any]) -> None:
         print("Run: none")
     print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit")
     for task in view["tasks"]:
-        print("\t".join(str(task[k]) for k in ("task", "title", "verified", "review_rounds",
-                                              "last_review_verdict", "tokens_billable", "merge_commit")))
+        verified = str(task["verified"])
+        if origin := task.get("reused_from"):
+            verified += f" (reused from {origin['task']}, round {origin['round']})"
+        print(task["task"], task["title"], verified, task["review_rounds"], task["last_review_verdict"],
+              task["tokens_billable"], task["merge_commit"], sep="\t")
+    if view.get("warning"):
+        print(view["warning"])
     print("Commits" + (" (newest 200)" if view["truncated"] else ""))
     for commit in view["commits"]:
         print(f"{commit['sha']}  {commit['subject']}")

@@ -624,6 +624,37 @@ def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: 
     assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED
 
 
+def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    target = Path(entry.worktree)
+    git(["commit", "--allow-empty", "-m", "release"], target)
+    commit = git(["rev-parse", "HEAD"], target).strip()
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged")
+    project = env.config.project("demo")
+    args = ("autopilot", "show", "demo", "--goal", "M1")
+    with integration._registry(env.config, project) as (path, branches):
+        branches[entry.branch].merges.append(dict(
+            task=record.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
+            reused_from=dict(task="A", round=2, ts=entry.created)))
+        integration._save(path, branches)
+    assert invoke(env, *args) == 0
+    output = capsys.readouterr().out
+    assert "True (reused from A, round 2)" in output and "Ready: yes" in output
+    assert "Warning: the latest merge reused verification" in output
+    second = env.store.create(replace(parse_task(env.spec), id="T2"), "quick")
+    second.update(state="merged")
+    with integration._registry(env.config, project) as (path, branches):
+        branches[entry.branch].merges.append(dict(
+            task=second.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
+            reused_from=None))
+        integration._save(path, branches)
+    assert invoke(env, *args) == 0
+    output = capsys.readouterr().out
+    assert "True (reused from A, round 2)" in output and "Warning:" not in output
+
+
 def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                    capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env

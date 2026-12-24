@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+**Verification records**
+- Autopilot can skip repeated preparation and checks when a merge matches a Git tree verified on this machine within 24 hours with the same checks and preparation inputs. The last merge of each milestone always runs in full. `orch autopilot show` and the acceptance screen identify reused results and warn if the latest merge reused one.
+
 **Worktree dependencies**
 - Configure `prepare` commands and their inputs for tasks, integration verification and doctor. A worker's input changes require human approval with `orch approve <id> --dependencies` before installation.
 
