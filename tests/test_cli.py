@@ -451,6 +451,37 @@ def test_known_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[s
 
 
 
+def test_pack_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.run()
+    record.round_path(record.round, "final.md").write_text("Worker summary.", encoding="utf-8")
+    capsys.readouterr()
+    for flags in ([], ["--author-summary"]):
+        assert invoke(env, "pack", record.id, "--for", "review", *flags) == 0
+        output = capsys.readouterr()
+        event = record.events.read({"pack"})[-1]
+        assert output.out == (record.dir / event["path"]).read_text(encoding="utf-8")
+        assert output.out.startswith("## Instructions") and "orch review" not in output.out
+        assert ("Worker summary." in output.out) == bool(flags)
+        assert len(output.err.splitlines()) == 1
+        assert f"orch review {record.id} --pass --notes FILE" in output.err
+        assert "--request-changes FILE" in output.err
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
+
+
+def test_pack_cli_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    for flags in ([], ["--for", "spec"]):
+        with pytest.raises(SystemExit) as exc:
+            invoke(env, "pack", record.id, *flags)
+        assert exc.value.code == 2 and "--for" in capsys.readouterr().err
+    assert invoke(env, "pack", record.id, "--for", "review") == 2
+    output = capsys.readouterr()
+    assert "cannot review state draft" in output.err and not output.out
+    assert not record.events.read({"pack"})
+
+
 def test_diff_artifact_globs(pipeline_env: PipelineEnv,
                              capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env

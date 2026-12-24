@@ -712,6 +712,21 @@ def drive_task(config: Config, record: TaskRecord,
     return _TaskDriver(config, record, opts).run()
 
 
+def acceptance_statuses(record: TaskRecord, current: list[dict]) -> Iterator[tuple[str, str]]:
+    """Match named acceptance checks to their last result in the current round."""
+    try:
+        spec = record.spec()
+    except TaskSpecError:
+        # Recovery can still report the event history when task.md is unreadable.
+        return
+    statuses = {
+        event.get("name"): "passed" if event["ok"] else "failed"
+        for event in current if event["type"] == "check" and "ok" in event
+    }
+    for name in _acceptance_checks(spec):
+        yield name, statuses.get(name, "not run")
+
+
 def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     """Render persisted results, including tasks that failed before preparation."""
     meta = record.meta
@@ -746,18 +761,8 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     for event in events:
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
-    try:
-        acceptance = list(_acceptance_checks(record.spec()))
-    except TaskSpecError:
-        # Recovery can still report the event history when task.md is unreadable.
-        acceptance = []
-    if acceptance:
-        statuses = {
-            event.get("name"): "passed" if event.get("ok") else "failed"
-            for event in rounds.get(record.round, []) if event["type"] == "check" and "ok" in event
-        }
-        for name in acceptance:
-            lines.append(f"- Acceptance check {name}: {statuses.get(name, 'not run')}")
+    for name, status in acceptance_statuses(record, rounds.get(record.round, [])):
+        lines.append(f"- Acceptance check {name}: {status}")
     for round, entries in sorted(rounds.items()):
         lines.extend(["", f"## Round {round}", ""])
         warnings = []

@@ -422,6 +422,13 @@ def diff_bytes(wt: Worktree, *, stat: bool = False,
     return b"".join(parts)
 
 
+def diff_files(wt: Worktree, *, exclude: set[str] | frozenset[str] = frozenset(),
+               artifact_paths: list[str] | tuple[str, ...] = ()) -> list[bytes]:
+    """Split the raw patch at file headers, preserving every byte including binary hunks."""
+    patch = diff_bytes(wt, exclude=exclude, artifact_paths=artifact_paths)
+    return [part for part in re.split(rb"(?m)(?=^diff --git )", patch) if part]
+
+
 def diff(wt: Worktree, *, stat: bool = False,
          exclude: set[str] | frozenset[str] = frozenset(),
          artifact_paths: list[str] | tuple[str, ...] = ()) -> str:

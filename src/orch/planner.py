@@ -12,14 +12,14 @@ import yaml
 
 from orch import ops, rejections
 from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerConfig, Project
-from orch.pipeline import build_report
+from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
 from orch.workers import merge_env
-from orch.worktree import WorktreeError, diff, open_worktree
+from orch.worktree import WorktreeError, open_worktree
 
 
 @dataclass(frozen=True)
@@ -338,43 +338,6 @@ def write_spec(config: Config, project: str, task_id: str, *, title: str, milest
         raise PlannerError(f"{task_id}: {exc}", usage) from exc
 
 
-def build_review_prompt(config: Config, record: TaskRecord, task: str, report: str,
-                        changes: str, previous_comments: str) -> str:
-    limit = config.planner.max_diff_kb * 1024
-    diff_bytes = changes.encode("utf-8")
-    if len(diff_bytes) > limit:
-        changes = diff_bytes[:limit].decode("utf-8", errors="ignore") + "\n[diff truncated]"
-    sections = [
-        f"You review one task's change for project {record.meta['project']}; you may only read "
-        "files. The orchestrator already ran the build and tests (results below). "
-        "Judge whether the change is correct and complete against the task description.",
-        f"Task description:\n{task}",
-        f"Report:\n{report}",
-        f"Diff:\n{changes}",
-        f"Previous review comments:\n{previous_comments}",
-        f"Review rounds used: {record.meta.get('review_rounds', 0)} / {config.limits.max_review_rounds}",
-    ]
-    if config.planner.instructions is not None:
-        rules = config.planner.instructions.read_text(encoding="utf-8-sig")
-        sections.append(f"Planner instructions:\n{rules}")
-    sections.append(
-        'Reply with only this JSON object: {"verdict": "pass" | "changes_requested", '
-        '"comments": str, "notes": str, "categories": [str], "lesson": str}. '
-        "For changes_requested, comments must be non-empty "
-        "and include all requested changes at once. For pass, notes must be non-empty and "
-        "include decisions and reasons, dropped alternatives, and open issues. "
-        "Categories must be non-empty for changes_requested and empty for pass. "
-        "For changes_requested, lesson is an optional single-sentence rule (at most 300 characters), "
-        "general enough to prevent the same kind of rejection in future tasks of this project, or \"\". "
-        "Use an empty lesson for pass."
-    )
-    sections.append(
-        "Rejection categories:\n"
-        + "\n".join(f"- {category}: {rejections.CATEGORY_HELP[category]}" for category in rejections.CATEGORIES)
-    )
-    return "\n\n".join(sections)
-
-
 def review_task(config: Config, store: TaskStore, task_id: str, *,
                 abort: threading.Event | None = None,
                 on_spawn: Callable[[int], None] | None = None) -> PlannerReview:
@@ -399,24 +362,13 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
             raise PlannerError(f"{task_id}: no worktree/base_commit recorded")
         wt = open_worktree(project.repo, Path(record.meta["worktree"]),
                            record.meta["branch"], record.meta["base_commit"])
-        task = (record.dir / "task.md").read_text(encoding="utf-8-sig")
-        report = build_report(record, wt)
-        changes = diff(wt, exclude=set(record.meta.get("validation_outputs", [])),
-                       artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
-        previous = record.meta.get("review_comments_path")
-        previous_comments = ""
-        if previous:
-            try:
-                previous_comments = Path(previous).read_text(encoding="utf-8-sig")
-            except FileNotFoundError:
-                pass
-        prompt = build_review_prompt(config, record, task, report, changes, previous_comments)
-        answer, usage = _run(config, project.name, task_id, "review", prompt, wt.path,
+        pack = review_pack(config, record, wt)
+        answer, usage = _run(config, project.name, task_id, "review", pack.text, wt.path,
                              validate_review, abort=abort, on_spawn=on_spawn)
     except PlannerError as exc:
         log(False, exc.usage, error=str(exc))
         raise
-    except (ConfigError, OSError, UnicodeError, WorktreeError) as exc:
+    except (ConfigError, OSError, PackError, UnicodeError, WorktreeError) as exc:
         log(False, PlannerUsage(), error=str(exc))
         raise PlannerError(f"{task_id}: {exc}") from exc
 

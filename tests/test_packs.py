@@ -1,0 +1,173 @@
+from dataclasses import replace
+import hashlib
+from pathlib import Path
+
+import pytest
+
+from orch.config import Config
+from orch.packs import MAX_FIXED_BYTES, PackError, review_pack
+from orch.pipeline import build_report
+from orch.states import State
+from orch.store import TaskRecord
+from orch.taskspec import parse_task
+from orch.worktree import Worktree, diff_files, git, in_place
+from test_pipeline import PipelineEnv, pipeline_env
+from test_worktree import init_repo
+
+
+Review = tuple[Config, TaskRecord, Worktree]
+
+
+@pytest.fixture
+def review(pipeline_env: PipelineEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Review:
+    root = tmp_path / "review"
+    root.mkdir()
+    wt = in_place(init_repo(root, monkeypatch))
+    config = pipeline_env.config
+    config.project("demo").repo = wt.repo
+    spec = root / "demo.md"
+    spec.write_text(
+        "---\nid: T1\nproject: demo\ntitle: Example\nacceptance:\n"
+        "  - check: lint\n  - 'check: unit'\n---\n\nKeep this text verbatim.  \n",
+        encoding="utf-8",
+    )
+    record = pipeline_env.store.create(parse_task(spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value, round=1, worktree=str(wt.path),
+                  base_commit=wt.base_commit, branch=wt.branch)
+    return config, record, wt
+
+
+def test_first_review_and_author_opt_in(review: Review) -> None:
+    config, record, wt = review
+    rules = record.dir / "rules.md"
+    rules.write_text("\ufeffKeep café names.", encoding="utf-8")
+    config.project("demo").standing_rules = rules
+    instructions = record.dir / "instructions.md"
+    instructions.write_text("Look for regressions.", encoding="utf-8")
+    config.planner = replace(config.planner, instructions=instructions)
+    final = record.round_path(1, "final.md")
+    final.parent.mkdir(exist_ok=True)
+    final.write_text("\ufeffMy final message.", encoding="utf-8")
+    record.events.append("check", round=1, name="lint", ok=True, exit=0, timed_out=False, error_count=0)
+    record.events.append("check", round=1, name="unit", ok=False, exit=7, timed_out=True, error_count=3)
+    record.events.append("audit", round=1, violations=[], ignored=["out.txt"])
+    record.events.append("state", round=1, to="awaiting_review")
+
+    pack = review_pack(config, record, wt)
+    assert list(pack.sections) == ["instructions", "task", "rules", "evidence", "diff"]
+    assert [line for line in pack.text.splitlines() if line.startswith("## ")] == [
+        "## Instructions", "## Task", "## Rules", "## Evidence", "## Diff",
+    ]
+    assert "you may only read files" in pack.text and str(wt.path) in pack.text
+    assert "Review rounds used: 0 /" in pack.text and '"verdict":' in pack.text
+    assert (record.dir / "task.md").read_text(encoding="utf-8-sig") in pack.text
+    assert pack.text.index("Keep café names.") < pack.text.index("Look for regressions.")
+    assert "\ufeff" not in pack.text
+    assert "Check lint: passed, exit=0, timed_out=False, errors=0" in pack.text
+    assert "Check unit: failed, exit=7, timed_out=True, errors=3" in pack.text
+    assert "Audit: no violations, ignored 1 validation outputs" in pack.text
+    assert "over_budget=False" in pack.text and "No changes." in pack.text
+    report = build_report(record, wt)
+    for result in ("Acceptance check lint: passed", "Acceptance check unit: failed"):
+        assert result in pack.text and result in report
+    assert not pack.author_included and "withheld" in pack.text
+    assert "My final message." not in pack.text
+    full = review_pack(config, record, wt, include_author=True)
+    assert list(full.sections)[-2:] == ["author", "diff"]
+    assert full.author_included and "withheld" not in full.text
+    assert "Author's own statement (not verified)" in full.text and "My final message." in full.text
+    assert record.events.read({"pack"})[-1]["author_included"] is True
+
+
+def test_rework_evidence_and_comments(review: Review) -> None:
+    config, record, wt = review
+    previous = record.dir / "comments.md"
+    previous.write_text("\ufeffPlease fix the edge case.", encoding="utf-8")
+    record.update(round=3, review_rounds=1, review_comments_path=str(previous))
+    record.events.append("check", round=1, name="lint", ok=False, exit=42)
+    record.events.append("check", round=2, name="unit", ok=False, exit=43)
+    record.events.append("check", round=2, name="old_success", ok=True)
+    record.events.append("audit", round=2, violations=["old violation"])
+    record.events.append("audit", round=3, check="sandbox_preflight", ok=True)
+    record.events.append("audit", round=3, warning="kill_by_name", cmd="example command")
+    record.events.append("audit", round=3, violations=["Forbidden paths changed: demo.txt"], ignored=[])
+    record.events.append("state", round=3, to="awaiting_review", reason="superseded")
+    record.events.append("state", round=3, to="awaiting_review", reason="audit_violation", over_budget=True)
+    pack = review_pack(config, record, wt)
+    assert list(pack.sections) == ["instructions", "task", "evidence", "previous comments", "diff"]
+    assert "Review rounds used: 1 /" in pack.text
+    assert "## Previous comments\n\nPlease fix the edge case." in pack.text
+    assert "No checks ran." in pack.text and "Forbidden paths changed: demo.txt" in pack.text
+    assert "kill_by_name" in pack.text and "example command" in pack.text
+    assert "reason=audit_violation, over_budget=True" in pack.text
+    assert "- Earlier rounds: 2. Failed checks: lint, unit." in pack.text.splitlines()
+    for name in ("lint", "unit"):
+        assert f"Acceptance check {name}: not run" in pack.text
+    for stale in ("exit=42", "exit=43", "old_success", "old violation", "sandbox_preflight", "superseded"):
+        assert stale not in pack.text
+
+
+def test_pack_delivery_and_reuse(review: Review) -> None:
+    config, record, wt = review
+    first = review_pack(config, record, wt)
+    assert review_pack(config, record, wt) == first
+    assert first.path == record.dir / "packs/r1.review.1.md"
+    assert list(first.path.parent.iterdir()) == [first.path]
+    data = first.path.read_bytes()
+    assert data == first.text.encode("utf-8") and b"\r\n" not in data
+    event, = record.events.read({"pack"})
+    assert event["round"] == 1 and event["role"] == "reviewer"
+    assert event["path"] == "packs/r1.review.1.md" and event["sha256"] == hashlib.sha256(data).hexdigest()
+    assert event["sections"] == first.sections and sum(first.sections.values()) == len(data)
+    assert event["omitted"] == [] and event["author_included"] is False
+
+    changed = wt.path / "demo.txt"
+    changed.write_bytes(b"new content\n")
+    second = review_pack(config, record, wt)
+    assert second.path.name == "r1.review.2.md" and "+new content" in second.text
+    assert first.path.read_bytes() == data
+    assert len(record.events.read({"pack"})) == 2
+    changed.unlink()
+    third = review_pack(config, record, wt)
+    assert third.text == first.text and third.path.name == "r1.review.3.md"
+    third.path.unlink()
+    assert review_pack(config, record, wt) == third
+    assert len(record.events.read({"pack"})) == 4
+
+
+def test_skips_only_the_oversize_file(review: Review) -> None:
+    config, record, wt = review
+    config.planner = replace(config.planner, max_diff_kb=1)
+    for name, content in (("a", "first\n"), ("b big", "é" * 900), ("c", "last\n")):
+        (wt.path / f"{name}.txt").write_bytes(content.encode("utf-8"))
+    first, large, last = diff_files(wt)
+    pack = review_pack(config, record, wt)
+    assert (first + last).decode("utf-8") in pack.text
+    assert "é" * 10 not in pack.text and large.split(b"\n")[0].decode("utf-8") not in pack.text
+    assert pack.omitted == ["b big.txt"]
+    assert f"b big.txt ({len(large)} bytes)" in pack.text and "Open these files in the worktree" in pack.text
+    assert record.events.read({"pack"})[-1]["omitted"] == pack.omitted
+    assert pack.text.index("b big.txt") < pack.text.index("diff --git")
+
+
+def test_omitted_names_for_rename_deletion_and_untracked_file(review: Review) -> None:
+    config, record, wt = review
+    git(["mv", "first.txt", "renamed file.txt"], wt.path)
+    (wt.path / "delete.txt").unlink()
+    (wt.path / "new file.txt").write_bytes(b"new\n")
+    config.planner = replace(config.planner, max_diff_kb=0)
+    pack = review_pack(config, record, wt)
+    assert set(pack.omitted) == {"diff --git a/first.txt b/renamed file.txt", "delete.txt", "new file.txt"}
+    assert "rename from" not in pack.text and "+new" not in pack.text
+
+
+def test_fixed_sections_never_truncated(review: Review) -> None:
+    config, record, wt = review
+    rules = record.dir / "rules.md"
+    rules.write_text("é" * (MAX_FIXED_BYTES // 2), encoding="utf-8")
+    config.project("demo").standing_rules = rules
+    before = record.events.read()
+    with pytest.raises(PackError, match=r"instructions=\d+, task=\d+, rules=\d+, evidence=\d+"):
+        review_pack(config, record, wt)
+    assert not (record.dir / "packs").exists()
+    assert record.events.read() == before and record.state == State.AWAITING_REVIEW

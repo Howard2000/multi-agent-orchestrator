@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 import psutil
 
-from orch import __version__, autopilot, integration, ops, planner, rejections, stats, winfocus
+from orch import __version__, autopilot, integration, ops, packs, planner, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -86,13 +86,18 @@ def _json(value: Any) -> str:
 STOP_STATES = TERMINAL | {State.AWAITING_REVIEW, State.AWAITING_HUMAN}
 
 
-def _task_diff(config: Config, record: TaskRecord, *, stat: bool = False) -> str:
-    """The reviewable diff shared by the CLI and read-only web API."""
+def _task_worktree(config: Config, record: TaskRecord) -> Worktree:
     if not record.meta.get("worktree") or not record.meta.get("base_commit"):
         raise WorktreeError(f"{record.id}: no worktree/base_commit recorded")
     project = config.project(record.meta["project"])
-    wt = open_worktree(project.repo, Path(record.meta["worktree"]),
-                       record.meta["branch"], record.meta["base_commit"])
+    return open_worktree(project.repo, Path(record.meta["worktree"]),
+                         record.meta["branch"], record.meta["base_commit"])
+
+
+def _task_diff(config: Config, record: TaskRecord, *, stat: bool = False) -> str:
+    """The reviewable diff shared by the CLI and read-only web API."""
+    wt = _task_worktree(config, record)
+    project = config.project(record.meta["project"])
     return diff(wt, stat=stat, exclude=set(record.meta.get("validation_outputs", [])),
                 artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
 
@@ -965,6 +970,10 @@ def main(argv: list[str] | None = None) -> int:
     plan_import.add_argument("--project", required=True)
     plan_import.add_argument("--dry-run", action="store_true")
     commands.add_parser("report", help="Print a task report").add_argument("id")
+    pack = commands.add_parser("pack", help="Print and save a review document")
+    pack.add_argument("id")
+    pack.add_argument("--for", choices=["review"], required=True)
+    pack.add_argument("--author-summary", action="store_true")
     diff_parser = commands.add_parser("diff", help="Show changes against the task base")
     diff_parser.add_argument("id")
     diff_parser.add_argument("--stat", action="store_true")
@@ -1374,13 +1383,21 @@ def main(argv: list[str] | None = None) -> int:
             print(ops.task_report(record), end="")
             if notes := record.events.read({"handoff"}):
                 print(f"Handoff note: {notes[-1]['path']}")
+        elif args.command == "pack":
+            if record.state != State.AWAITING_REVIEW:
+                raise packs.PackError(f"{record.id}: cannot review state {record.state.value}")
+            document = packs.review_pack(config, record, _task_worktree(config, record),
+                                         include_author=args.author_summary)
+            print(document.text, end="")
+            print(f"Answer with orch review {record.id} --pass --notes FILE or "
+                  f"orch review {record.id} --request-changes FILE", file=sys.stderr)
         elif args.command == "diff":
             print(_task_diff(config, record, stat=args.stat), end="")
         return 0
     except KeyboardInterrupt:
         return 1
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError, planner.PlannerError, autopilot.AutopilotError,
+            PlanError, SchedulerError, ops.OpsError, packs.PackError, planner.PlannerError, autopilot.AutopilotError,
             integration.IntegrationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
