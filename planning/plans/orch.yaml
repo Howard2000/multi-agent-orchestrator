@@ -12,7 +12,9 @@ milestones:
   - { id: MS-autopilot2, title: "Autopilot fixes from the MS-polish run", due: 2027-01-13 }
   - { id: MS-neutral, title: "Worker-neutral events and one ordered list of checks", due: 2027-01-05 }
   - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
-  - { id: MS-map, title: "Project map as a Settings tour (design to be discussed)", due: 2027-01-20 }
+  - { id: MS-real, title: "Real projects, part 1: prepare commands, less repeated work, preflight", due: 2027-02-08 }
+  # Shelved on 2026-12-24: more user interface does not help the goal of a small, pluggable core.
+  - { id: MS-map, title: "Project map as a Settings tour (shelved)" }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
 tasks:
   # Pause instead of failing when the worker's usage window is exhausted; resume the same
@@ -31,7 +33,7 @@ tasks:
   - { id: O-010, milestone: MS-ux, title: "Status animations: bottom-up phase dots, blinking attention, breathing queue, recovery spinner, Overview phase strip, accent-bar selection", start: 2026-12-29, days: 2 }
   - { id: O-011, milestone: MS-polish, title: "Agents view sparklines (tokens and duration per worker turn, from codex events) and a server heartbeat indicator that pulses on each scheduler tick and turns red when ticks stop", start: 2027-01-04, days: 2, depends_on: [O-010] }
   - { id: O-012, milestone: MS-polish, title: "Compact Settings form (label and value on one line, fewer blank rows); Overview shows the Codex session file path when known", start: 2027-01-04, days: 1 }
-  - { id: O-013, milestone: MS-map, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour", start: 2027-01-06, days: 4 }
+  - { id: O-013, milestone: MS-map, title: "Project map (planner, orch, drivers, workers, worktrees, build/test) as a Settings tour (shelved)" }
   - { id: O-014, milestone: MS-mcp, title: "MCP server exposing L1 operations; wait stays on the CLI", start: 2027-01-12, days: 2 }
   - { id: O-015, milestone: MS-agy, title: "Antigravity planner setup (setup-agy) and agy CLI worker adapter", start: 2026-12-11, days: 1 }
   - { id: O-016, milestone: MS-0.2.1, title: "Intermittent PermissionError reading meta.json under concurrent updates (test_multiprocess_update)", start: 2026-12-12, days: 1 }
@@ -55,3 +57,11 @@ tasks:
   - { id: O-028, milestone: MS-packs, title: "Review pack: one vendor-neutral document for every reviewer, with a record of what was given", start: 2027-01-14, days: 2 }
   - { id: O-029, milestone: MS-packs, title: "Open issues: a passing review can leave notes for later tasks, and those tasks receive them", start: 2027-01-16, days: 2, depends_on: [O-028] }
   - { id: O-030, milestone: MS-packs, title: "Replaceable reviewer: roles.reviewer runs any read-only worker profile", start: 2027-01-18, days: 3, depends_on: [O-028] }
+  # Real projects, part 1 (docs/real-projects.md). Part 2 is decided after a trial on a real project.
+  - { id: O-031, milestone: MS-real, title: "Prepare commands: install a project's dependencies in every worktree, and stop for a person when they change", start: 2027-01-23, days: 2 }
+  - { id: O-032, milestone: MS-real, title: "Verification records: do not repeat checks on content that already passed them", start: 2027-01-25, days: 2, depends_on: [O-031] }
+  - { id: O-033, milestone: MS-real, title: "Checks on request, and one visible retry for unstable checks", start: 2027-01-27, days: 2, depends_on: [O-032] }
+  - { id: O-034, milestone: MS-real, title: "Autopilot preflight, and stops that explain themselves", start: 2027-01-29, days: 2, depends_on: [O-032, O-033] }
+  - { id: O-035, milestone: MS-real, title: "Limited automatic recovery: wait out temporary reviewer errors, and restart a run whose process died", start: 2027-01-31, days: 2, depends_on: [O-034] }
+  - { id: O-036, milestone: MS-real, title: "Fewer arbitrary limits on a task: keep the rules and the runaway guards, drop the rest", start: 2027-02-02, days: 2 }
+  - { id: O-037, milestone: MS-real, title: "Autopilot sets a stuck task aside and goes on with independent ones", start: 2027-02-04, days: 2, depends_on: [O-035, O-036] }

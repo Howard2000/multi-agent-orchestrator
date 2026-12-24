@@ -29,7 +29,7 @@ projects:
     worktree_root: ~/.orch-wt/orch
     planning_dir: .               # planning/plans, planning/tasks, planning/progress
     validation: orchestrator
-    max_changed_files: 30
+    max_changed_files: 50         # a guard against runaways, not a measure of task size (O-036)
     tests:
       # Cheap checks first: the first failure goes back to the worker without running the suite.
       - name: lint

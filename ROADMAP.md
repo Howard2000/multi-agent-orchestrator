@@ -9,12 +9,19 @@ uv run orch --config planning/orch.yaml tui        # press g for the gantt view
 
 Dates are targets, not promises.
 
-## Next: TUI polish
+## Next: real projects
 
-Richer status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, the tray focusing an already open TUI, and a project map that doubles as a guided tour of the settings.
+orch has mostly developed itself so far. This milestone removes what gets in the way of other projects ([design](docs/real-projects.md)), and ends with a trial on one.
+
+- **Prepare commands**: install a project's dependencies in every worktree. A worker's change to them waits for a person.
+- **Less repeated work**: do not run checks again on content that already passed them, except for the last merge of a milestone. Long checks run on request, and an unstable check may run twice and is marked.
+- **Autopilot that explains itself**: check workers and the starting point before a run, and say why a run stopped and what to do.
+- **Limited recovery**: wait out temporary reviewer errors, and restart a run whose process died, once.
+- **Fewer arbitrary limits**: keep principles, shared resources and runaway guards. A stuck task no longer stops independent ones.
 
 ## Done since 0.2.1
 
+- **TUI polish**: status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, and the tray focusing an already open TUI.
 - **Review pack**: every reviewer, whether agent or person, gets the same document with the task, rules, results and diff. orch records what was given.
 - **Open issues**: a passing review can leave notes for later tasks, and those tasks receive them.
 - **Replaceable reviewer**: run reviews with a Codex or Claude Code profile in read-only mode. `claude -p` stays the default.
@@ -37,10 +44,13 @@ Richer status animations, agent trend charts, server heartbeat, a compact Settin
 
 ## Later
 
+- **Adapters that describe themselves**: capabilities, models and effort levels come from each agent's adapter, so that a new agent needs no change in the core.
+- **Rules per task, as far as the trial shows a need**: writable paths, named resources, questions to a person, a limit on work waiting for a person.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
 
 ## Not planned yet
 
+- A project map as a guided tour of the settings (shelved).
 - Linux and macOS support (untested today).
 - Pushing branches and opening pull requests automatically (merging stays local and human).
 - Workers beyond Codex CLI, Antigravity CLI, and the experimental Claude Code adapter.
