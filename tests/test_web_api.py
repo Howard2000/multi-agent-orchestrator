@@ -140,6 +140,37 @@ def test_detail_events_and_files(config: Config) -> None:
     assert truncated == "a" * api.FILE_LIMIT + api.TRUNCATED
 
 
+def test_check_activity_and_filters(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(round=2)
+    expected = []
+    for raw, check, summary in [
+        ({"type": "build", "errors": [], "exit": 1},
+         {"type": "check", "name": "build", "issues": [], "exit": 1}, "build failed"),
+        ({"type": "test", "name": "unit", "ok": False, "timed_out": True},
+         {"type": "check", "name": "unit", "ok": False, "timed_out": True}, "unit failed (timed out)"),
+        ({"type": "check", "name": "lint", "ok": True},
+         {"type": "check", "name": "lint", "ok": True}, "lint passed"),
+    ]:
+        with record.events.path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({**raw, "round": 2}) + "\n")
+        expected.append({**check, "round": 2})
+        assert api._last_activity(record) == {"ts": None, "type": "check", "kind": None, "summary": summary}
+    for name in ("build", "test", "check"):
+        assert api.task_events(store, record.id, types={name}) == {"events": expected, "next": 4}
+
+
+def test_checking_is_running(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    record.update(state="checking", round=1, session="s1")
+    session, = api.task_sessions(store, record.id)
+    assert session["session"] == "s1" and session["running"]
+    task, = api.list_tasks(config, store)
+    assert task["driver_dead"] and "stalled" in task["alerts"]
+
+
 @pytest.mark.parametrize("turn_type,activity_type", [("codex", "codex_event"), ("agent_turn", "agent_event")])
 def test_worker_log_projections(config: Config, turn_type: str, activity_type: str) -> None:
     store = TaskStore(config.server.data_dir)

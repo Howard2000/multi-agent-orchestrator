@@ -15,8 +15,8 @@ from orch.tui.view import light
 from orch.workers.codex import display_command  # re-exported for the TUI pages
 
 
-PHASE_INDEX = {"preparing": 0, "coding": 1, "fixing": 1, "building": 2, "testing": 3,
-               "auto_review": 4, "awaiting_review": 4, "review_passed": 5, "awaiting_human": 5, "approved": 5}
+PHASE_INDEX = {"preparing": 0, "coding": 1, "fixing": 1, "building": 2, "testing": 2, "checking": 2,
+               "auto_review": 3, "awaiting_review": 3, "review_passed": 4, "awaiting_human": 4, "approved": 4}
 
 
 def overview_phases(config: Config, task: Row, detail: Row | None) -> tuple[Content, Content]:
@@ -42,7 +42,8 @@ def overview_phases(config: Config, task: Row, detail: Row | None) -> tuple[Cont
 
     project = config.projects.get(task["project"])
     verify = meta.get("validation_mode") == "agent+verify" or (project and project.validation == "agent+verify")
-    phases = ("prepare", "code", "verify" if verify else "build", "test", "review")
+    phases = ("prepare", "code", "verify" if verify else "check", "review")
+    skip_checks = current != 2 and project is not None and not project.check_list()
     ascii_mode = config.tui.glyphs == "ascii"
     done, active, future, skipped = ("v", "*", "o", "-") if ascii_mode else ("✓", "●", "○", "–")
     separator = Content(" -- " if ascii_mode else " ── ")
@@ -51,7 +52,7 @@ def overview_phases(config: Config, task: Row, detail: Row | None) -> tuple[Cont
         parts = []
         for index, label in enumerate(phases):
             suffix = ""
-            if index == 2 and project and not project.build and current != index:
+            if index == 2 and skip_checks:
                 mark, style = skipped, "dim"
             elif index < current:
                 mark, style = done, "dim green"
@@ -170,7 +171,7 @@ def summary(event: Row) -> str:
     kind = event.get("type")
     if kind == "state":
         return f"{event.get('from') or 'start'} → {event.get('to', '?')}"
-    if kind in {"build", "test"}:
+    if kind == "check":
         return " ".join(filter(None, [event.get("name"), "failed" if failed(event) else "passed"]))
     if kind == "agent_event":
         if event.get("kind") == "command":
@@ -221,7 +222,7 @@ def human_duration(seconds: float | None, *, separator: str = "") -> str:
 
 def timeline_rows(events: list[Row], width: int) -> list[TimelineRow]:
     rows = []
-    phases = {"agent_turn": "coding", "build": "building", "test": "testing", "review": "awaiting_review",
+    phases = {"agent_turn": "coding", "check": "checking", "review": "awaiting_review",
               "human": "awaiting_human", "recovery": "fixing", "error": "failed"}
     previous_state = None
     previous_ts = None
@@ -267,7 +268,7 @@ def log_rows(events: list[Row], final: str = "") -> list[str]:
     lines = []
     for event in events:
         kind = event.get("type")
-        if kind in {"build", "test"} or (kind == "agent_event" and event.get("kind") in {
+        if kind == "check" or (kind == "agent_event" and event.get("kind") in {
             "command", "file_change", "error"
         }):
             label = kind if kind != "agent_event" else event["kind"]

@@ -14,10 +14,11 @@ def test_roundtrip(tmp_path: Path) -> None:
     assert log.read() == []
     event = log.append("build", round=0, message="编译成功")
     assert event == {"ts": event["ts"], "task": "T1", "round": 0, "type": "build", "message": "编译成功"}
-    assert log.read() == [event]
+    check = {**event, "type": "check", "name": "build"}
+    assert log.read() == [check]
     assert "编译成功" in log.path.read_text(encoding="utf-8")
     assert "round" not in log.append("review", verdict="pass")
-    assert log.read({"build"}) == [event]
+    assert log.read({"build"}) == [check]
     assert log.read(set()) == []
     assert log.tail(1) == log.read()[1:]
     assert log.tail(10) == log.read()
@@ -37,8 +38,30 @@ def test_malformed_lines_and_bom(tmp_path: Path) -> None:
     path = tmp_path / "events.jsonl"
     path.write_text('\ufeff{"type":"state"}\n\nnot json\n[]\nnull\n{"type":"test"}\n{"type":', encoding="utf-8")
     log = EventLog(path, "T1")
-    assert log.read() == [{"type": "state"}, {"type": "test"}]
-    assert log.read({"test"}) == [{"type": "test"}]
+    assert log.read() == [{"type": "state"}, {"type": "check"}]
+    assert log.read({"test"}) == [{"type": "check"}]
+
+
+def test_mixed_check_events(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "T1")
+    lines = ('{"type":"build","errors":[{"code":"C1"}],"error_count":1}\n'
+             '{"type":"state","to":"testing"}\n'
+             '{"type":"test","name":"unit","crashed":false,"log_path":"unit.log"}\n'
+             '{"type":"check","name":"lint","ok":true}\n')
+    log.path.write_text(lines, encoding="utf-8")
+    build = {"type": "check", "name": "build", "issues": [{"code": "C1"}], "error_count": 1}
+    unit = {"type": "check", "name": "unit", "crashed": False, "log_path": "unit.log"}
+    lint = {"type": "check", "name": "lint", "ok": True}
+    assert log.read() == [build, {"type": "state", "to": "testing"}, unit, lint]
+    for name in ("build", "test", "check"):
+        types = {name}
+        assert log.read(types) == [build, unit, lint]
+        assert types == {name}
+    assert log.path.read_text(encoding="utf-8") == lines
+    for line in lines.splitlines():
+        event = json.loads(line)
+        canonical_event(event)
+        assert event == json.loads(line)
 
 
 def test_mixed_worker_event_names(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ class State(str, Enum):
     QUEUED = "queued"
     PREPARING = "preparing"
     CODING = "coding"
+    CHECKING = "checking"
     BUILDING = "building"
     TESTING = "testing"
     FIXING = "fixing"
@@ -28,10 +29,11 @@ _TARGETS: dict[State, frozenset[State]] = {
     State.DRAFT: frozenset({State.QUEUED}),
     State.QUEUED: frozenset({State.PREPARING}),
     State.PREPARING: frozenset({State.CODING}),
-    State.CODING: frozenset({State.BUILDING, State.TESTING, State.AUTO_REVIEW, State.AWAITING_REVIEW}),
+    State.CODING: frozenset({State.CHECKING, State.BUILDING, State.TESTING, State.AUTO_REVIEW, State.AWAITING_REVIEW}),
+    State.CHECKING: frozenset({State.FIXING, State.AUTO_REVIEW, State.AWAITING_REVIEW}),
     State.BUILDING: frozenset({State.TESTING, State.FIXING, State.AUTO_REVIEW, State.AWAITING_REVIEW}),
     State.TESTING: frozenset({State.FIXING, State.AUTO_REVIEW, State.AWAITING_REVIEW}),
-    State.FIXING: frozenset({State.BUILDING, State.TESTING, State.AWAITING_REVIEW}),
+    State.FIXING: frozenset({State.CHECKING, State.BUILDING, State.TESTING, State.AWAITING_REVIEW}),
     State.AUTO_REVIEW: frozenset({State.AWAITING_REVIEW}),
     State.AWAITING_REVIEW: frozenset({State.REVIEW_PASSED, State.CHANGES_REQUESTED}),
     State.CHANGES_REQUESTED: frozenset({State.CODING}),

@@ -6,13 +6,13 @@ const notice = document.getElementById("notice");
 const projectSelect = document.getElementById("project");
 const stateNames = {
   draft: "草稿", queued: "排队", changes_requested: "要求修改", preparing: "准备中",
-  coding: "编码中", building: "编译中", testing: "测试中", fixing: "修复中",
+  coding: "编码中", checking: "检查中", building: "编译中", testing: "测试中", fixing: "修复中",
   auto_review: "自动审查", awaiting_review: "待审查", review_passed: "审查通过",
   awaiting_human: "等待人工", approved: "approved · not merged", merged: "已合并",
   failed: "失败", abandoned: "已放弃", planned: "计划中"
 };
 const alertNames = {failed: "失败", audit: "审计违规", budget: "超预算", stalled: "停滞", needs_human: "需人工介入"};
-const runningStates = new Set(["preparing", "coding", "building", "testing", "fixing", "auto_review"]);
+const runningStates = new Set(["preparing", "coding", "checking", "building", "testing", "fixing", "auto_review"]);
 const columns = [
   ["排队", ["queued", "changes_requested", "draft"]],
   ["进行中", [...runningStates]], ["待审查", ["awaiting_review"]],
@@ -299,7 +299,7 @@ function mountTask(ctx) {
   app.append(ctx.heading);
   ctx.metaBody = panel("任务信息");
   ctx.timelineBody = panel("时间线");
-  ctx.errorsBody = panel("最近编译错误");
+  ctx.errorsBody = panel("最近检查错误");
   ctx.diffBody = panel("Diff");
   ctx.diffButton = button("加载 diff", () => loadDiff(ctx));
   ctx.diffOutput = el("div");
@@ -388,14 +388,20 @@ function summary(event) {
     case "state": return `${stateName(event.from)} → ${stateName(event.to)}${event.reason ? ` · ${event.reason}` : ""}`;
     case "agent_event": return `${event.kind || ""} ${event.cmd || event.text || event.message || ""}`;
     case "agent_turn": return `${event.profile || ""} ${event.model || ""} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
-    case "build": return `退出码 ${plain(event.exit)} · ${duration(event.duration_s)} · ${(event.errors || []).length} 个错误`;
-    case "test": return `${event.name || ""} · ${testFailed(event) ? "失败" : "通过"} · ${duration(event.duration_s)}`;
+    case "check": {
+      const count = event.error_count ?? event.issues?.length ?? 0;
+      const result = checkFailed(event) ? "失败" : "通过";
+      return `${event.name || "检查"} · ${result} · ${duration(event.duration_s)}` + (count > 0 ? ` · ${count} 个错误` : "");
+    }
     case "review": return `${event.by || ""} · ${event.verdict || ""} · 意见 ${plain(event.comments)}`;
     case "audit": return `变更 ${(event.changed || []).length} 个文件 · HEAD ${event.head_moved ? "已移动" : "未移动"} · 违规 ${(event.violations || []).length} 项`;
     default: return plain(event.message || event.reason || event.error || event.text || event);
   }
 }
-function testFailed(event) { return event.ok === false || event.passed === false || event.failed === true || Number(event.failed) > 0 || (event.exit != null && event.exit !== 0); }
+function checkFailed(event) {
+  if (event.ok != null) return !event.ok;
+  return event.passed === false || Number(event.failed) > 0 || (event.exit != null && event.exit !== 0);
+}
 function appendLog(ctx, events) {
   const log = ctx.log;
   const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 32;
@@ -415,11 +421,13 @@ function appendLog(ctx, events) {
 }
 function renderEventPanels(ctx) {
   renderTimeline(ctx);
-  const build = [...ctx.events].reverse().find(event => event.type === "build");
+  const checks = ctx.events.filter(event => event.type === "check");
+  const latestRound = checks.at(-1)?.round;
+  const issues = checks.filter(event => event.round === latestRound).flatMap(event => event.issues ?? []);
   ctx.errorsBody.replaceChildren();
-  if (build?.errors?.length) ctx.errorsBody.append(table(["文件", "行", "代码", "信息"],
-    build.errors.map(error => [error.file, error.line, error.code, error.msg])));
-  else empty(ctx.errorsBody, build ? "最近一次编译没有错误" : "暂无编译记录");
+  if (issues.length) ctx.errorsBody.append(table(["文件", "行", "代码", "信息"],
+    issues.map(error => [error.file, error.line, error.code, error.msg])));
+  else empty(ctx.errorsBody, checks.length ? "最近一轮检查没有错误" : "暂无检查记录");
   const audit = [...ctx.events].reverse().find(event => event.type === "audit");
   ctx.auditBody.replaceChildren();
   if (!audit) empty(ctx.auditBody, "暂无审计记录");
@@ -478,7 +486,7 @@ async function loadDiff(ctx) {
   } finally { ctx.diffButton.disabled = false; }
 }
 
-// Timeline: six lanes share a local-time axis and native SVG tooltips.
+// Timeline: five lanes share a local-time axis and native SVG tooltips.
 function renderTimeline(ctx) {
   const events = ctx.events.filter(event => Number.isFinite(timestamp(event.ts))).slice()
     .sort((a, b) => timestamp(a.ts) - timestamp(b.ts));
@@ -486,18 +494,20 @@ function renderTimeline(ctx) {
   if (!events.length) { empty(ctx.timelineBody, "暂无事件"); return; }
   const width = Math.max(240, ctx.timelineBody.clientWidth);
   const left = 42, right = width - 12, top = 52, step = 32;
+  const lanes = ["状态", "Worker", "检查", "审查", "异常"];
+  const bottom = top + lanes.length * step;
   const start = timestamp(events[0].ts);
   const end = Math.max(start + 60000, timestamp(events[events.length - 1].ts));
   const x = time => left + (Math.max(start, Math.min(end, time)) - start) / (end - start) * (right - left);
-  const chart = svg("svg", {class: "timeline", viewBox: `0 0 ${width} 280`, role: "img", "aria-label": "任务事件时间线"});
+  const chart = svg("svg", {class: "timeline", viewBox: `0 0 ${width} ${bottom + 36}`, role: "img", "aria-label": "任务事件时间线"});
   const ticks = Math.max(1, Math.floor((right - left) / 110));
   for (let i = 0; i <= ticks; i++) {
     const time = start + (end - start) * i / ticks;
     const pos = x(time);
-    chart.append(svg("line", {x1: pos, y1: 36, x2: pos, y2: 245, class: "grid"}));
+    chart.append(svg("line", {x1: pos, y1: 36, x2: pos, y2: bottom, class: "grid"}));
     chart.append(svg("text", {x: pos, y: 20, "text-anchor": i === 0 ? "start" : i === ticks ? "end" : "middle"}, localTime(time)));
   }
-  ["状态", "Worker", "编译", "测试", "审查", "异常"].forEach((name, i) => {
+  lanes.forEach((name, i) => {
     chart.append(svg("text", {x: 0, y: top + i * step + 13}, name));
     chart.append(svg("line", {x1: left, x2: right, y1: top + i * step + 23, y2: top + i * step + 23, class: "grid"}));
   });
@@ -509,18 +519,18 @@ function renderTimeline(ctx) {
       fill: color(event.to)}), `${localTime(event.ts)} · ${summary(event)}`));
   });
   events.forEach(event => {
-    const lane = {agent_turn: 1, build: 2, test: 3, review: 4, error: 5, audit: 5}[event.type];
+    const lane = {agent_turn: 1, check: 2, review: 3, error: 4, audit: 4}[event.type];
     if (lane === undefined || (event.type === "audit" && !event.violations?.length)) return;
     const y = top + lane * step;
     const to = x(timestamp(event.ts));
     let node;
-    if (lane <= 3) {
+    if (lane <= 2) {
       const from = x(timestamp(event.ts) - Math.max(0, Number(event.duration_s) || 0) * 1000);
-      const bad = event.type === "build" ? event.exit != null && event.exit !== 0 : event.type === "test" && testFailed(event);
+      const bad = event.type === "check" && checkFailed(event);
       node = svg("rect", {x: from, y, width: Math.max(2, to - from), height: 19, rx: 2,
         fill: bad ? "var(--red)" : lane === 1 ? "var(--blue)" : "var(--green)"});
     } else {
-      node = svg("path", {d: `M ${to} ${y} l 6 9 l -6 9 l -6 -9 Z`, fill: lane === 5 ? "var(--red)" : "var(--purple)"});
+      node = svg("path", {d: `M ${to} ${y} l 6 9 l -6 9 l -6 -9 Z`, fill: lane === 4 ? "var(--red)" : "var(--purple)"});
     }
     chart.append(tooltip(node, `${localTime(event.ts)} · ${summary(event)}\n${plain(event)}`));
   });

@@ -141,6 +141,28 @@ def test_happy_path(pipeline_env: PipelineEnv) -> None:
     assert record.round_path(1, "final.md").read_text(encoding="utf-8") in report
 
 
+def test_report_for_mixed_checks(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = pipeline.start_task(env.config, env.spec, env.store)
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            '{"type":"build","round":1,"ok":false,"exit":1,"timed_out":false,'
+            '"errors":[{"code":"C1"}],"error_count":1}\n'
+            '{"type":"test","round":1,"name":"unit","ok":true,"exit":0,"timed_out":false,'
+            '"crashed":false,"forbidden_hits":[]}\n'
+            '{"type":"check","round":2,"name":"smoke","ok":false,"exit":2,"timed_out":true,'
+            '"aborted":false,"duration_s":5,"crashed":true,"forbidden_hits":["panic"],'
+            '"issues":[],"error_count":0,"warning_count":0,"new_warnings":[],"log_path":"smoke.log"}\n'
+            '{"type":"check","round":2,"name":"lint","ok":true}\n'
+        )
+    assert [line for line in build_report(record).splitlines() if line.startswith("- Check ")] == [
+        "- Check build: ok=False; exit=1; timed_out=False; errors=1",
+        "- Check unit: ok=True; exit=0; timed_out=False; crashed=False; forbidden_hits=[]",
+        "- Check smoke: ok=False; exit=2; timed_out=True; errors=0; crashed=True; forbidden_hits=['panic']",
+        "- Check lint: ok=True; exit=None; timed_out=None",
+    ]
+
+
 def test_report_for_turn_without_worker(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     record = pipeline.start_task(env.config, env.spec, env.store)
@@ -242,12 +264,12 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     turns = record.events.read({"agent_turn"})
     assert turns[0]["session"] == turns[1]["session"] == history[1]["argv"][-2]
     assert history[1]["argv"][:2] == ["exec", "resume"]
-    builds = record.events.read({"build"})
-    assert [build["ok"] for build in builds] == [False, True]
+    builds = record.events.read({"check"})
+    assert [(build["name"], build["ok"]) for build in builds] == [("build", False), ("build", True)]
     assert builds[0]["error_count"] == int(parsed_errors)
     assert builds[1]["warning_count"] == int(parsed_errors)
     if parsed_errors:
-        assert builds[0]["errors"][0]["code"] == "C1234"
+        assert builds[0]["issues"][0]["code"] == "C1234"
         assert builds[1]["new_warnings"][0]["code"] == "C4321"
     assert record.meta["tokens_billable"] == 206
 
@@ -344,7 +366,7 @@ def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPa
     assert record.events.tail(1)[0]["reason"] == "audit_violation"
     audit = record.events.read({"audit"})[-1]
     assert audit["forbidden"] == ["protected.txt"] and audit["violations"]
-    assert not record.events.read({"build"})
+    assert not record.events.read({"check"})
     assert "Forbidden paths changed: protected.txt" in build_report(record)
 
 
@@ -613,14 +635,18 @@ def test_test_failure_fix(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     sequence(env, monkeypatch, "broken,fixed")
     record = env.run()
     assert record.state == State.AWAITING_REVIEW and record.round == 2
-    assert [test["ok"] for test in record.events.read({"test"})] == [False, True]
+    checks = record.events.read({"check"})
+    expected = [("smoke", False), ("smoke", True)]
+    if with_build:
+        expected = [("build", True), ("smoke", False), ("build", True), ("smoke", True)]
+    assert [(check["name"], check["ok"]) for check in checks] == expected
     prompt = env.history()[1]["stdin"]
     for text in ("test step failed", "smoke: exit=1", "timed_out=False", "crashed=True",
                  "forbidden_hits=[]", "expected fixed"):
         assert text in prompt
     states = transitions(record)
     assert states[states.index("fixing") + 1] == ("building" if with_build else "testing")
-    assert "Test smoke: ok=True" in build_report(record)
+    assert "Check smoke: ok=True" in build_report(record)
 
 
 @pytest.mark.parametrize("budget", [102, 103])
@@ -631,7 +657,8 @@ def test_billable_budget(pipeline_env: PipelineEnv, budget: int) -> None:
     record = env.run()
     assert record.state == State.AWAITING_REVIEW and record.meta["tokens_billable"] == 103
     assert record.events.tail(1)[0].get("over_budget", False) == (budget < 103)
-    assert record.events.read({"test"})[0]["ok"]
+    smoke, = record.events.read({"check"})
+    assert smoke["name"] == "smoke" and smoke["ok"]
     assert not record.events.read({"error"})
     assert f"Billable tokens: 103 (this cycle: 103 / {budget})" in build_report(record)
 
@@ -651,7 +678,7 @@ def test_cumulative_budget(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
     else:
         assert record.state == State.FAILED
         assert record.events.tail(1)[0]["reason"] == "token_budget"
-    assert len(record.events.read({"build"})) == 2
+    assert [event["name"] for event in record.events.read({"check"})] == ["build", "build"]
     assert len([event for event in record.events.read({"audit"}) if "violations" in event]) == 2
 
 
@@ -767,7 +794,8 @@ def test_abort_during_validation(pipeline_env: PipelineEnv, step: str) -> None:
         finished.set()
         thread.join()
     assert abort.is_set() and record.state == State.ABANDONED
-    validation, = record.events.read({step})
+    validation, = record.events.read({"check"})
+    assert validation["name"] == ("build" if step == "build" else "hanging")
     assert not validation["ok"] and not validation["timed_out"]
     assert record.meta["pid"] is None
     assert_dead(int(ready.read_text(encoding="utf-8")))
@@ -892,8 +920,8 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     audit = record.events.read({"audit"})[-1]
     assert audit["changed"] == ["answer.txt"] and audit["ignored"] == ["build.obj"]
     assert not audit["violations"]
-    assert record.events.read({"build"})[0]["ok"]
-    assert record.events.read({"test"})[0]["ok"]
+    checks = record.events.read({"check"})
+    assert [(event["name"], event["ok"]) for event in checks] == [("build", True), ("check", True)]
     prompt = env.history()[0]["stdin"]
     assert "{python}" not in prompt and sys.executable in prompt
     assert record.meta["worktree"] in prompt and "Do not build" not in prompt
@@ -956,7 +984,8 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
         finally:
             thread.join(timeout=11)
     assert observed == [True]
-    assert record.events.read({"build"})[0]["ok"]  # build runs with lock held
+    build = record.events.read({"check"})[0]
+    assert build["name"] == "build" and build["ok"]  # build runs with lock held
     if outcome == "release":
         assert record.state == State.AWAITING_REVIEW
         assert called == [0.1]
