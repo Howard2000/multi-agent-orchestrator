@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -17,7 +17,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from orch import runner
-from orch.config import CodexConfig, Config, WorkerConfig, resolve_profile
+from orch.config import CheckSpec, CodexConfig, Config, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
 from orch.workers import Worker, get_worker
@@ -172,7 +172,7 @@ def _suggestions(paths: list[str]) -> list[str]:
     return sorted(suggestions)[:50]
 
 
-def _process_detail(result: ProcResult) -> str:
+def _process_detail(result: ProcResult | runner.CheckResult) -> str:
     return (f"exit={result.exit_code}, timed_out={result.timed_out}, "
             f"aborted={result.aborted}")
 
@@ -296,7 +296,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
     report = DoctorReport(
         project_name, platform.node(), datetime.now(timezone.utc).isoformat(),
         worker.name, None, [],
-        {"sandbox_build": None, "sandbox_tests": None}, [],
+        {} if project.checks is not None else {"sandbox_build": None, "sandbox_tests": None}, [],
     )
     wt: Worktree | None = None
 
@@ -371,6 +371,50 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             target = project.repo.resolve()
         return _probe_sandbox_write(worker, cwd=target, sandbox=project.sandbox,
                                     env=temp_env(target), abort=abort)
+
+    def probe_check(spec: CheckSpec, index: int, *, in_sandbox: bool) -> tuple[bool, str]:
+        assert wt is not None
+        if in_sandbox:
+            cwd = wt.path / spec.cwd
+            process, output, log = sandbox_command(
+                runner.split_command(runner.expand(spec.cmd, wt.path), cwd), cwd,
+                {**runner.check_env(spec), **temp_env(wt.path)}, spec.timeout_sec, f"sandbox-check-{index}",
+            )
+            result = runner.evaluate_check(spec, process, output, wt.path, log)
+        else:
+            log = wt.path / ORCH_TMP / "doctor" / f"host-check-{index}.log"
+            result = runner.run_check(spec, wt.path, log, abort=abort)
+            if result.aborted:
+                abort.set()
+            output = runner.log_tail(log) if not result.ok and not result.errors else ""
+        detail = f"{spec.name}: {'ok' if result.ok else 'fail'} ({_process_detail(result)})"
+        diagnostic = runner.format_issues(result.errors[:5]) or output[-2000:].strip()
+        if diagnostic:
+            detail += " " + diagnostic
+        return result.ok, detail
+
+    def probe_checks(*, in_sandbox: bool) -> tuple[str, str]:
+        assert project.checks is not None
+        details: list[str] = []
+        ok = True
+        for group in runner.check_groups(project.checks):
+            with (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None, abort=abort)
+                  if group[0].exclusive else nullcontext()) as lock:
+                if lock is not None and not lock.acquired:
+                    return "fail", "\n".join([*details, "aborted"])
+                for spec in group:
+                    if abort.is_set():
+                        return "fail", "\n".join([*details, "aborted"])
+                    try:
+                        passed, detail = probe_check(spec, len(details), in_sandbox=in_sandbox)
+                    except (OSError, ProcError, runner.RunnerError) as exc:
+                        passed, detail = False, f"{spec.name}: fail (exit=None) {exc}"
+                    details.append(detail)
+                    if not passed:
+                        ok = False
+                        if not in_sandbox:
+                            return "fail", "\n".join(details)
+        return "ok" if ok else "fail", "\n".join(details)
 
     def sandbox_build() -> tuple[str, str]:
         assert wt is not None and project.build is not None
@@ -460,21 +504,30 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             report.capabilities["sandbox_write"] = write_check.status == "ok"
         unavailable = ("disabled by --no-build" if not build else
                        "worktree unavailable" if checkout.status != "ok" else None)
-        build_skip = unavailable or ("project.build is not configured" if project.build is None else None)
-        sandbox_skip = sandbox_unavailable or build_skip or unsupported
-        sandbox_build_check = check("sandbox_build", sandbox_build, sandbox_skip)
-        if sandbox_build_check.status != "skip" and not abort.is_set():
-            report.capabilities["sandbox_build"] = sandbox_build_check.status == "ok"
-        check("host_build", host_build, build_skip or (
-            "sandbox build succeeded" if sandbox_build_check.status == "ok" else None))
-        # No "does it work with the default TEMP?" probe: writing a file to %TEMP% succeeds
-        # in the sandbox while MSBuild's FileTracker still fails there (measured), so a cheap
-        # probe gives a misleading answer. Workers always get a worktree-local TEMP instead.
-        tests = check("sandbox_tests", sandbox_tests, sandbox_unavailable or unavailable or (
-            "project.tests is not configured" if not project.tests else
-            "sandbox build did not succeed" if sandbox_build_check.status != "ok" else None))
-        if tests.status != "skip" and not abort.is_set():
-            report.capabilities["sandbox_tests"] = tests.status == "ok"
+        if project.checks is not None:
+            checks_skip = unavailable if project.checks else "no checks configured"
+            sandbox_checks = check("sandbox_checks", lambda: probe_checks(in_sandbox=True),
+                                   checks_skip or sandbox_unavailable or unsupported)
+            if sandbox_checks.status != "skip" and not abort.is_set():
+                report.capabilities["sandbox_checks"] = sandbox_checks.status == "ok"
+            check("host_checks", lambda: probe_checks(in_sandbox=False), checks_skip or (
+                "sandbox checks succeeded" if sandbox_checks.status == "ok" else None))
+        else:
+            build_skip = unavailable or ("project.build is not configured" if project.build is None else None)
+            sandbox_skip = sandbox_unavailable or build_skip or unsupported
+            sandbox_build_check = check("sandbox_build", sandbox_build, sandbox_skip)
+            if sandbox_build_check.status != "skip" and not abort.is_set():
+                report.capabilities["sandbox_build"] = sandbox_build_check.status == "ok"
+            check("host_build", host_build, build_skip or (
+                "sandbox build succeeded" if sandbox_build_check.status == "ok" else None))
+            # No "does it work with the default TEMP?" probe: writing a file to %TEMP% succeeds
+            # in the sandbox while MSBuild's FileTracker still fails there (measured), so a cheap
+            # probe gives a misleading answer. Workers always get a worktree-local TEMP instead.
+            tests = check("sandbox_tests", sandbox_tests, sandbox_unavailable or unavailable or (
+                "project.tests is not configured" if not project.tests else
+                "sandbox build did not succeed" if sandbox_build_check.status != "ok" else None))
+            if tests.status != "skip" and not abort.is_set():
+                report.capabilities["sandbox_tests"] = tests.status == "ok"
         check("artifacts", artifacts, unavailable)
     finally:
         if wt is not None and not keep_worktree:
