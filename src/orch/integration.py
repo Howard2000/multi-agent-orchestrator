@@ -5,12 +5,13 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from fnmatch import fnmatchcase
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Iterator, Literal
 from urllib.parse import quote
 
-from orch import ops, prepare, runner
+from orch import ops, prepare, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -56,6 +57,7 @@ class IntegrationResult:
     ok: bool
     failure: str | None
     logs: list[str]
+    reused_from: dict[str, Any] | None = None
 
 
 def _project(config: Config, project: str | Project) -> Project:
@@ -115,6 +117,12 @@ def _decode(project: Project, key: str, value: dict) -> IntegrationBranch:
                 or not all(isinstance(merge[k], str) for k in ("task", "commit", "merge_commit", "ts"))):
             raise ValueError(f"invalid merge record for {key!r}")
         datetime.fromisoformat(merge["ts"])
+        origin = merge.setdefault("reused_from", None)
+        if origin is not None:
+            if (not isinstance(origin, dict) or not merge["verified"]
+                    or not isinstance(origin["task"], str) or type(origin["round"]) is not int):
+                raise ValueError(f"invalid verification source for {key!r}")
+            datetime.fromisoformat(origin["ts"])
     return entry
 
 
@@ -284,6 +292,30 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
     return None
 
 
+def _reuse(config: Config, project: Project, target: Path, merged: str) -> dict[str, Any] | None:
+    try:
+        tree = git(["rev-parse", f"{merged}^{{tree}}"], target).strip()
+        digest = prepare.digest(project.prepare, target)
+        prior = verified.find(config.server.data_dir, project.name, tree, project.check_list(), digest)
+    except (OSError, WorktreeError, ValueError, TypeError):
+        return None
+    if prior is None:
+        return None
+    return dict(task=prior.task, round=prior.round, ts=prior.ts)
+
+
+def _record_verification(config: Config, project: Project, target: Path, record: TaskRecord) -> None:
+    try:
+        if git(["status", "--porcelain"], target):
+            return
+        tree = git(["rev-parse", "HEAD^{tree}"], target).strip()
+        digest = prepare.digest(project.prepare, target)
+        verified.write(config.server.data_dir, project.name, tree, project.check_list(), digest,
+                       task=record.id, round=record.round, source="integration")
+    except Exception as exc:
+        logging.warning("Could not record integration verification for %s: %s", record.id, exc)
+
+
 def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
     record.transition(State.FAILED, reason=reason)
     record.events.append("error", None, branch=branch, reason=reason, **details)
@@ -291,7 +323,7 @@ def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
 
 
 def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "autopilot",
-               verify: bool = True) -> IntegrationResult:
+               verify: bool = True, reuse: bool = False) -> IntegrationResult:
     record = ops._load(store, task_id)
     project = config.project(record.meta["project"])
     branch = record.meta.get("base_branch")
@@ -337,7 +369,9 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             _fail(record, branch, reason, message=str(exc))
             return IntegrationResult(task_id, branch, commit, None, False, False, reason, logs)
 
-        failure = _verify(config, project, target, record.dir / "integration", logs) if verify else None
+        reused_from = _reuse(config, project, target, merged) if verify and reuse else None
+        run_checks = verify and reused_from is None
+        failure = _verify(config, project, target, record.dir / "integration", logs) if run_checks else None
         if failure:
             step, log, message = failure
             try:
@@ -350,19 +384,21 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             return IntegrationResult(task_id, branch, commit, merged, False, False, reason, logs)
 
         _check_target(config, project, branch, target, merged)
+        if run_checks:
+            _record_verification(config, project, target, record)
         record.update(merged=True, merge_commit=merged, merged_via=method, merge_dir=str(target),
                       integration_branch=branch, branch_delete_pending=project.delete_branch_after_merge)
         record.transition(State.MERGED, commit=commit, merged=True)
         event = record.events.append("merge", by=by, source="integration", base=branch, commit=commit,
-                                     merge_commit=merged, method=method, verified=verify)
+                                     merge_commit=merged, method=method, verified=verify, reused_from=reused_from)
         with _registry(config, project, branch) as (path, branches):
             branches[branch].merges.append(dict(task=task_id, commit=commit, merge_commit=merged,
-                                                verified=verify, ts=event["ts"]))
+                                                verified=verify, ts=event["ts"], reused_from=reused_from))
             _save(path, branches)
         ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
         ops._finish_branch_cleanup(project, record)
         (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
-        return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs)
+        return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs, reused_from)
 
 
 def _merge_into_checkout(repo: Path, branch: str, base: str, *, method: str, message: str) -> tuple[Path, str]:
@@ -441,6 +477,7 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
         reviews = record.events.read({"review"})
         tasks.append(dict(task=record.id, title=record.meta["title"], commit=merge["commit"],
                           merge_commit=merge["merge_commit"], verified=merge["verified"],
+                          reused_from=merge["reused_from"],
                           review_rounds=record.meta.get("review_rounds", 0),
                           last_review_verdict=reviews[-1].get("verdict") if reviews else None,
                           notes_path=str(notes) if notes.is_file() else None,
@@ -450,10 +487,13 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
         raise IntegrationError(f"{settings.plan_path}: expected project {project}")
     items = plan_items(plan, entry.milestone, store)
     incomplete = [item["id"] for item in items if item["state"] != State.MERGED]
+    warning = ("Warning: the latest merge reused verification. Checks were not rerun on this branch."
+               if tasks and tasks[-1]["reused_from"] else None)
     return dict(project=project, milestone=entry.milestone, branch=branch, base_branch=base,
                 state=entry.state, accepted=entry.accepted, run=run, commits=commits[:200],
                 truncated=len(commits) > 200, diffstat=diffstat, files_changed=files, tasks=tasks,
-                plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete)
+                plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete,
+                warning=warning)
 
 
 def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,

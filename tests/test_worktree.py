@@ -6,7 +6,7 @@ import pytest
 from orch.worktree import (
     ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, changed_files, create_worktree,
     diff, diff_bytes, diff_files, export_patch, git, glob_match, in_place, open_worktree, remove_worktree,
-    snapshot, commit_all,
+    snapshot, commit_all, commit_tree,
 )
 
 
@@ -349,6 +349,30 @@ def test_commit_worker_changes(wt: Worktree) -> None:
         assert _git_bytes(["show", f"{sha}:{name}"], wt.path, {0}) == data
         assert (wt.path / name).read_bytes() == data
     assert git(["show", "-s", "--format=%an", sha], wt.path).strip() == "Human"
+
+
+def test_commit_tree_preserves_index_and_files(wt: Worktree) -> None:
+    root = wt.path
+    git(["config", "core.autocrlf", "true"], root)
+    git(["mv", "first.txt", "renamed file.txt"], root)
+    (root / "delete.txt").unlink()
+    (root / ".gitignore").write_bytes(b"staged\n")
+    (root / "output.OBJ").write_bytes(b"artifact")
+    git(["add", "-A"], root)
+    (root / ".gitignore").write_bytes(b"*.ignored\r\n*.log\r\n")
+    (root / "new file.txt").write_bytes(b"first\r\nsecond\r\n")
+    (root / "validation.txt").write_bytes(b"output")
+    index = Path(git(["rev-parse", "--absolute-git-dir"], root).strip()) / "index"
+    staged = index.read_bytes()
+    files = {p: p.read_bytes() for p in root.iterdir() if p.is_file()}
+    tree = commit_tree(wt, exclude={"validation.txt"}, exclude_globs=["**/*.obj"])
+    assert index.read_bytes() == staged
+    assert {p: p.read_bytes() for p in root.iterdir() if p.is_file()} == files
+    commit = commit_all(wt, "worker", exclude={"validation.txt"}, exclude_globs=["**/*.obj"])
+    assert tree == git(["rev-parse", f"{commit}^{{tree}}"], root).strip()
+    assert set(git(["ls-tree", "--name-only", tree], root).splitlines()) == {
+        ".gitignore", "renamed file.txt", "new file.txt",
+    }
 
 
 def test_commit_empty_and_chunks(wt: Worktree) -> None:

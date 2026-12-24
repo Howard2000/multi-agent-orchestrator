@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import threading
@@ -12,7 +13,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues, prepare
+from orch import open_issues, prepare, verified
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
@@ -26,8 +27,8 @@ from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError, parse_task
 from orch.worktree import (
-    ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, create_worktree, diff, in_place, merge_dir,
-    open_worktree, snapshot, undo_approval, verify_base_branch, verify_branch_name,
+    ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, commit_tree, create_worktree, diff, in_place, merge_dir,
+    glob_match, open_worktree, snapshot, undo_approval, verify_base_branch, verify_branch_name,
 )
 
 
@@ -595,6 +596,18 @@ class _TaskDriver:
                         return result
         return None
 
+    def _record_verification(self, wt: Worktree, checked: Snapshot) -> None:
+        if self.validation_outputs or any(glob_match(path, pattern) for path in checked.files
+                                          for pattern in self.project.artifact_paths):
+            return
+        try:
+            tree = commit_tree(wt, exclude=set(), exclude_globs=self.project.artifact_paths)
+            digest = prepare.digest(self.project.prepare, wt.path)
+            verified.write(self.config.server.data_dir, self.project.name, tree, self.checks, digest,
+                           task=self.record.id, round=self.round, source="task")
+        except Exception as exc:
+            logging.warning("Could not record verification for %s: %s", self.record.id, exc)
+
     def _validate_and_audit(self, wt: Worktree, before: Snapshot) -> tuple[bool, str, str]:
         result = audit(before, snapshot(wt), self.project.forbidden_paths,
                        self.project.max_changed_files, ignore=self.validation_outputs,
@@ -628,6 +641,8 @@ class _TaskDriver:
         if self.record.state in TERMINAL or self._cancelled():
             return True, "", ""
         if failure is None:
+            if validation_before == validation_after:
+                self._record_verification(wt, validation_after)
             self._review_ready()
             return True, "", ""
         return False, failure.name, _check_feedback(failure)

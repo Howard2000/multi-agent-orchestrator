@@ -201,6 +201,8 @@ class MilestoneDialog(Dialog):
                                  markup=False)
                 else:
                     yield Static(f"{view['branch']} → {view['base_branch']}  ·  {view['state']}", markup=False)
+                    if view.get("warning"):
+                        yield Static(view["warning"], markup=False)
                     if view["tasks"]:
                         yield Label("Merged tasks · Enter opens planner notes and report")
                         yield DataTable(id="accepted-tasks", cursor_type="row", show_row_labels=False)
@@ -227,7 +229,10 @@ class MilestoneDialog(Dialog):
             for task in self.preview["tasks"]:
                 cols = ("task", "title", "last_review_verdict", "review_rounds", "verified", "tokens_billable",
                         "commit", "merge_commit")
-                table.add_row(*(Content(str(task[k])) for k in cols), key=task["task"])
+                row = dict(task)
+                if origin := task.get("reused_from"):
+                    row["verified"] = f"True (reused from {origin['task']}, round {origin['round']})"
+                table.add_row(*(Content(str(row[k])) for k in cols), key=task["task"])
         self.query_one(Input).focus()
 
     @on(DataTable.RowSelected, "#accepted-tasks")

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 
@@ -19,10 +20,11 @@ class WorktreeError(Exception):
     """A worktree operation failed; Git failures include command and stderr."""
 
 
-def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None) -> bytes:
+def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None, *, index: Path | None = None) -> bytes:
     command = ["git.exe", "-c", "core.quotepath=false", *args]
+    env = None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)}
     try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True)
+        result = subprocess.run(command, cwd=cwd, capture_output=True, env=env)
     except OSError as exc:
         raise WorktreeError(f"{cwd}: {command!r}: {exc}") from exc
     if allowed is not None and result.returncode not in allowed:
@@ -170,7 +172,8 @@ def _untracked(wt: Worktree) -> list[str]:
 def snapshot(wt: Worktree) -> Snapshot:
     head = git(["rev-parse", "HEAD"], wt.path).strip()
     # Disable rename detection so both the removed and added path are audited.
-    entries = git(["diff", "--name-status", "-z", "--no-renames",
+    # Let Git check content when stat data differs, without optional index writes.
+    entries = git(["--no-optional-locks", "diff", "--name-status", "-z", "--no-renames",
                    wt.base_commit, "--"], wt.path).split("\0")
     paths = set(entries[1::2]) | set(_untracked(wt))
     files: dict[str, str | None] = {}
@@ -192,16 +195,32 @@ def changed_files(wt: Worktree) -> list[str]:
     return sorted(snapshot(wt).files)
 
 
-def commit_all(wt: Worktree, message: str, *, exclude: set[str],
-               exclude_globs: list[str], author: str | None = None) -> str:
+def _stage_changes(wt: Worktree, exclude: set[str], exclude_globs: list[str],
+                   *, index: Path | None = None) -> None:
     paths = [p for p in changed_files(wt)
              if p not in exclude and not p.casefold().startswith(ORCH_TMP + "/")
              and not any(glob_match(p, pattern) for pattern in exclude_globs)]
-    # Rebuild the index so previously staged validation/artifact files cannot leak.
-    # This changes only the index, never working-file bytes.
-    git(["reset", "--mixed", "HEAD", "--"], wt.path)
+    # Select paths before rebuilding the index, including staged additions.
+    if index is None:
+        git(["reset", "--mixed", "HEAD", "--"], wt.path)
+    else:
+        _git_bytes(["read-tree", "HEAD"], wt.path, {0}, index=index)
     for start in range(0, len(paths), 100):
-        git(["--literal-pathspecs", "add", "-A", "--", *paths[start:start + 100]], wt.path)
+        _git_bytes(["--literal-pathspecs", "add", "-A", "--", *paths[start:start + 100]],
+                   wt.path, {0}, index=index)
+
+
+def commit_tree(wt: Worktree, *, exclude: set[str], exclude_globs: list[str]) -> str:
+    """Compute the tree commit_all would create without touching the real index."""
+    with TemporaryDirectory() as directory:
+        index = Path(directory) / "index"
+        _stage_changes(wt, exclude, exclude_globs, index=index)
+        return _git_bytes(["write-tree"], wt.path, {0}, index=index).decode("ascii").strip()
+
+
+def commit_all(wt: Worktree, message: str, *, exclude: set[str],
+               exclude_globs: list[str], author: str | None = None) -> str:
+    _stage_changes(wt, exclude, exclude_globs)
     if not git(["diff", "--cached", "--name-only", "-z"], wt.path):
         raise WorktreeError("nothing to commit")
     args = ["commit", "-m", message]

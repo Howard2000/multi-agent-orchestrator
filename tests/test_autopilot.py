@@ -81,7 +81,8 @@ class Scenario:
             record.update(state=state)
         return 10
 
-    def merge(self, config: Config, store: TaskStore, task_id: str, *, by: str) -> integration.IntegrationResult:
+    def merge(self, config: Config, store: TaskStore, task_id: str, *, by: str,
+              reuse: bool = False) -> integration.IntegrationResult:
         record = store.load(task_id)
         assert by == "autopilot" and record.meta["base_branch"] == "dev/m1"
         assert record.events.read({"review"})[-1]["verdict"] == "pass"
@@ -363,6 +364,27 @@ def test_stop_between_waits(scenario: Scenario) -> None:
     assert [e["step"] for e in s.events.read()].count("waiting") == 1
     assert s.events.tail(1)[0]["task_left_running"]
     assert s.env.store.load("A").state == State.CODING
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_reuse_until_last_milestone_merge(scenario: Scenario, resume: bool) -> None:
+    s = scenario
+    items: list[dict] = [{"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C", "depends_on": ["B"]}]
+    if resume:
+        plan(s.env, *items[:2])
+
+        def stop_after_first(*args: Any, **kwargs: Any) -> integration.IntegrationResult:
+            result = s.merge(*args, **kwargs)
+            (s.directory / "STOP").touch()
+            return result
+
+        s.integration.merge_task.side_effect = stop_after_first
+        s.stopped("stop_requested")
+        s.integration.merge_task.side_effect = s.merge
+    plan(s.env, *items)
+    result = s.run(mode="resume") if resume else s.run()
+    assert result.status == "completed" and s.launches == ["A", "B", "C"]
+    assert [call.kwargs["reuse"] for call in s.integration.merge_task.call_args_list] == [True, True, False]
 
 
 def test_dead_run_resumes_after_merge(scenario: Scenario) -> None:

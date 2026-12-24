@@ -13,7 +13,7 @@ import psutil
 import pytest
 import yaml
 
-from orch import packs, pipeline, planner
+from orch import packs, pipeline, planner, prepare, verified
 from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
@@ -22,7 +22,7 @@ from orch.runner import CheckResult
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task
-from orch.worktree import WorktreeError, git, open_worktree
+from orch.worktree import WorktreeError, commit_tree, git, open_worktree
 from orch.workers import WorkerTurn
 from orch.config import ClaudeCodeConfig
 
@@ -122,6 +122,7 @@ def test_happy_path(pipeline_env: PipelineEnv) -> None:
     env.config.project("demo").standing_rules = rules
     record = env.run()
     assert record.state == State.AWAITING_REVIEW
+    assert not (env.config.server.data_dir / "verified").exists()
     assert transitions(record) == ["draft", "queued", "preparing", "coding", "awaiting_review"]
     meta = env.store.load("T1").meta
     assert meta == record.meta
@@ -417,6 +418,30 @@ def test_worker_temp_environment(pipeline_env: PipelineEnv, monkeypatch: pytest.
     assert record.meta["validation_outputs"] == []
 
 
+def test_success_records_checked_tree(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("lint", env.command), CheckSpec("unit", env.command)]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"],
+                       record.meta["base_commit"])
+    tree = commit_tree(wt, exclude=set(), exclude_globs=[])
+    prior = verified.find(env.config.server.data_dir, project.name, tree, project.check_list(),
+                          prepare.digest(project.prepare, wt.path))
+    assert prior and (prior.task, prior.round, prior.source) == (record.id, record.round, "task")
+
+
+def test_check_edit_is_not_verified(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [
+        CheckSpec("edit", '''{python} -c "from pathlib import Path; Path('answer.txt').write_bytes(b'edit')"''')
+    ]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.meta["validation_outputs"] == ["answer.txt"]
+    assert not (env.config.server.data_dir / "verified").exists()
+
+
 @pytest.mark.parametrize("validation", ["build", "tests", "both"])
 def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
                                     monkeypatch: pytest.MonkeyPatch, validation: str) -> None:
@@ -448,6 +473,7 @@ def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
     assert audits[1]["forbidden"] == audits[1]["violations"] == []
     assert not audits[1]["too_many"]
     assert env.store.load("T1").meta["validation_outputs"] == ["out/artifact.bin"]
+    assert not (env.config.server.data_dir / "verified").exists()
     assert "ignored 1 validation outputs" in build_report(record)
 
 
@@ -460,6 +486,7 @@ def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -
     record = env.run()
     assert record.state == State.FAILED and record.round == 2
     assert record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert not (env.config.server.data_dir / "verified").exists()
     assert "- Acceptance check build: failed" in build_report(record)
     assert len(env.history()) == 2 and record.meta["pid"] is None
 
@@ -1117,6 +1144,7 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert turn["validation_mode"] == "agent+verify" and turn["self_validation_runs"] == 2
     audit = record.events.read({"audit"})[-1]
     assert audit["changed"] == ["answer.txt"] and audit["ignored"] == ["build.obj"]
+    assert not (env.config.server.data_dir / "verified").exists()
     assert not audit["violations"]
     checks = record.events.read({"check"})
     assert [(event["name"], event["ok"]) for event in checks] == [("build", True), ("check", True)]

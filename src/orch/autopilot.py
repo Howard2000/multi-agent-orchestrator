@@ -299,7 +299,7 @@ class _Loop:
         self.directory = directory
         self.state = state
         self.goal = ""
-        self.items: list[PlanItem] = []
+        self.remaining: set[str] = set()
         self.pending_events: dict[str, list[dict]] = {}
         self.store = TaskStore(config.server.data_dir)
         self.events = EventLog(directory / "events.jsonl", state.milestone)
@@ -401,8 +401,9 @@ class _Loop:
 
     def select(self) -> PlanItem | None:
         state = self.state
-        ids = {i.id for i in self.items}
-        relevant = ids | {d for i in self.items for d in i.depends_on}
+        self.goal, items = _milestone_plan(self.config, state.project, state.milestone)
+        ids = {i.id for i in items}
+        relevant = ids | {d for i in items for d in i.depends_on}
         records = {i: self.store.load(i) for i in sorted(relevant) if self.store.exists(i)}
         merged = set()
         for task_id, record in records.items():
@@ -421,9 +422,10 @@ class _Loop:
                     if not commit or not ops._ancestor(repo, commit, f"refs/heads/{state.branch}"):
                         continue
                 merged.add(task_id)
+        self.remaining = ids - merged
         blocked: list[str] = []
         skipped = []
-        for item in self.items:
+        for item in items:
             if item.id in merged:
                 continue
             existing = records.get(item.id)
@@ -568,7 +570,8 @@ class _Loop:
             raise integration.IntegrationError(f"{record.id}: expected a passing review on {state.branch}")
         state.pending_action = "merged"
         self.save()
-        result = self.integration.merge_task(self.config, self.store, record.id, by="autopilot")
+        result = self.integration.merge_task(self.config, self.store, record.id, by="autopilot",
+                                             reuse=bool(self.remaining - {record.id}))
         if not result.ok:
             state.pending_action = None
             self.event("merge_failed", reason=result.failure)
@@ -631,7 +634,6 @@ class _Loop:
             if branch.branch != state.branch or branch.milestone != state.milestone:
                 raise integration.IntegrationError(f"{state.branch}: milestone registration mismatch")
             self.event("branch_ready", branch=branch.branch)
-            self.goal, self.items = _milestone_plan(self.config, state.project, state.milestone)
             while True:
                 self.checkpoint()
                 item = self.select()
