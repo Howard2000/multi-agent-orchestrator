@@ -126,7 +126,9 @@ Codex 或 Antigravity Worker 的额度用尽时，受影响的任务会暂停。
 
 ## Autopilot
 
-Autopilot 按计划逐个处理里程碑中的任务。它通过无界面运行的 Claude Code 补写缺失的任务说明并审查改动，然后把审查通过的任务合入该里程碑的集成分支并验证。
+Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 Claude Code 补写缺失的任务说明，默认也由 Claude Code 审查改动。审查通过后，Autopilot 会把任务合入该里程碑的集成分支并验证。
+
+将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
 
 1. 从小里程碑开始。确保 Claude Code 可用，并在项目规划目录下的 `plans/cpp-app.yaml` 中定义仅含一个任务的里程碑 `demo`，然后在 `my-orch.yaml` 中设定较低的预算并启动。
 

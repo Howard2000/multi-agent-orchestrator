@@ -20,14 +20,16 @@ from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 import psutil
+import yaml
 
-from orch import __version__, autopilot, integration, ops, planner, rejections, stats, winfocus
+from orch import __version__, autopilot, integration, ops, packs, planner, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver as _launch_driver
 from orch.locks import LockError
+from orch.open_issues import normalize as normalize_open_issues
 from orch.doctor import DoctorError, DoctorReport, run_doctor
 from orch.pipeline import RunOptions, drive_task, run_task
 from orch.plan.handoff import render_briefing, write_task_note
@@ -86,13 +88,18 @@ def _json(value: Any) -> str:
 STOP_STATES = TERMINAL | {State.AWAITING_REVIEW, State.AWAITING_HUMAN}
 
 
-def _task_diff(config: Config, record: TaskRecord, *, stat: bool = False) -> str:
-    """The reviewable diff shared by the CLI and read-only web API."""
+def _task_worktree(config: Config, record: TaskRecord) -> Worktree:
     if not record.meta.get("worktree") or not record.meta.get("base_commit"):
         raise WorktreeError(f"{record.id}: no worktree/base_commit recorded")
     project = config.project(record.meta["project"])
-    wt = open_worktree(project.repo, Path(record.meta["worktree"]),
-                       record.meta["branch"], record.meta["base_commit"])
+    return open_worktree(project.repo, Path(record.meta["worktree"]),
+                         record.meta["branch"], record.meta["base_commit"])
+
+
+def _task_diff(config: Config, record: TaskRecord, *, stat: bool = False) -> str:
+    """The reviewable diff shared by the CLI and read-only web API."""
+    wt = _task_worktree(config, record)
+    project = config.project(record.meta["project"])
     return diff(wt, stat=stat, exclude=set(record.meta.get("validation_outputs", [])),
                 artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
 
@@ -181,12 +188,24 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
             raise StoreError(f"{path}: {label} must be non-empty")
         return text
 
+    issues = []
+    if text := read_review_text(args.open_issues, "open issues"):
+        try:
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                value = yaml.safe_load(text)
+            issues = normalize_open_issues(value)
+        except (ValueError, yaml.YAMLError, RecursionError) as exc:
+            raise StoreError(f"{args.open_issues}: {exc}") from exc
+        if issues and not args.pass_review:
+            raise StoreError(f"{args.open_issues}: --open-issues requires --pass")
     categories = [name for value in args.category for name in value.split(",")] if args.category else None
     result = ops.review(
         config, store, task_id, verdict="pass" if args.pass_review else "changes_requested",
         notes=read_review_text(args.notes, "planner notes"),
         comments=read_review_text(args.request_changes, "review comments"), by=args.by,
-        categories=categories, lesson=args.lesson,
+        categories=categories, lesson=args.lesson, open_issues=issues,
         launch=lambda candidate: _launch_driver(config, candidate),
     )
     if isinstance(result, ops.Submitted):
@@ -295,6 +314,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 output.pop("categories")
             if not review.lesson:
                 output.pop("lesson")
+            if not review.open_issues:
+                output.pop("open_issues")
             if isinstance(applied, ops.Submitted):
                 output["applied"] = _submission_fields(applied)
             elif applied is not None:
@@ -306,6 +327,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 print(f"Comments:\n{review.comments}")
             if review.notes:
                 print(f"Notes:\n{review.notes}")
+            if review.open_issues:
+                print(f"Open issues:\n{_json(review.open_issues)}")
             print(f"Usage: {_json(asdict(review.usage))}")
             if isinstance(applied, ops.Submitted):
                 _submitted(applied, False)
@@ -672,7 +695,6 @@ def _doctor_table(report: DoctorReport) -> None:
 
 
 def _project_command(config: Config, args: argparse.Namespace) -> int:
-    import yaml
     from orch.config_doc import ConfigDoc
     from orch import project_setup as setup
     from orch.worktree import verify_base_branch
@@ -965,6 +987,10 @@ def main(argv: list[str] | None = None) -> int:
     plan_import.add_argument("--project", required=True)
     plan_import.add_argument("--dry-run", action="store_true")
     commands.add_parser("report", help="Print a task report").add_argument("id")
+    pack = commands.add_parser("pack", help="Print and save a review document")
+    pack.add_argument("id")
+    pack.add_argument("--for", choices=["review"], required=True)
+    pack.add_argument("--author-summary", action="store_true")
     diff_parser = commands.add_parser("diff", help="Show changes against the task base")
     diff_parser.add_argument("id")
     diff_parser.add_argument("--stat", action="store_true")
@@ -998,6 +1024,8 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
     review.add_argument("--notes", type=Path)
+    review.add_argument("--open-issues", type=Path, metavar="FILE",
+                        help="YAML or JSON list of notes for later tasks (with --pass)")
     review.add_argument("--category", action="append", metavar="NAME", help="Repeat or give comma-separated names")
     review.add_argument("--lesson", metavar="TEXT")
     auto_parser = commands.add_parser("autopilot", help="Work through a milestone on its integration branch")
@@ -1374,13 +1402,21 @@ def main(argv: list[str] | None = None) -> int:
             print(ops.task_report(record), end="")
             if notes := record.events.read({"handoff"}):
                 print(f"Handoff note: {notes[-1]['path']}")
+        elif args.command == "pack":
+            if record.state != State.AWAITING_REVIEW:
+                raise packs.PackError(f"{record.id}: cannot review state {record.state.value}")
+            document = packs.review_pack(config, record, _task_worktree(config, record),
+                                         include_author=args.author_summary)
+            print(document.text, end="")
+            print(f"Answer with orch review {record.id} --pass --notes FILE [--open-issues FILE] or "
+                  f"orch review {record.id} --request-changes FILE", file=sys.stderr)
         elif args.command == "diff":
             print(_task_diff(config, record, stat=args.stat), end="")
         return 0
     except KeyboardInterrupt:
         return 1
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError, planner.PlannerError, autopilot.AutopilotError,
+            PlanError, SchedulerError, ops.OpsError, packs.PackError, planner.PlannerError, autopilot.AutopilotError,
             integration.IntegrationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

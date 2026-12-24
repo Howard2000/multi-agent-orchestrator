@@ -126,7 +126,9 @@ When a Codex or Antigravity worker runs out of quota, affected tasks pause until
 
 ## Autopilot
 
-Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and review changes, then merges and verifies reviewed tasks on the milestone's integration branch.
+Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and, by default, review changes. It then merges and verifies reviewed tasks on the milestone's integration branch.
+
+Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
 
 1. Start with a small milestone. With Claude Code available and `demo` defined as a one-task milestone in `plans/cpp-app.yaml` (relative to the project's planning directory), add low budgets to `my-orch.yaml` and start the run.
 

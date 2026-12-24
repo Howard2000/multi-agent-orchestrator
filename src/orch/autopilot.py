@@ -26,6 +26,7 @@ from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedul
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore, _replace_with_retry
 from orch.taskspec import parse_task
+from orch.workers import get_worker
 
 
 class AutopilotError(Exception):
@@ -216,6 +217,15 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
                          dict(tasks_submitted=0, tasks_merged=0, failures=0, planner_calls=0),
                          dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
                          asdict(config.autopilot), base_branch=settings.base_branch)
+    if reviewer := config.roles.reviewer:
+        worker = get_worker(config, config.profile(reviewer.profile))
+        if not worker.supports_read_only():
+            raise AutopilotError(f"roles.reviewer.profile {reviewer.profile!r}: "
+                                 f"worker {worker.name!r} does not support read-only review")
+        if state.budgets["planner_cost_budget_usd"] is not None and not worker.reports_cost():
+            raise AutopilotError("autopilot.planner_cost_budget_usd requires cost reporting, "
+                                 f"but roles.reviewer.profile {reviewer.profile!r} uses {worker.name!r} "
+                                 "which does not report cost")
     directory.mkdir(parents=True, exist_ok=True)
     return directory, state, "resumed" if resume else "started"
 
@@ -368,7 +378,12 @@ class _Loop:
 
     def account(self, usage: planner.PlannerUsage) -> None:
         self.state.usage["planner_tokens"] += usage.tokens_in + usage.tokens_out
-        self.state.usage["planner_cost_usd"] += usage.cost_usd or 0
+        if usage.cost_usd is not None:
+            self.state.usage["planner_cost_usd"] += usage.cost_usd
+        elif self.config.roles.reviewer is not None:
+            if usage.partial_cost_usd is not None:
+                self.state.usage["planner_cost_usd"] += usage.partial_cost_usd
+            self.state.usage["unpriced_planner_calls"] = self.state.usage.get("unpriced_planner_calls", 0) + 1
         self.save()
 
     @contextmanager
@@ -523,10 +538,16 @@ class _Loop:
         else:
             with self.planner_call():
                 review = self.planner.review_task(self.config, self.store, record.id, abort=self.abort)
+                if (self.config.roles.reviewer is not None and review.usage.cost_usd is None
+                        and self.state.budgets["planner_cost_budget_usd"] is not None):
+                    raise planner.PlannerError(
+                        "roles.reviewer.profile returned no cost for autopilot.planner_cost_budget_usd",
+                        review.usage,
+                    )
             self.state.pending_planner = {
                 "cycle": cycle, "usage": asdict(review.usage),
                 "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes,
-                               categories=review.categories, lesson=review.lesson),
+                               categories=review.categories, lesson=review.lesson, open_issues=review.open_issues),
             }
             self.account(review.usage)
         self.checkpoint(spending=review.verdict == "changes_requested")
@@ -622,7 +643,8 @@ class _Loop:
         except _Stop as exc:
             reason = str(exc)
         except planner.PlannerError as exc:
-            reason = f"planner_error:{state.current_task}"
+            kind = "reviewer_quota" if isinstance(exc, planner.ReviewerQuotaError) else "planner_error"
+            reason = f"{kind}:{state.current_task}"
             self.event("error", reason=reason, message=str(exc))
         except integration.IntegrationError as exc:
             reason = "integration_error:" + (state.current_task or state.milestone)

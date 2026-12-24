@@ -120,6 +120,27 @@ def test_cli_reopen_profile(config: Config, failed: TaskRecord, monkeypatch: pyt
     assert (event["action"], event["by"], event["profile_to"]) == ("reopen", "cli", "other")
 
 
+def test_fail_review_rejects_another_state(config: Config, store: TaskStore, spec: Path) -> None:
+    record = store.create(parse_task(spec), "default")
+    with pytest.raises(StoreError, match="draft"):
+        ops.fail_review(config, store, record.id, ["answer.txt"])
+    assert store.load(record.id).state == State.DRAFT
+    assert not record.events.read({"error"})
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_report_last_successful_reviewer(store: TaskStore, spec: Path, same: bool) -> None:
+    record = store.create(parse_task(spec), "default")
+    assert "Reviewer:" not in ops.task_report(record)
+    for job, name, ok in [("review", "old", True), ("review", "deep", True),
+                          ("review", "failed", False), ("spec", "writer", True)]:
+        record.events.append("planner", job=job, ok=ok, profile=name, model="demo",
+                             worker="codex", same_model=same)
+    record.events.append("planner", job="review", ok=True)
+    expected = "Reviewer: deep (demo)" + (", same model as the worker" if same else "")
+    assert [line for line in ops.task_report(record).splitlines() if line.startswith("Reviewer:")] == [expected]
+
+
 def test_approval(config: Config, store: TaskStore, spec: Path) -> None:
     record = store.create(parse_task(spec), "default")
     for operation, options in ((ops.approval_preview, {}), (ops.approve, {"by": "tui"})):

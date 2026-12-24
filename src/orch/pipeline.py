@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 import psutil
 
+from orch import open_issues
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
@@ -98,6 +99,9 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
         verify_base_branch(project.repo, base)
         verify_branch_name(project.repo, branch, "branch_name")
     record = store.create(spec, selected.name)
+    issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
+    if issues:
+        record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
     record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
                   driver_recoveries=0, children=[],
                   token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
@@ -405,7 +409,7 @@ class _TaskDriver:
             }
         self.first_prompt = initial_prompt(
             self.spec, self.project, standing_rules, self.validation_mode, commands, self.exclusive,
-            restart=self.restart,
+            restart=self.restart, carried=open_issues.from_pack(self.record.events.read({"pack"})),
         )
         if not self.rework:
             return self.first_prompt
@@ -712,6 +716,21 @@ def drive_task(config: Config, record: TaskRecord,
     return _TaskDriver(config, record, opts).run()
 
 
+def acceptance_statuses(record: TaskRecord, current: list[dict]) -> Iterator[tuple[str, str]]:
+    """Match named acceptance checks to their last result in the current round."""
+    try:
+        spec = record.spec()
+    except TaskSpecError:
+        # Recovery can still report the event history when task.md is unreadable.
+        return
+    statuses = {
+        event.get("name"): "passed" if event["ok"] else "failed"
+        for event in current if event["type"] == "check" and "ok" in event
+    }
+    for name in _acceptance_checks(spec):
+        yield name, statuses.get(name, "not run")
+
+
 def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     """Render persisted results, including tasks that failed before preparation."""
     meta = record.meta
@@ -746,18 +765,8 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     for event in events:
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
-    try:
-        acceptance = list(_acceptance_checks(record.spec()))
-    except TaskSpecError:
-        # Recovery can still report the event history when task.md is unreadable.
-        acceptance = []
-    if acceptance:
-        statuses = {
-            event.get("name"): "passed" if event.get("ok") else "failed"
-            for event in rounds.get(record.round, []) if event["type"] == "check" and "ok" in event
-        }
-        for name in acceptance:
-            lines.append(f"- Acceptance check {name}: {statuses.get(name, 'not run')}")
+    for name, status in acceptance_statuses(record, rounds.get(record.round, [])):
+        lines.append(f"- Acceptance check {name}: {status}")
     for round, entries in sorted(rounds.items()):
         lines.extend(["", f"## Round {round}", ""])
         warnings = []

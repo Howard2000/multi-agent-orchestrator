@@ -2,6 +2,7 @@
 
 import yaml
 
+from orch import open_issues
 from orch.config import Project
 from orch.taskspec import TaskSpec
 
@@ -28,7 +29,7 @@ def truncate(text: str, max_chars: int = 12000) -> str:
 def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                    mode: str = "orchestrator",
                    commands: list[tuple[str, str, str]] | None = None, exclusive: bool = False, *,
-                   restart: bool = False) -> str:
+                   restart: bool = False, carried: list[open_issues.CarriedIssue] | None = None) -> str:
     forbidden = ", ".join(project.forbidden_paths) or "(none)"
     validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive)
     sections = [
@@ -47,9 +48,10 @@ def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                            "Inspect them (git status / git diff) before continuing.")
     if standing_rules:
         sections.append("Standing rules:\n" + standing_rules)
+    sections.extend(["Task: " + spec.title, spec.body])
+    if carried:
+        sections.append(open_issues.render(carried))
     sections.extend([
-        "Task: " + spec.title,
-        spec.body,
         "Files hint:\n" + "\n".join(f"- {path}" for path in spec.files_hint),
         "Acceptance:\n" + yaml.safe_dump(spec.acceptance, allow_unicode=True, sort_keys=False).rstrip(),
     ])

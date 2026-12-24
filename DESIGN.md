@@ -235,7 +235,7 @@ acceptance:
 {"ts":"...","task":"T-0007","type":"review","by":"claude","verdict":"changes_requested","comments":3}
 ```
 
-事件类型：`state`, `agent_turn`（每轮 Worker 汇总）, `agent_event`（Worker 输出的细粒度事件，可采样）, `check`（每个检查结束时一条）, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）。
+事件类型：`state`, `agent_turn`（每轮 Worker 汇总）, `agent_event`（Worker 输出的细粒度事件，可采样）, `check`（每个检查结束时一条）, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）, `planner`（规划者或审查者的一次调用）, `pack`（交给审查者或 Worker 的资料，§14）。
 
 **旧日志兼容（O-022/O-026）**：旧名称 `codex`、`codex_event`、`build`、`test` 不再写入；读取时统一映射为 `agent_turn`、`agent_event`、`check`、`check`（`build` 的 `errors` 映射为 `issues`），不改写文件。API 的 `?types=` 过滤仍接受旧名称，返回新名称。失败原因 `codex_failed`/`codex_timeout` 改为 `worker_failed`/`worker_timeout`，旧日志中的原值保留。
 
@@ -264,7 +264,7 @@ acceptance:
 
 **项目级并发与测试锁（M2-04）**：`projects.<p>.max_parallel_tasks` 限制同一项目同时运行的任务数（目标程序有全局单实例互斥等共享资源时设 1）；`exclusive_tests: true`（或检查项的 `exclusive: true`）只串行化编排器执行的检查，相邻的 exclusive 检查共用一次加锁（覆盖不到 Worker 在自己回合里启动的程序）。
 
-**预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。
+**预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。任务已批准但没能合入（冲突或合入后验证失败）时，`reopen` 先撤回该批准提交并删除旧补丁，文件内容不变（O-027）；只有其父提交是任务原来的起点或已在目标分支上时才撤回，否则保持原样，由审计报告 HEAD 移动。
 
 ### 7.1 orchestrator server（M5 定稿，2026-11-20）
 
@@ -296,8 +296,9 @@ orch status [T-0007] [--json]        # 状态/摘要
 orch wait T-0007 --until awaiting_review   # 阻塞到指定状态（Claude 后台运行，完成即通知）
 orch report T-0007                   # 汇总：diff 统计、编译/测试结果、各轮 Codex 报告、审计
 orch diff T-0007
+orch pack T-0007 --for review          # 审查资料包：任务、规则、检查结果、diff（§14）
 orch review T-0007 --request-changes comments.md   # 打回，编排器 resume Codex
-orch review T-0007 --pass
+orch review T-0007 --pass [--notes notes.md] [--open-issues issues.yaml]   # 遗留问题会送达后续任务（§14）
 orch approve T-0007                  # 仅人用；Claude 不调用
 orch abort T-0007
 orch progress cpp-app                 # 项目进度：计划 × 实际状态，下一个可开工任务（§12）
@@ -345,7 +346,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨进行中：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server 已完成；余下 O-011、O-012、O-013、O-018、O-020，之后 MCP。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）已于 2026-12-24 由 Autopilot 完成。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨进行中：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server 已完成；余下 O-011、O-012、O-013、O-018、O-020，之后 MCP。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -418,7 +419,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 **流程**：`orch autopilot start <project> --goal <milestone>` → 从 `base_branch` 拉出集成分支 `dev/<milestone>`（登记在任务数据里）→ 循环：选下一个 ready 任务（依赖已合入集成分支）→ 无任务说明则由规划者编写（`base_branch` = 集成分支）→ 提交，照常走 Worker / 编译测试 / 审计 → 规划者审查（打回有上限）→ 通过后**编排器**合入集成分支 → 在集成分支上跑完整 build/test，失败则撤销这次合并、任务记 failed 并按策略暂停 → 下一个。里程碑完成或触发停止条件即通知人；人查看里程碑汇总（各任务改动、审查记录、测试，集成分支相对主分支的完整 diff）后**亲自**把集成分支合入主分支。
 
-**规划者**：orch 按需调用无界面的 Claude Code（`claude -p`，一次一件事：写某任务的说明 / 审查某任务），输入为任务上下文，输出为结构化 JSON（说明正文或审查结论 + 意见）；不依赖交互会话，上下文不累积。审查者将改为可替换的角色（§14，未实现）。规划者在 autopilot 中仍不能 approve/merge——合入集成分支是编排器依策略执行的确定性动作。
+**规划者**：orch 按需调用无界面的 Claude Code（`claude -p`，一次一件事：写某任务的说明 / 审查某任务），输入为任务上下文，输出为结构化 JSON（说明正文或审查结论 + 意见）；不依赖交互会话，上下文不累积。审查者是可替换的角色，默认仍是 `claude -p`（§14）。规划者在 autopilot 中仍不能 approve/merge——合入集成分支是编排器依策略执行的确定性动作。
 
 **合入原则的细化**：原则"从不自动合入"细化为——**自动合入只允许进入 autopilot 创建并登记的集成分支**；该分支不得是任何项目的 `base_branch`/受保护分支；合入主分支（或任何其他分支）仍只由人执行（L2，CLI/TUI）。
 
@@ -426,12 +427,12 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 ---
 
-## 14. 资料包与可插拔审查者（MS-packs，2026-12-24 定；未实现）
+## 14. 资料包与可插拔审查者（MS-packs，2026-12-24 完成）
 
-完整设计见 [docs/review-packs.md](docs/review-packs.md)，任务为 O-028…O-030。
+完整设计与试验结果见 [docs/review-packs.md](docs/review-packs.md)，任务为 O-028…O-030。
 
 **边界**：Agent 会话内的上下文（压缩、挑文件、缓存）由 Agent 自己管；orch 只管**交接**——每个交接点给下一个角色什么、当时给了什么。内容由程序从任务记录挑选，不调用模型摘要，不建向量库或长期记忆。
 
 - **审查资料包**（O-028）：任务说明、standing rules、本轮检查与审计结果、上次意见、diff，与厂商无关，相同输入得到相同输出。作者的自我总结默认不包含（减少先入为主，不是保密措施）。diff 放不下时按文件取舍并列出省略的文件，不从中间截断。存档并记 `pack` 事件；`orch pack <id> --for review` 供人或外部 Agent 使用。
 - **遗留问题**（O-029）：通过审查时可留下 `open_issues`，指明任务编号的一定送达该任务，未指明的送达直接依赖者；任务提交时确定一次。内容来自其他 Agent，只作参考，不能放宽任何规则。
-- **可插拔审查者**（O-030）：`roles.reviewer.profile` 指向任意能只读运行的 Worker 档案，不配置则仍用 `claude -p`。审查前后比较 worktree 快照，有变化则作废结论并转为 `failed`，由 `reopen` 重新审计和检查。检验标准：实现它不需要修改状态机、任务管线和集成分支模块。
+- **可插拔审查者**（O-030）：`roles.reviewer.profile` 指向任意能只读运行的 Worker 档案，不配置则仍用 `claude -p`。审查前后比较 worktree 快照，有变化则作废结论并转为 `failed`，由 `reopen` 重新审计和检查。目前 Codex 和 Claude Code 可以担任，Antigravity 的只读模式实测通过前不允许。检验标准已达到：实现它没有修改状态机、任务管线和集成分支模块。

@@ -12,6 +12,7 @@ import psutil
 
 from orch import rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
+from orch.open_issues import normalize as normalize_open_issues
 from orch.pipeline import build_report, reopen_task, start_task
 from orch.plan.handoff import write_task_note
 from orch.states import State, TERMINAL
@@ -116,9 +117,9 @@ class Approved:
 
 
 @contextmanager
-def _changing_queue(config: Config) -> Iterator[None]:
+def _changing_queue(config: Config, *, timeout: float | None = 5.0) -> Iterator[None]:
     # Publish the complete task change before a scheduler can start its driver.
-    with scheduler.SchedulerLock(config.server.data_dir) as lock:
+    with scheduler.SchedulerLock(config.server.data_dir, timeout=timeout) as lock:
         if not lock.acquired:
             raise OpsError(f"{lock.path}: queue is busy", 409)
         yield
@@ -210,18 +211,39 @@ def abort(config: Config, store: TaskStore, task_id: str, *, by: str) -> Aborted
         return Aborted(record.id, record.state.value, requested)
 
 
+def fail_review(config: Config, store: TaskStore, task_id: str, paths: list[str]) -> None:
+    """Invalidate the checks if a read-only reviewer changed the checkout."""
+    # Another project's merge may hold this lock throughout verification. Even
+    # after an abort we must invalidate the stale checks before returning.
+    with _changing_queue(config, timeout=None):
+        record = _load(store, task_id)
+        if record.state != State.AWAITING_REVIEW:
+            raise StoreError(f"{record.id}: cannot fail review in state {record.state.value}")
+        reason = "reviewer_changed_worktree"
+        record.transition(State.FAILED, reason=reason)
+        record.events.append("error", round=record.round, reason=reason, paths=paths,
+                             message=f"Reviewer changed the worktree: {', '.join(paths)}")
+        try:
+            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+        except OSError as exc:
+            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+
+
 def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
            comments: str | None = None, notes: str | None = None, by: str,
            launch: Launch | None = None, categories: list[str] | None = None,
-           lesson: str | None = None) -> TaskRecord | Submitted:
+           lesson: str | None = None, open_issues: list[dict[str, str | None]] | None = None) -> TaskRecord | Submitted:
     """Record a review and optionally schedule a requested revision immediately."""
     if verdict != "changes_requested" and (categories is not None or lesson is not None):
         raise StoreError(f"{task_id}: categories and lesson require changes_requested")
     try:
         normalized_categories = rejections.normalize_categories(categories or [])
         normalized_lesson = rejections.normalize_lesson(lesson) if lesson is not None else None
+        issues = normalize_open_issues(open_issues) if open_issues is not None else []
     except ValueError as exc:
         raise StoreError(f"{task_id}: {exc}") from exc
+    if issues and verdict != "pass":
+        raise StoreError(f"{task_id}: open_issues require a pass verdict")
     rejection_fields: dict[str, list[str] | str] = {}
     if normalized_categories:
         rejection_fields["categories"] = normalized_categories
@@ -244,11 +266,11 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
             raise StoreError(f"{record.id}: cannot review state {record.state.value}")
         if verdict not in {"pass", "changes_requested"}:
             raise StoreError(f"{record.id}: invalid review verdict {verdict!r}")
-        notes_fields = {}
+        review_fields: dict[str, object] = {}
         if notes is not None:
             if not notes.strip():
                 raise StoreError(f"{record.id}: planner notes must be non-empty")
-            notes_fields["notes_chars"] = len(notes)
+            review_fields["notes_chars"] = len(notes)
 
         def save_text(destination: Path, text: str) -> None:
             try:
@@ -258,9 +280,11 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
                 raise StoreError(f"{destination}: {exc}") from exc
 
         if verdict == "pass":
+            if issues:
+                review_fields["open_issues"] = issues
             if notes is not None:
                 save_text(record.dir / "planner_notes.md", notes)
-            record.events.append("review", round=record.round, by=by, verdict=verdict, **notes_fields)
+            record.events.append("review", round=record.round, by=by, verdict=verdict, **review_fields)
             record.transition(State.REVIEW_PASSED)
             record.transition(State.AWAITING_HUMAN)
             save_text(record.dir / "report.md", task_report(record))
@@ -278,7 +302,7 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
         record.update(review_rounds=cycle, review_comments_path=str(destination))
         record.events.append("review", round=record.round, by=by, verdict=verdict,
                              comments_path=str(destination), comments_chars=len(comments),
-                             **notes_fields, **rejection_fields)
+                             **review_fields, **rejection_fields)
         record.transition(State.CHANGES_REQUESTED, comments_path=str(destination))
 
     if launch is not None:
@@ -288,6 +312,12 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
 
 def task_report(record: TaskRecord) -> str:
     report = build_report(record)
+    for event in reversed(record.events.read({"planner"})):
+        if (event.get("job") == "review" and event.get("ok")
+                and {"worker", "profile", "model", "same_model"} <= event.keys()):
+            suffix = ", same model as the worker" if event["same_model"] else ""
+            report += f"\nReviewer: {event['profile']} ({event['model']}){suffix}\n"
+            break
     if record.state in {State.APPROVED, State.MERGED} and record.meta.get("cleanup_pending"):
         report += "\nWorktree: cleanup pending\n"
     return report

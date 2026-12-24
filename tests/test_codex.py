@@ -182,6 +182,8 @@ def test_sandbox_exec(codex: CodexConfig, tmp_path: Path) -> None:
                      FAKE_CODEX_REQUIRE_VALUE=str(tmp_path / "codex-home"),
                      CODEX_HOME=str(tmp_path / "codex-home"))
     assert worker.supports_sandbox_exec()
+    assert worker.supports_read_only()
+    assert not worker.reports_cost()
     script = tmp_path / "sandbox command.py"
     script.write_text(
         "import os, sys\nfrom pathlib import Path\n"

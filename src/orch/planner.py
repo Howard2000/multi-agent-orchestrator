@@ -1,7 +1,8 @@
 """Run a headless planner through a validated JSON contract."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 import json
 import math
 from pathlib import Path, PureWindowsPath
@@ -10,16 +11,16 @@ import threading
 
 import yaml
 
-from orch import ops, rejections
-from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerConfig, Project
-from orch.pipeline import build_report
+from orch import open_issues, ops, rejections
+from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerConfig, Profile, Project
+from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
-from orch.workers import merge_env
-from orch.worktree import WorktreeError, diff, open_worktree
+from orch.workers import Worker, WorkerTurn, get_worker, merge_env
+from orch.worktree import Worktree, WorktreeError, audit, open_worktree, snapshot
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class PlannerUsage:
     cost_usd: float | None = None
     duration_s: float = 0.0
     session: str | None = None
+    # When only some attempts have prices, the total stays unknown.
+    partial_cost_usd: float | None = None
 
     def plus(self, other: "PlannerUsage") -> "PlannerUsage":
         cost = (None if self.cost_usd is None and other.cost_usd is None
@@ -48,6 +51,17 @@ class PlannerError(Exception):
         self.usage = usage
 
 
+class ReviewerQuotaError(PlannerError):
+    """A reviewer has exhausted its quota. Coding jobs remain independent."""
+
+    def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
+                 reset_at: datetime | None = None) -> None:
+        self.reset_at = reset_at
+        if reset_at is not None:
+            message += f" (resets at {reset_at.isoformat()})"
+        super().__init__(message, usage)
+
+
 @dataclass(frozen=True)
 class SpecDraft:
     text: str
@@ -63,6 +77,7 @@ class PlannerReview:
     usage: PlannerUsage
     categories: list[str] = field(default_factory=list)
     lesson: str = ""
+    open_issues: list[dict[str, str | None]] = field(default_factory=list)
 
 
 def build_args(config: PlannerConfig, resume_session: str | None = None) -> list[str]:
@@ -173,6 +188,8 @@ def validate_review(answer: dict) -> None:
         raise ValueError("categories must be empty for pass")
     if "lesson" in answer:
         rejections.normalize_lesson(_string(answer, "lesson"))
+    if open_issues.normalize(answer.get("open_issues", [])) and verdict != "pass":
+        raise ValueError("open_issues must be empty for changes_requested")
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -192,6 +209,19 @@ def _usage(result: dict, duration: float) -> PlannerUsage:
     return PlannerUsage(count("input_tokens") + count("cache_creation_input_tokens"),
                         count("cache_read_input_tokens"), count("output_tokens"), usd,
                         duration, session if isinstance(session, str) and session.strip() else None)
+
+
+def _validated_answer(text: str, validate: Callable[[dict], None]) -> dict:
+    answer = extract_answer(text)
+    validate(answer)
+    return answer
+
+
+def _retry_prompt(exc: Exception, attempt: int, out: Path, usage: PlannerUsage) -> str:
+    if attempt or not usage.session:
+        raise PlannerError(f"{out}: {exc}", usage) from exc
+    return (f"Your reply was not valid JSON for the required schema: {exc}. "
+            "Reply with only the JSON object.")
 
 
 def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd: Path,
@@ -241,14 +271,10 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
             try:
                 if output_error is not None:
                     raise ValueError(output_error)
-                answer = extract_answer(_string(result, "result"))
-                validate(answer)
+                answer = _validated_answer(_string(result, "result"), validate)
             except (ValueError, RecursionError) as exc:
-                if attempt or not attempt_usage.session:
-                    raise PlannerError(f"{out}: {exc}", usage) from exc
-                resume = attempt_usage.session
-                prompt = (f"Your reply was not valid JSON for the required schema: {exc}. "
-                          "Reply with only the JSON object.")
+                prompt = _retry_prompt(exc, attempt, out, usage)
+                resume = usage.session
                 continue
             (directory / f"{stem}.answer.json").write_text(
                 json.dumps(answer, indent=2) + "\n", encoding="utf-8",
@@ -291,6 +317,9 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
     ]
     if goal is not None:
         sections.append(f"Goal:\n{goal}")
+    issues = open_issues.carried(TaskStore(config.server.data_dir), project.name, task_id, depends_on)
+    if issues:
+        sections.append(open_issues.render(issues))
     for label, path in (("Standing rules", project.standing_rules),
                         ("Planner instructions", config.planner.instructions)):
         if path is not None:
@@ -338,41 +367,83 @@ def write_spec(config: Config, project: str, task_id: str, *, title: str, milest
         raise PlannerError(f"{task_id}: {exc}", usage) from exc
 
 
-def build_review_prompt(config: Config, record: TaskRecord, task: str, report: str,
-                        changes: str, previous_comments: str) -> str:
-    limit = config.planner.max_diff_kb * 1024
-    diff_bytes = changes.encode("utf-8")
-    if len(diff_bytes) > limit:
-        changes = diff_bytes[:limit].decode("utf-8", errors="ignore") + "\n[diff truncated]"
-    sections = [
-        f"You review one task's change for project {record.meta['project']}; you may only read "
-        "files. The orchestrator already ran the build and tests (results below). "
-        "Judge whether the change is correct and complete against the task description.",
-        f"Task description:\n{task}",
-        f"Report:\n{report}",
-        f"Diff:\n{changes}",
-        f"Previous review comments:\n{previous_comments}",
-        f"Review rounds used: {record.meta.get('review_rounds', 0)} / {config.limits.max_review_rounds}",
-    ]
-    if config.planner.instructions is not None:
-        rules = config.planner.instructions.read_text(encoding="utf-8-sig")
-        sections.append(f"Planner instructions:\n{rules}")
-    sections.append(
-        'Reply with only this JSON object: {"verdict": "pass" | "changes_requested", '
-        '"comments": str, "notes": str, "categories": [str], "lesson": str}. '
-        "For changes_requested, comments must be non-empty "
-        "and include all requested changes at once. For pass, notes must be non-empty and "
-        "include decisions and reasons, dropped alternatives, and open issues. "
-        "Categories must be non-empty for changes_requested and empty for pass. "
-        "For changes_requested, lesson is an optional single-sentence rule (at most 300 characters), "
-        "general enough to prevent the same kind of rejection in future tasks of this project, or \"\". "
-        "Use an empty lesson for pass."
-    )
-    sections.append(
-        "Rejection categories:\n"
-        + "\n".join(f"- {category}: {rejections.CATEGORY_HELP[category]}" for category in rejections.CATEGORIES)
-    )
-    return "\n\n".join(sections)
+def _review_directory(record: TaskRecord) -> Path:
+    root = record.dir / "review-runs"
+    root.mkdir(exist_ok=True)
+    n = 1
+    while True:
+        directory = root / f"r{record.round}.{n}"
+        try:
+            directory.mkdir()
+            return directory
+        except FileExistsError:
+            n += 1
+
+
+def _turn_error(turn: WorkerTurn, usage: PlannerUsage) -> PlannerError:
+    detail = turn.errors[-1] if turn.errors else ""
+    if turn.quota:
+        return ReviewerQuotaError(turn.quota_message or detail or "Reviewer quota exhausted",
+                                  usage, reset_at=turn.quota_reset_at)
+    if turn.aborted or turn.timed_out:
+        message = "reviewer aborted" if turn.aborted else "reviewer timed out"
+        if detail:
+            message += f": {detail}"
+    else:
+        message = (turn.sandbox_error or turn.unavailable_message or detail
+                   or f"reviewer exited with code {turn.exit_code}")
+    return PlannerError(message, usage)
+
+
+def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Worktree,
+                   worker: Worker, profile: Profile, prompt: str, *, timeout_s: int,
+                   abort: threading.Event | None,
+                   on_spawn: Callable[[int], None] | None) -> tuple[dict, PlannerUsage]:
+    out = _review_directory(record)
+    before = snapshot(wt)
+    usage = PlannerUsage()
+    try:
+        for attempt in range(2):
+            try:
+                turn = worker.run_turn(
+                    profile, prompt, cwd=wt.path, sandbox="read-only", out_dir=out,
+                    round=attempt + 1, resume_session=usage.session, timeout_s=timeout_s,
+                    abort=abort, on_spawn=on_spawn,
+                )
+            except Exception as exc:
+                if attempt:
+                    usage = replace(usage, cost_usd=None, partial_cost_usd=usage.cost_usd)
+                raise PlannerError(f"{out}: {exc}", usage) from exc
+            previous = usage
+            usage = previous.plus(PlannerUsage(
+                max(0, turn.tokens_in - turn.tokens_cached_in), turn.tokens_cached_in,
+                turn.tokens_out, turn.cost_usd, turn.duration_s, turn.session_id,
+            ))
+            if attempt and (previous.cost_usd is None or turn.cost_usd is None):
+                usage = replace(usage, cost_usd=None, partial_cost_usd=usage.cost_usd)
+            if not turn.ok:
+                raise _turn_error(turn, usage)
+            try:
+                return _validated_answer(turn.final_message, validate_review), usage
+            except (ValueError, RecursionError) as exc:
+                prompt = _retry_prompt(exc, attempt, out, usage)
+        raise AssertionError("review attempts exhausted")
+    finally:
+        # A timeout or adapter error cannot make stale validation safe to reuse.
+        try:
+            after = snapshot(wt)
+        except (WorktreeError, OSError) as exc:
+            raise PlannerError(f"{record.id}: {exc}", usage) from exc
+        if after != before:
+            changes = audit(before, after, forbidden_paths=[], max_changed_files=len(after.files))
+            paths = (["HEAD"] if changes.head_moved else []) + changes.round_changed
+            message = f"{record.id}: reviewer_changed_worktree: {', '.join(paths)}"
+            try:
+                ops.fail_review(config, store, record.id, paths)
+            except Exception as exc:
+                # Any failure here, including LockError, must retain the invalidation evidence.
+                raise PlannerError(f"{message} (could not record failure: {exc})", usage) from exc
+            raise PlannerError(message, usage)
 
 
 def review_task(config: Config, store: TaskStore, task_id: str, *,
@@ -384,45 +455,59 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
     except StoreError as exc:
         raise PlannerError(str(exc)) from exc
 
+    reviewer_fields: dict[str, object] = {}
+
     def log(ok: bool, usage: PlannerUsage, verdict: str | None = None, **fields: str) -> None:
+        usage_fields = asdict(usage)
+        if usage.partial_cost_usd is None:
+            del usage_fields["partial_cost_usd"]
         try:
             record.events.append("planner", round=record.round, job="review", verdict=verdict,
-                                 ok=ok, **asdict(usage), **fields)
+                                 ok=ok, **usage_fields, **reviewer_fields, **fields)
         except OSError as exc:
-            raise PlannerError(f"{record.events.path}: {exc}", usage) from exc
+            detail = f"{record.events.path}: {exc}"
+            if "error" in fields:
+                detail = f"{fields['error']} (could not log planner event: {detail})"
+            raise PlannerError(detail, usage) from exc
 
     try:
         if record.state != State.AWAITING_REVIEW:
             raise PlannerError(f"{task_id}: cannot review state {record.state.value}")
+        role = config.roles.reviewer
+        if role is not None:
+            profile = config.profile(role.profile)
+            worker = get_worker(config, profile)
+            turns = record.events.read({"agent_turn"})
+            last = turns[-1] if turns else {}
+            reviewer_fields = dict(worker=worker.name, profile=profile.name, model=profile.model,
+                                   same_model=(worker.name == last.get("worker")
+                                               and profile.model == last.get("model")))
+            if not worker.supports_read_only():
+                raise PlannerError(f"roles.reviewer.profile {profile.name!r}: "
+                                   f"worker {worker.name!r} does not support read-only review")
         project = _project(config, record.meta["project"])
         if not record.meta.get("worktree") or not record.meta.get("base_commit"):
             raise PlannerError(f"{task_id}: no worktree/base_commit recorded")
         wt = open_worktree(project.repo, Path(record.meta["worktree"]),
                            record.meta["branch"], record.meta["base_commit"])
-        task = (record.dir / "task.md").read_text(encoding="utf-8-sig")
-        report = build_report(record, wt)
-        changes = diff(wt, exclude=set(record.meta.get("validation_outputs", [])),
-                       artifact_paths=record.meta.get("artifact_paths", project.artifact_paths))
-        previous = record.meta.get("review_comments_path")
-        previous_comments = ""
-        if previous:
-            try:
-                previous_comments = Path(previous).read_text(encoding="utf-8-sig")
-            except FileNotFoundError:
-                pass
-        prompt = build_review_prompt(config, record, task, report, changes, previous_comments)
-        answer, usage = _run(config, project.name, task_id, "review", prompt, wt.path,
-                             validate_review, abort=abort, on_spawn=on_spawn)
+        pack = review_pack(config, record, wt)
+        if role is None:
+            answer, usage = _run(config, project.name, task_id, "review", pack.text, wt.path,
+                                 validate_review, abort=abort, on_spawn=on_spawn)
+        else:
+            answer, usage = _worker_review(config, store, record, wt, worker, profile, pack.text,
+                                           timeout_s=role.timeout_min * 60, abort=abort, on_spawn=on_spawn)
     except PlannerError as exc:
         log(False, exc.usage, error=str(exc))
         raise
-    except (ConfigError, OSError, UnicodeError, WorktreeError) as exc:
+    except (ConfigError, OSError, PackError, UnicodeError, WorktreeError) as exc:
         log(False, PlannerUsage(), error=str(exc))
         raise PlannerError(f"{task_id}: {exc}") from exc
 
     log(True, usage, answer["verdict"])
     return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
-                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""))
+                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""),
+                         open_issues=open_issues.normalize(answer.get("open_issues", [])))
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
@@ -434,4 +519,5 @@ def apply_review(config: Config, store: TaskStore, task_id: str, review: Planner
     notes = review.notes if review.notes.strip() else None
     return ops.review(config, store, task_id, verdict=review.verdict,
                       comments=review.comments, notes=notes, by=by, launch=launch,
-                      categories=review.categories or None, lesson=review.lesson or None)
+                      categories=review.categories or None, lesson=review.lesson or None,
+                      open_issues=review.open_issues)

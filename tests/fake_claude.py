@@ -24,12 +24,16 @@ def planner_result(mode: str, resume: str | None) -> int:
         return 19
     if resume is not None:
         assert resume == PLANNER_SESSION, resume
-    answer = {"title": "Drafted task", "tags": ["planner"], "files_hint": ["answer.txt"],
-              "acceptance": ["Add a test"], "body": "## Background\nUpdate the answer.",
-              "id": "IGNORED", "project": "IGNORED", "base_branch": "ignored",
-              "milestone": "ignored", "depends_on": ["IGNORED"]}
-    if mode == "review-pass":
+    answer: dict[str, object] = {
+        "title": "Drafted task", "tags": ["planner"], "files_hint": ["answer.txt"],
+        "acceptance": ["Add a test"], "body": "## Background\nUpdate the answer.",
+        "id": "IGNORED", "project": "IGNORED", "base_branch": "ignored",
+        "milestone": "ignored", "depends_on": ["IGNORED"],
+    }
+    if mode in ("review-pass", "review-issues"):
         answer = {"verdict": "pass", "comments": "", "notes": "The change covers the requirement."}
+        if mode == "review-issues":
+            answer["open_issues"] = [{"for": "T3", "text": " Check parser. "}]
     if mode == "review-changes":
         answer = {"verdict": "changes_requested", "comments": "Handle the edge case.", "notes": ""}
     if mode == "empty-title":
@@ -86,6 +90,9 @@ def main() -> int:
             with Path(destination).open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(log, ensure_ascii=False) + "\n")
         print("fake planner stderr", file=sys.stderr, flush=True)
+        return planner_result(mode, args.resume)
+    if mode in {"review-pass", "review-changes"}:
+        emit({"type": "system", "subtype": "init", "session_id": PLANNER_SESSION})
         return planner_result(mode, args.resume)
     session = args.resume or str(uuid.uuid4())
     emit({"type": "system", "subtype": "init", "session_id": session})

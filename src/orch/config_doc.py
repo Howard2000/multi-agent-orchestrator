@@ -25,7 +25,8 @@ if TYPE_CHECKING:
 from yaml import SafeLoader
 
 from orch.config import (AntigravityConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
-                         PassIf, Profile, Project, Routing, RoutingRule, ServerConfig, TestSpec, load_config)
+                         PassIf, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
+                         load_config)
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
 KeyPath = tuple[str | int, ...]
@@ -327,6 +328,8 @@ class ConfigDoc:
                 schema = ServerConfig
             case ("limits", _):
                 schema = Limits
+            case ("roles", "reviewer", _):
+                schema = ReviewerConfig
             case ("profiles", _, _):
                 schema = Profile
             case ("workers", _, "common_args") | ("codex", "common_args") | ("routing", "rules", _, "tags"):

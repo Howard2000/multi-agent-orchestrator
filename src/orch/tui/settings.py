@@ -608,6 +608,8 @@ class SettingsView(Vertical):
             reason = "routing.default"
         elif name in doc.get(("routing", "escalate", "ladder"), []):
             reason = "routing.escalate.ladder"
+        elif name == doc.get(("roles", "reviewer", "profile")):
+            reason = "roles.reviewer.profile"
         else:
             for i, rule in enumerate(doc.get(("routing", "rules"), [])):
                 if rule["use"] == name:

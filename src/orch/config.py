@@ -155,6 +155,17 @@ class PlannerConfig:
     env: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ReviewerConfig:
+    profile: str
+    timeout_min: int = 20
+
+
+@dataclass
+class RolesConfig:
+    reviewer: ReviewerConfig | None = None
+
+
 @dataclass
 class AutopilotConfig:
     max_tasks: int = 20
@@ -324,6 +335,7 @@ class Config:
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     tui: TuiConfig = field(default_factory=TuiConfig)
+    roles: RolesConfig = field(default_factory=RolesConfig)
 
     @property
     def codex(self) -> WorkerConfig:
@@ -520,7 +532,7 @@ def parse_config(data: dict, source: Path) -> Config:
     source = Path(source).expanduser()
     root = _Reader(data, source)
     root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set",
-                         "routing", "limits", "projects", "planner", "autopilot", "tui"})
+                         "routing", "limits", "projects", "planner", "autopilot", "tui", "roles"})
     if type(data.get("version")) is not int or data["version"] != 1:
         root.fail("version", "must be 1")
 
@@ -662,6 +674,16 @@ def parse_config(data: dict, source: Path) -> Config:
             item.fail("worker", f"references unknown worker {worker!r}")
         profiles[name] = Profile(name, item.string("model"), item.choice("effort", EFFORTS), worker)
 
+    roles_reader = root.section("roles")
+    roles_reader.reject_unknown({"reviewer"})
+    roles = RolesConfig()
+    if "reviewer" in roles_reader.data:
+        reviewer = roles_reader.section("reviewer")
+        reviewer.reject_unknown({"profile", "timeout_min"})
+        roles.reviewer = ReviewerConfig(
+            reviewer.string("profile"), reviewer.integer("timeout_min", ReviewerConfig.timeout_min),
+        )
+
     r = root.section("routing")
     r.reject_unknown({"rules", "default", "escalate"})
     rules: list[RoutingRule] = []
@@ -676,6 +698,8 @@ def parse_config(data: dict, source: Path) -> Config:
     references = [("routing.default", routing.default)]
     references.extend((f"routing.rules[{i}].use", rule.use) for i, rule in enumerate(rules))
     references.extend((f"routing.escalate.ladder[{i}]", name) for i, name in enumerate(routing.ladder))
+    if roles.reviewer is not None:
+        references.append(("roles.reviewer.profile", roles.reviewer.profile))
     for location, name in references:
         if name not in profiles:
             root.fail(location, f"references unknown profile {name!r}")
@@ -755,7 +779,7 @@ def parse_config(data: dict, source: Path) -> Config:
                        for part in branch.split("/"))):
             item.fail("branch_name", f"renders an invalid Git branch name: {branch!r}")
     return Config(source, server, workers, profiles, root.strings("ab_set"), routing, limits, projects,
-                  planner, autopilot, tui)
+                  planner, autopilot, tui, roles)
 
 
 def resolve_profile(config: Config, tags: list[str], explicit: str | None = None) -> Profile:

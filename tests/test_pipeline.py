@@ -13,7 +13,7 @@ import psutil
 import pytest
 import yaml
 
-from orch import pipeline
+from orch import packs, pipeline, planner
 from orch.config import BuildSpec, CheckSpec, Config, ConfigError, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
@@ -21,8 +21,8 @@ from orch.quota import block_worker, clear_worker, worker_block
 from orch.runner import CheckResult
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
-from orch.taskspec import TaskSpecError
-from orch.worktree import WorktreeError, git
+from orch.taskspec import TaskSpecError, parse_task
+from orch.worktree import WorktreeError, git, open_worktree
 from orch.workers import WorkerTurn
 from orch.config import ClaudeCodeConfig
 
@@ -505,6 +505,48 @@ def test_acceptance_ignores_prior_round_on_audit_violation(pipeline_env: Pipelin
     failed, = record.events.read({"check"})
     assert failed["round"] == 1 and not failed["ok"]
     assert "- Acceptance check unit: not run" in build_report(record)
+
+
+def test_restarted_worker_keeps_submission_issues(pipeline_env: PipelineEnv,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    spec = parse_task(env.spec)
+    a = env.store.create(replace(spec, id="A", source=None), "quick")
+    a.events.append("review", verdict="pass", open_issues=[
+        {"for": "C", "text": "Check parser."}, {"for": None, "text": "Only for B."}])
+    a.update(state=State.MERGED.value)
+    b = env.store.create(replace(spec, id="B", source=None, depends_on=["A"]), "quick")
+    b.update(state=State.MERGED.value)
+    task = replace(spec, id="C", source=None, depends_on=["B"])
+    project = env.config.project("demo")
+    draft = planner.build_spec_prompt(env.config, project, task.id, title=task.title, milestone=None,
+                                      depends_on=task.depends_on, goal=None)
+    record = pipeline.start_task(env.config, task, env.store)
+    pack, = record.events.read({"pack"})
+    assert pack["role"] == "worker"
+    assert pack["carried"] == [{"from": "A", "for": "C", "text": "Check parser."}]
+    assert record.events.read({"state", "pack"})[1] == pack
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
+    record = pipeline.drive_task(env.config, record)
+    assert record.state == State.FAILED
+    record.update(session=None)
+    later = env.store.create(replace(spec, id="Later", source=None), "quick")
+    later.events.append("review", verdict="pass", open_issues=[{"for": "C", "text": "Too late."}])
+    later.update(state=State.MERGED.value)
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fixed")
+    record = pipeline.drive_task(env.config, pipeline.reopen_task(env.store.load("C")))
+    assert record.state == State.AWAITING_REVIEW
+    first, restart = env.history()
+    for turn in (first, restart):
+        prompt = turn["stdin"]
+        assert prompt.index(spec.body.strip()) < prompt.index("Check parser.") < prompt.index("Files hint:")
+    assert record.events.read({"pack"}) == [pack]
+    wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"], record.meta["base_commit"])
+    review = packs.review_pack(env.config, record, wt)
+    assert "carried issues" in review.sections
+    for text in (draft, first["stdin"], restart["stdin"], review.text):
+        assert 'From A: "Check parser."' in text
+        assert "Too late." not in text and "Only for B." not in text
 
 
 def test_codex_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,7 +1,8 @@
 """Milestone orchestration using the offline Git/pipeline sandbox."""
 
 import ast
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -14,11 +15,14 @@ import pytest
 import yaml
 
 from orch import autopilot, integration, planner
-from orch.config import Config
+from orch.config import AntigravityConfig, ClaudeCodeConfig, Config, Profile, ReviewerConfig
 from orch.events import EventLog
+from orch.quota import worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
+from orch.workers import WorkerTurn
+from orch.workers.claude_code import ClaudeCodeWorker
 from orch.worktree import git
 from test_pipeline import PipelineEnv, pipeline_env
 
@@ -243,6 +247,97 @@ def test_budgets(scenario: Scenario, name: str, limit: float, submitted: int, me
     assert s.events.tail(2)[0]["step"] == "budget"
 
 
+@pytest.mark.parametrize("mode", ["start", "resume"])
+@pytest.mark.parametrize("worker,reason", [("agy", "read-only"), ("codex", "planner_cost_budget_usd")])
+def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: str) -> None:
+    s = scenario
+    config = s.env.config
+    if worker == "codex":
+        config.autopilot.planner_cost_budget_usd = 1.0
+    if mode == "resume":
+        stop = threading.Event()
+        stop.set()
+        assert s.run(stop_event=stop).stop_reason == "stop_requested"
+        # The saved limit still applies after a config edit.
+        config.autopilot.planner_cost_budget_usd = None
+    config.workers["agy"] = AntigravityConfig("agy")
+    config.profiles["review"] = Profile("review", "demo", "high", worker)
+    config.roles.reviewer = ReviewerConfig("review")
+    with pytest.raises(autopilot.AutopilotError, match=reason) as error:
+        s.run(mode=mode)
+    assert "roles.reviewer.profile" in str(error.value)
+    assert not s.launches
+    s.planner.write_spec.assert_not_called()
+    s.planner.review_task.assert_not_called()
+
+
+def test_missing_reported_cost_stops_before_apply(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.profiles["review"] = Profile("review", "demo", "high", "claude")
+    config.roles.reviewer = ReviewerConfig("review")
+    config.autopilot.planner_cost_budget_usd = 1.0
+    s.planner.review_task.side_effect = None
+    s.planner.review_task.return_value = planner.PlannerReview("pass", "", "OK", planner.PlannerUsage(10))
+    state = s.stopped("planner_error:A")
+    assert state.usage["planner_tokens"] == 22 and state.usage["unpriced_planner_calls"] == 1
+    assert not state.pending_planner and s.env.store.load("A").state == State.AWAITING_REVIEW
+
+
+def prepare_review(scenario: Scenario) -> TaskRecord:
+    env = scenario.env
+    plan(env, {"id": "T1"})
+    integration.create(env.config, "demo", "M1", by="autopilot")
+    env.spec.write_text(env.spec.read_text(encoding="utf-8").replace(
+        "id: T1", "id: T1\nbase_branch: dev/m1"), encoding="utf-8")
+    record = env.run()
+    assert record.meta["base_branch"] == "dev/m1"
+    scenario.planner.review_task.side_effect = planner.review_task
+    return record
+
+
+def test_unpriced_retry_keeps_known_cost(scenario: Scenario) -> None:
+    record = prepare_review(scenario)
+    config = scenario.env.config
+    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.profiles["review"] = Profile("review", "demo", "high", "claude")
+    config.roles.reviewer = ReviewerConfig("review")
+    config.autopilot.planner_cost_budget_usd = 1.0
+    first = WorkerTurn(session_id="demo", exit_code=0, final_message="invalid", tokens_in=10,
+                       tokens_cached_in=2, tokens_out=4, tokens_reasoning_out=0, duration_s=1,
+                       timed_out=False, aborted=False, errors=[], ok=True, cost_usd=0.125)
+    retry = replace(first, exit_code=None, final_message="", timed_out=True, ok=False, cost_usd=None)
+    with patch.object(ClaudeCodeWorker, "run_turn", side_effect=[first, retry]):
+        state = scenario.stopped("planner_error:T1")
+    assert state.usage["planner_cost_usd"] == 0.125
+    assert state.usage["unpriced_planner_calls"] == 1
+    assert state.usage["planner_tokens"] == 24
+    event, = record.events.read({"planner"})
+    assert not event["ok"] and "timed out" in event["error"]
+    assert event["cost_usd"] is None and event["partial_cost_usd"] == 0.125
+
+
+def test_reviewer_quota_resume_and_token_budget(scenario: Scenario) -> None:
+    s = scenario
+    env = s.env
+    record = prepare_review(s)
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    env.config.autopilot.planner_token_budget = 103
+    env.config.codex.env["FAKE_CODEX_MODE"] = "quota"
+    state = s.stopped("reviewer_quota:T1")
+    assert state.current_task == record.id and not state.pending_planner
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
+    assert worker_block(env.config.server.data_dir, "codex", datetime.now().astimezone()) is None
+    env.config.codex.env["FAKE_CODEX_MODE"] = "review-pass"
+    resumed = s.run(mode="resume")
+    assert resumed.status == "completed"
+    assert resumed.usage["planner_tokens"] == 101 - 11 + 13
+    assert s.planner.review_task.call_count == 2 and not s.launches
+    assert [e["ok"] for e in record.events.read({"planner"})] == [False, True]
+    assert (record.dir / "review-runs" / f"r{record.round}.2" / "r1.final.md").is_file()
+
+
 def test_blocked_dependency(scenario: Scenario) -> None:
     plan(scenario.env, {"id": "A", "depends_on": ["outside"]})
     scenario.stopped("blocked:outside")
@@ -326,13 +421,15 @@ def test_only_existing_merge_paths() -> None:
     assert sorted(callers) == ["integration.py", "ops.py"]
 
 
-def test_resume_saved_review(scenario: Scenario) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_saved_review(scenario: Scenario, legacy: bool) -> None:
     s = scenario
     stop = threading.Event()
 
     def review_then_stop(config: Config, store: TaskStore, task_id: str, *,
                          abort: threading.Event) -> planner.PlannerReview:
         result = s.review(config, store, task_id, abort=abort)
+        result.open_issues.append({"for": "C", "text": "Check parser."})
         stop.set()
         return result
 
@@ -340,8 +437,17 @@ def test_resume_saved_review(scenario: Scenario) -> None:
     stopped = s.run(stop_event=stop)
     assert stopped.status == "stopped" and stopped.stop_reason == "stop_requested"
     assert s.env.store.load("A").state == State.AWAITING_REVIEW
+    path = s.directory / "state.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    issues = saved["pending_planner"]["review"]["open_issues"]
+    assert issues == [{"for": "C", "text": "Check parser."}]
+    if legacy:
+        del saved["pending_planner"]["review"]["open_issues"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
     resumed = s.run(mode="resume")
     assert resumed.status == "completed"
+    event, = s.env.store.load("A").events.read({"review"})
+    assert event.get("open_issues", []) == ([] if legacy else issues)
     assert resumed.counters["planner_calls"] == 2
     assert resumed.usage["planner_tokens"] == 24
     s.planner.review_task.assert_called_once()

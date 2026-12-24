@@ -12,7 +12,7 @@ from orch.locks import LockError, file_write_lock
 
 EVENT_TYPES = frozenset({
     "state", "agent_turn", "agent_event", "check", "audit", "review", "human",
-    "merge", "error", "handoff", "lock", "recovery", "quota", "planner", "autopilot",
+    "merge", "error", "handoff", "lock", "recovery", "quota", "pack", "planner", "autopilot",
 })
 _LEGACY_TYPES = {"codex": "agent_turn", "codex_event": "agent_event", "build": "check", "test": "check"}
 

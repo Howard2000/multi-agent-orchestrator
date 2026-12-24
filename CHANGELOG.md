@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Review packs**
+- Set `roles.reviewer.profile` to review with a read-only Codex or Claude Code profile. Reports flag reviews by the same worker and model. A reviewer that changes the worktree invalidates the checks and fails the task. Autopilot stops on reviewer quota exhaustion and retries the review on resume.
+- A passing review can leave up to 10 notes for later tasks with `orch review <id> --pass --open-issues FILE` or the planner's `open_issues` field. Each note has `text` and an optional `for` task id. After merge, notes reach the named task or, by default, direct dependents. The spec writer, worker and reviewer receive them. `orch progress` warns about unknown targets.
+- Run `orch pack <id> --for review` to print the same Markdown document the planner receives. It includes the task, project rules, current validation results, prior review comments and changes. Use `--author-summary` to include the worker's statement.
+- Large patches omit whole files and list their sizes. Each new pack is saved under the task's `packs/` directory and recorded in a `pack` event with its SHA-256 digest.
+
 **Checks and neutral events**
 - A project can configure an ordered `checks` list instead of `build` and `tests`, with parsers for MSBuild, tsc, ESLint JSON and custom regular expressions. Checks run in order and stop at the first failure. `build` and `tests` keep working.
 - Acceptance items of the form `check: <name>` must name a configured check; the report shows whether each one passed.
