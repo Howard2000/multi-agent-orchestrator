@@ -117,9 +117,9 @@ class Approved:
 
 
 @contextmanager
-def _changing_queue(config: Config) -> Iterator[None]:
+def _changing_queue(config: Config, *, timeout: float | None = 5.0) -> Iterator[None]:
     # Publish the complete task change before a scheduler can start its driver.
-    with scheduler.SchedulerLock(config.server.data_dir) as lock:
+    with scheduler.SchedulerLock(config.server.data_dir, timeout=timeout) as lock:
         if not lock.acquired:
             raise OpsError(f"{lock.path}: queue is busy", 409)
         yield
@@ -211,6 +211,24 @@ def abort(config: Config, store: TaskStore, task_id: str, *, by: str) -> Aborted
         return Aborted(record.id, record.state.value, requested)
 
 
+def fail_review(config: Config, store: TaskStore, task_id: str, paths: list[str]) -> None:
+    """Invalidate the checks if a read-only reviewer changed the checkout."""
+    # Another project's merge may hold this lock throughout verification. Even
+    # after an abort we must invalidate the stale checks before returning.
+    with _changing_queue(config, timeout=None):
+        record = _load(store, task_id)
+        if record.state != State.AWAITING_REVIEW:
+            raise StoreError(f"{record.id}: cannot fail review in state {record.state.value}")
+        reason = "reviewer_changed_worktree"
+        record.transition(State.FAILED, reason=reason)
+        record.events.append("error", round=record.round, reason=reason, paths=paths,
+                             message=f"Reviewer changed the worktree: {', '.join(paths)}")
+        try:
+            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+        except OSError as exc:
+            raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
+
+
 def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
            comments: str | None = None, notes: str | None = None, by: str,
            launch: Launch | None = None, categories: list[str] | None = None,
@@ -294,6 +312,12 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
 
 def task_report(record: TaskRecord) -> str:
     report = build_report(record)
+    for event in reversed(record.events.read({"planner"})):
+        if (event.get("job") == "review" and event.get("ok")
+                and {"worker", "profile", "model", "same_model"} <= event.keys()):
+            suffix = ", same model as the worker" if event["same_model"] else ""
+            report += f"\nReviewer: {event['profile']} ({event['model']}){suffix}\n"
+            break
     if record.state in {State.APPROVED, State.MERGED} and record.meta.get("cleanup_pending"):
         report += "\nWorktree: cleanup pending\n"
     return report

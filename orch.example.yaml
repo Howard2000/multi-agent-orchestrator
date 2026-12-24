@@ -62,6 +62,10 @@ limits:
   # quota_margin_s: 60  # Extra time to wait after a reported reset.
   # quota_max_wait_h: 24  # Maximum cumulative quota wait per task driver invocation.
 
+# Use a read-only worker profile for reviews. Omit roles to keep claude -p.
+# roles:
+#   reviewer: { profile: review, timeout_min: 20 }
+
 # planner:
 #   executable: claude
 #   model: null

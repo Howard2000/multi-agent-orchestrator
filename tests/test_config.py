@@ -186,6 +186,31 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.codex.env == {}
 
 
+def test_reviewer_role(data: dict, tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    assert parse_config(data, path).roles.reviewer is None
+    data["roles"] = {"reviewer": {"profile": "default"}}
+    role = parse_config(data, path).roles.reviewer
+    assert role is not None and (role.profile, role.timeout_min) == ("default", 20)
+    data["roles"]["reviewer"]["timeout_min"] = 7
+    role = parse_config(data, path).roles.reviewer
+    assert role is not None and role.timeout_min == 7
+
+
+@pytest.mark.parametrize("roles,field", [
+    ({"writer": {}}, "roles.writer"),
+    ({"reviewer": {}}, "roles.reviewer.profile"),
+    ({"reviewer": {"profile": "unknown"}}, "roles.reviewer.profile"),
+    ({"reviewer": {"profile": "default", "other": True}}, "roles.reviewer.other"),
+    *[({"reviewer": {"profile": "default", "timeout_min": value}}, "roles.reviewer.timeout_min")
+      for value in (True, 0, -1, 1.5, "20", None)],
+])
+def test_invalid_roles(data: dict, tmp_path: Path, roles: dict, field: str) -> None:
+    data["roles"] = roles
+    with pytest.raises(ConfigError, match=field):
+        parse_config(data, tmp_path / "orch.yaml")
+
+
 def test_planner_defaults(data: dict, tmp_path: Path) -> None:
     planner = parse_config(data, tmp_path / "orch.yaml").planner
     assert planner == PlannerConfig()

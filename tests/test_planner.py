@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 import json
 import os
@@ -6,15 +7,19 @@ import sys
 import threading
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
 
-from orch import planner, rejections
-from orch.config import PlannerConfig, load_config
+from orch import ops, pipeline, planner, rejections, scheduler
+from orch.config import (
+    AntigravityConfig, CheckSpec, ClaudeCodeConfig, PlannerConfig, Profile, ReviewerConfig, load_config,
+)
 from orch.proc import ProcResult, run_streaming
 from orch.states import State
 from orch.taskspec import parse_task
+from orch.workers import codex
 from test_pipeline import PipelineEnv, pipeline_env
 
 
@@ -306,6 +311,9 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     assert env.store.load(record.id).meta["tokens_billable"] == tokens
     event, = record.events.read({"planner"})
     assert event["job"] == "review" and event["verdict"] == verdict and event["ok"]
+    assert received["argv"] == planner.build_args(env.config.planner)[1:]
+    assert not {"worker", "profile", "model", "same_model"} & event.keys()
+    assert not (record.dir / "review-runs").exists()
     assert event["tokens_in"] == 108 and event["session"] == "fake-planner-session"
     assert event["tokens_cached_in"] == 11 and event["tokens_out"] == 13
     assert event["cost_usd"] == 0.0123 and event["duration_s"] > 0
@@ -320,6 +328,226 @@ def test_review_prompt_event_and_apply(planner_env: PipelineEnv, verdict: str) -
     else:
         assert updated.state == State.CHANGES_REQUESTED
         assert Path(updated.meta["review_comments_path"]).read_text(encoding="utf-8") == result.comments
+
+
+@pytest.mark.parametrize("profile,mode,verdict", [
+    ("quick", "review-pass", "pass"), ("deep", "review-changes", "changes_requested"),
+])
+def test_codex_review(pipeline_env: PipelineEnv, profile: str, mode: str, verdict: str) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig(profile)
+    env.config.codex.env["FAKE_CODEX_MODE"] = mode
+    pids: list[int] = []
+    review = planner.review_task(env.config, env.store, record.id, on_spawn=pids.append)
+    assert review.verdict == verdict and len(pids) == 1
+    request = env.history()[-1]
+    pack, = record.events.read({"pack"})
+    assert request["stdin"] == (record.dir / pack["path"]).read_text(encoding="utf-8")
+    assert Path(request["cwd"]) == Path(record.meta["worktree"])
+    assert "sandbox_mode=read-only" in request["argv"] and f"fake-{profile}" in request["argv"]
+    run = record.dir / "review-runs" / f"r{record.round}.1"
+    assert (run / "r1.codex.jsonl").is_file() and (run / "r1.final.md").is_file()
+    event, = record.events.read({"planner"})
+    assert event["ok"] and event["verdict"] == verdict
+    assert (event["worker"], event["profile"], event["model"]) == ("codex", profile, f"fake-{profile}")
+    assert event["same_model"] is (profile == "quick")
+    assert event["cost_usd"] is None
+    planner.apply_review(env.config, env.store, record.id, review)
+    assert record.events.read({"review"})[-1]["by"] == "planner"
+    assert env.store.load(record.id).state == (
+        State.AWAITING_HUMAN if verdict == "pass" else State.CHANGES_REQUESTED
+    )
+
+
+@pytest.mark.parametrize("mode", ["review-retry", "review-invalid"])
+def test_codex_review_retry(pipeline_env: PipelineEnv, mode: str) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    env.config.codex.env["FAKE_CODEX_MODE"] = mode
+    if mode == "review-invalid":
+        with pytest.raises(planner.PlannerError, match="verdict") as error:
+            planner.review_task(env.config, env.store, record.id)
+        usage = error.value.usage
+    else:
+        usage = planner.review_task(env.config, env.store, record.id).usage
+    assert (usage.tokens_in, usage.tokens_cached_in, usage.tokens_out) == (180, 22, 26)
+    _, first, second = env.history()
+    assert first["argv"][1] != "resume" and second["argv"][1] == "resume"
+    assert second["argv"][-2] == usage.session and "sandbox_mode=read-only" in second["argv"]
+    assert second["stdin"].startswith("Your reply was not valid JSON for the required schema: verdict")
+    run = record.dir / "review-runs" / f"r{record.round}.1"
+    assert (run / "r2.final.md").is_file()
+    started = json.loads((run / "r1.codex.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert started["thread_id"] == usage.session
+    event, = record.events.read({"planner"})
+    assert event["tokens_in"] == 180 and event["ok"] is (mode == "review-retry")
+
+
+def short_review_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run_with_short_timeout(*args: Any, **kwargs: Any) -> ProcResult:
+        assert kwargs["timeout_s"] == 3 * 60
+        kwargs["timeout_s"] = 2
+        return run_streaming(*args, **kwargs)
+
+    monkeypatch.setattr(codex, "run_streaming", run_with_short_timeout)
+
+
+@pytest.mark.parametrize("mode,path", [
+    ("review-edit", "answer.txt"), ("review-add", "extra.txt"),
+    ("review-commit", "HEAD"), ("review-edit-timeout", "answer.txt"),
+])
+def test_review_invalidates_checks(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                   mode: str, path: str) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("demo", env.command)]
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep", timeout_min=3)
+    env.config.codex.env["FAKE_CODEX_MODE"] = mode
+    with monkeypatch.context() as patch:
+        short_review_timeout(patch)
+        with pytest.raises(planner.PlannerError, match="reviewer_changed_worktree") as error:
+            planner.review_task(env.config, env.store, record.id)
+    assert env.store.load(record.id).state == State.FAILED
+    assert record.events.read({"state"})[-1]["reason"] == "reviewer_changed_worktree"
+    assert record.events.read({"error"})[-1]["paths"] == [path]
+    assert "reviewer_changed_worktree" in (record.dir / "report.md").read_text(encoding="utf-8")
+    assert not record.events.read({"review"})
+    event, = record.events.read({"planner"})
+    assert not event["ok"] and event["verdict"] is None
+    assert event["tokens_in"] == error.value.usage.tokens_in == (0 if mode.endswith("timeout") else 90)
+    ops.reopen(env.config, env.store, record.id, by="cli", launch=lambda task: 0,
+               run_schedule=lambda config, store, launch: [])
+    reopened = pipeline.drive_task(env.config, env.store.load(record.id))
+    assert reopened.state == State.AWAITING_REVIEW
+    assert len(reopened.events.read({"agent_turn"})) == 1
+    if path == "HEAD":
+        # The existing audit blocks validation while a foreign commit is present.
+        assert reopened.events.read({"audit"})[-1]["head_moved"]
+        assert reopened.events.read({"state"})[-1]["reason"] == "audit_violation"
+    else:
+        assert [e["round"] for e in reopened.events.read({"check"})] == [1, 2]
+        assert path in reopened.events.read({"audit"})[-1]["changed"]
+        if path == "answer.txt":
+            assert (Path(record.meta["worktree"]) / path).read_bytes() == b"fixed\n\n"
+
+
+@pytest.mark.parametrize("mode,message", [
+    ("review-timeout", "timed out"), ("abort", "aborted"),
+    ("quota", "429 Too Many Requests"), ("sandbox_error", "Setup helper"),
+    ("unavailable", "at capacity"), ("fail", "Fake turn failed"),
+])
+def test_failed_reviewer_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                              mode: str, message: str) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep", timeout_min=3)
+    env.config.codex.env.update(FAKE_CODEX_MODE="review-timeout" if mode == "abort" else mode,
+                                FAKE_CODEX_QUOTA_MESSAGE="429 Too Many Requests; try again in 5 min")
+    short_review_timeout(monkeypatch)
+    abort = threading.Event()
+
+    def spawned(pid: int) -> None:
+        if mode == "abort":
+            abort.set()
+
+    with pytest.raises(planner.PlannerError, match=message) as error:
+        planner.review_task(env.config, env.store, record.id, abort=abort, on_spawn=spawned)
+    if mode == "quota":
+        assert isinstance(error.value, planner.ReviewerQuotaError)
+        assert error.value.reset_at is not None
+    assert env.store.load(record.id).state == State.AWAITING_REVIEW
+    event, = record.events.read({"planner"})
+    assert not event["ok"] and message in event["error"] and event["worker"] == "codex"
+    if mode == "unavailable":
+        assert event["tokens_in"] == error.value.usage.tokens_in == 4
+
+
+def test_changed_review_waits_for_busy_queue(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    env.config.codex.env["FAKE_CODEX_MODE"] = "review-edit"
+    waiting = threading.Event()
+    abort = threading.Event()
+
+    class ShortSchedulerLock(scheduler.SchedulerLock):
+        def __init__(self, data_dir: Path, *, timeout: float | None = 5.0) -> None:
+            super().__init__(data_dir, timeout=None if timeout is None else 0.05)
+
+        def _remove_stale(self) -> None:
+            waiting.set()
+            super()._remove_stale()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with scheduler.SchedulerLock(env.config.server.data_dir) as held:
+            assert held.acquired
+            monkeypatch.setattr(scheduler, "SchedulerLock", ShortSchedulerLock)
+            result = pool.submit(planner.review_task, env.config, env.store, record.id, abort=abort)
+            assert waiting.wait(10), "reviewer never contended for the queue lock"
+            abort.set()
+            assert not wait([result], timeout=0.2).done
+        with pytest.raises(planner.PlannerError, match="reviewer_changed_worktree"):
+            result.result(timeout=5)
+
+    assert env.store.load(record.id).state == State.FAILED
+    assert record.events.read({"state"})[-1]["reason"] == "reviewer_changed_worktree"
+    assert record.events.read({"error"})[-1]["paths"] == ["answer.txt"]
+    assert not record.events.read({"planner"})[-1]["ok"]
+
+
+@pytest.mark.parametrize("failure", [
+    scheduler.SchedulerError("lock unavailable"), ops.OpsError("queue unavailable", 409),
+    RuntimeError("report unavailable"),
+])
+def test_changed_review_recording_failure(pipeline_env: PipelineEnv, failure: Exception) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    env.config.codex.env["FAKE_CODEX_MODE"] = "review-add"
+    with patch.object(ops, "fail_review", side_effect=failure):
+        with pytest.raises(planner.PlannerError) as error:
+            planner.review_task(env.config, env.store, record.id)
+    event, = record.events.read({"planner"})
+    assert not event["ok"] and event["verdict"] is None
+    assert event["tokens_in"] == error.value.usage.tokens_in == 90
+    for detail in ("reviewer_changed_worktree", "extra.txt", str(failure)):
+        assert detail in str(error.value) and detail in event["error"]
+    assert not record.events.read({"review"})
+
+
+def test_unsupported_reviewer(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.workers["agy"] = AntigravityConfig("agy")
+    env.config.profiles["review"] = Profile("review", "demo", "high", "agy")
+    env.config.roles.reviewer = ReviewerConfig("review")
+    pids: list[int] = []
+    with pytest.raises(planner.PlannerError, match="read-only"):
+        planner.review_task(env.config, env.store, record.id, on_spawn=pids.append)
+    assert not pids and not (record.dir / "review-runs").exists()
+    assert not record.events.read({"planner"})[-1]["ok"]
+
+
+def test_claude_code_reviewer(planner_env: PipelineEnv) -> None:
+    env = planner_env
+    record = env.run()
+    log = env.root / "claude.json"
+    env.config.workers["claude"] = ClaudeCodeConfig(
+        "claude", env.config.planner.executable, [], permission_mode="acceptEdits",
+        env={"FAKE_CLAUDE_MODE": "review-pass", "FAKE_CLAUDE_LOG": str(log)},
+    )
+    env.config.profiles["review"] = Profile("review", "fake-quick", "high", "claude")
+    env.config.roles.reviewer = ReviewerConfig("review")
+    review = planner.review_task(env.config, env.store, record.id)
+    assert review.verdict == "pass" and review.usage.cost_usd == 0.0123
+    assert review.usage.tokens_in == 108 and review.usage.tokens_cached_in == 11
+    argv = json.loads(log.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "default"
+    assert "stream-json" in argv and "--disallowedTools" in argv
+    event, = record.events.read({"planner"})
+    assert event["worker"] == "claude" and not event["same_model"]
 
 
 def test_review_pack_error_logs_failure(planner_env: PipelineEnv) -> None:

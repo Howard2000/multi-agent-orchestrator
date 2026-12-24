@@ -8,10 +8,10 @@ from typing import Any
 
 import pytest
 
-from orch.config import ClaudeCodeConfig, Profile
+from orch.config import PLANNER_DISALLOWED_TOOLS, ClaudeCodeConfig, Profile
 from orch.proc import ProcResult
 from orch.workers import WorkerTurn
-from orch.workers.claude_code import ClaudeCodeWorker, EventParser
+from orch.workers.claude_code import ClaudeCodeWorker, EventParser, build_args
 from test_codex import assert_dead
 
 
@@ -131,9 +131,25 @@ def test_cancellation(claude: ClaudeCodeWorker, tmp_path: Path, cancel: bool) ->
     assert_dead(log["child_pid"])
 
 
+@pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
+def test_permission_args(claude: ClaudeCodeWorker, sandbox: str) -> None:
+    claude.config.permission_mode = "bypassPermissions"
+    claude.config.common_args.extend(["--permission-mode", "acceptEdits"])
+    common = ["--no-session-persistence", "--permission-mode", "acceptEdits"]
+    permissions = ([*common, "--permission-mode", "default", "--allowedTools", "Read", "Grep", "Glob",
+                    "--disallowedTools", *PLANNER_DISALLOWED_TOOLS]
+                   if sandbox == "read-only" else ["--permission-mode", "bypassPermissions", *common])
+    assert build_args(claude.config, PROFILE, "session", sandbox=sandbox) == [
+        claude.config.executable, "-p", "--output-format", "stream-json", "--verbose",
+        "--model", "sonnet", *permissions, "--resume", "session",
+    ]
+
+
 def test_version_and_sandbox(claude: ClaudeCodeWorker, tmp_path: Path) -> None:
     assert claude.version() == "2.1.0 (Claude Code)"
     assert not claude.supports_sandbox_exec()
+    assert claude.supports_read_only()
+    assert claude.reports_cost()
     with pytest.raises(NotImplementedError):
         claude.sandbox_exec([], cwd=tmp_path, sandbox="workspace-write", env=None,
                             timeout_s=1, log_path=tmp_path / "sandbox.log")
