@@ -1,0 +1,214 @@
+"""Stop diagnoses must cover the producer and offer valid, read-only suggestions."""
+
+import ast
+import json
+from pathlib import Path
+import shlex
+from typing import Any
+
+import pytest
+
+from orch import autopilot, cli, integration
+from orch.autopilot_help import Command, Explanation, explain
+from orch.events import EventLog
+from orch.store import TaskStore
+
+
+CASES = {
+    "completed": "finished M1",
+    "stop_requested": "left running",
+    "interrupted": "interrupted",
+    "launch_error": "could not start",
+    "baseline_failed:unit": "starting tree failed unit",
+    "budget:worker_token_budget": "autopilot.worker_token_budget (101 used, 100 allowed)",
+    "blocked:A,B": "A, B",
+    "audit_violation:T-7": "protected.txt",
+    "task_over_budget:T-7": "limits.token_budget_per_task",
+    "review_rounds:T-7": "limits.max_review_rounds",
+    "foreign_state:T-7": "another project or branch",
+    "abandoned:T-7": "abandoned",
+    "task_failed:T-7:worker_error": "worker_error",
+    "task_failed:T-7:dependency_change": "demo.lock",
+    "task_failed:T-7:prepare_failed": "preparation failed",
+    "task_failed:T-7:sandbox_unavailable": "sandbox was unavailable",
+    "task_failed:T-7:reviewer_changed_worktree": "invalidating the checks",
+    "integration_conflict:T-7": "conflicted",
+    "integration_verify_failed:T-7": "failed unit. The merge was undone",
+    "integration_error:T-7": "integration branch",
+    "reviewer_quota:T-7": "quota",
+    "planner_error:T-7": "review failed",
+    "error:T-7": "plan.yaml",
+}
+
+
+def test_every_produced_reason_has_a_case() -> None:
+    """Include both direct stops and codes constructed by the exception handlers."""
+    tree = ast.parse(Path(autopilot.__file__).read_text(encoding="utf-8-sig"))
+    reasons: set[str] = set()
+
+    def collect(expr: ast.expr) -> None:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            reasons.add(expr.value.partition(":")[0])
+        elif isinstance(expr, ast.BinOp):
+            collect(expr.left)
+        elif isinstance(expr, ast.IfExp):
+            collect(expr.body)
+            collect(expr.orelse)
+        elif isinstance(expr, ast.JoinedStr):
+            first = expr.values[0]
+            if isinstance(first, ast.FormattedValue):
+                # kind comes from execute, failure comes from merge_task.
+                assert ast.unparse(first.value) in {"kind", "failure", "result.failure"}
+            else:
+                collect(first)
+        elif isinstance(expr, ast.Tuple):
+            collect(expr.elts[-1])
+        else:
+            assert ast.unparse(expr) == "str(exc)", "unrecognized stop producer"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_Stop":
+            collect(node.args[0])
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "stop_reason"
+                                                for t in ast.walk(node.targets[0])):
+            if not isinstance(node.value, ast.Name) and not (isinstance(node.value, ast.Constant)
+                                                            and node.value.value is None):
+                collect(node.value)
+        if isinstance(node, ast.FunctionDef) and node.name == "execute":
+            for statement in ast.walk(node):
+                if isinstance(statement, ast.Assign) and ast.unparse(statement.targets[0]) in {"kind", "reason"}:
+                    collect(statement.value)
+    merges = ast.parse(Path(integration.__file__).read_text(encoding="utf-8-sig"))
+    for node in ast.walk(merges):
+        if isinstance(node, ast.FunctionDef) and node.name == "merge_task":
+            for statement in ast.walk(node):
+                if isinstance(statement, ast.Assign) and ast.unparse(statement.targets[0]) == "reason":
+                    collect(statement.value)
+    assert reasons == {reason.partition(":")[0] for reason in CASES}
+
+
+def run_data(reason: str) -> dict[str, Any]:
+    return dict(project="demo", milestone="M1", branch="dev/m1", current_task="T-7",
+                status="stopped", stop_reason=reason)
+
+
+def assert_commands(result: Explanation) -> None:
+    assert 1 <= len(result.commands) <= 3
+    for item in result.commands:
+        program, *argv = shlex.split(item.command)
+        assert program == "orch"
+        args = cli._parse_args(argv)
+        assert args.command
+        human = (args.command in {"approve", "merge"}
+                 or (args.command == "review" and args.pass_review)
+                 or (args.command == "autopilot" and args.autopilot_command in {"start", "resume", "accept"}))
+        assert item.human_only == human
+        if hasattr(args, "goal"):
+            assert args.goal == "M1" and args.project == "demo"
+        if hasattr(args, "id"):
+            assert args.id == "T-7"
+
+
+@pytest.mark.parametrize("reason,expected", CASES.items())
+def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
+    store = TaskStore(tmp_path)
+    directory = store.tasks_dir / "T-7"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(json.dumps(dict(round=1, profile="quick")), encoding="utf-8")
+    task = EventLog(directory / "events.jsonl", "T-7")
+    task.append("audit", violations=["protected.txt"])
+    task.append("error", reason="dependency_change", changed_inputs=["demo.lock"])
+    task.append("error", reason="sandbox_unavailable", message="Sandbox setup failed",
+                hint="Repair the demo sandbox.\nAdditional diagnostics")
+    task.append("prepare", ok=False, log_path="prepare.log")
+    task.append("error", reason="reviewer_changed_worktree", paths=["demo.txt"])
+    task.append("error", reason="integration_verify_failed", step="unit", log="verify.unit.log")
+    history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
+    history.append("autopilot", step="budget", name="worker_token_budget", used=101, limit=100)
+    history.append("autopilot", step="blocked", dependencies=["A", "B"])
+    history.append("autopilot", step="baseline", check="unit", ok=False, log="baseline.log")
+    history.append("autopilot", step="error", message="plan.yaml could not be read")
+    history.append("autopilot", step="stopped", task_left_running=True, reason=reason)
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    result = explain(run_data(reason), store)
+    assert expected in result.summary
+    assert_commands(result)
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert not (directory / "rounds").exists()
+    if reason in {"audit_violation:T-7", "task_over_budget:T-7", "review_rounds:T-7"}:
+        assert result.commands == [
+            Command("orch diff T-7"),
+            Command("orch review T-7 --pass", human_only=True),
+            Command("orch autopilot resume demo --goal M1", human_only=True),
+        ]
+        assert "Pass only if the changes are acceptable" in result.summary
+        if reason == "review_rounds:T-7":
+            assert "blocks --request-changes" in result.summary
+            assert "raise limits.max_review_rounds and resume to apply the pending review" in result.summary
+        else:
+            assert "orch review T-7 --request-changes <file>" in result.summary
+    if reason.startswith("integration_verify_failed"):
+        assert result.log == "verify.unit.log"
+        assert [c.command for c in result.commands] == ["orch reopen T-7", "orch autopilot resume demo --goal M1"]
+    if reason.startswith("baseline_failed"):
+        assert result.log == "baseline.log"
+    if reason.endswith("dependency_change"):
+        assert result.commands[1].command == "orch approve T-7 --dependencies"
+    if reason.endswith("prepare_failed"):
+        assert result.log == "prepare.log"
+    if reason.endswith("sandbox_unavailable"):
+        assert "--profile quick" in result.commands[0].command
+        assert "Sandbox setup failed" in result.summary and "Repair the demo sandbox" in result.summary
+        assert "Additional diagnostics" not in result.summary
+
+
+def test_missing_files_unknown_and_dead(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    for reason in CASES:
+        result = explain(run_data(reason), store)
+        assert result.summary and "unrecognized" not in result.summary
+        assert_commands(result)
+    result = explain(run_data("future_stop:T-7"), store)
+    assert "unrecognized" in result.summary
+    assert result.log == str(tmp_path / "autopilot/demo/m1/events.jsonl")
+    assert_commands(result)
+    dead = explain(run_data("interrupted") | dict(status="running", dead=True), store)
+    assert "exited unexpectedly" in dead.summary
+    assert_commands(dead)
+    assert not list(tmp_path.iterdir())
+
+
+def test_dead_run_uses_background_log_only_with_content(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    run = run_data("interrupted") | dict(status="running", dead=True)
+    directory = tmp_path / "autopilot/demo/m1"
+    directory.mkdir(parents=True)
+    events = directory / "events.jsonl"
+    EventLog(events, "M1").append("autopilot", step="started")
+    output = directory / "autopilot.log"
+    output.touch()
+    assert explain(run, store).log == str(events)
+    output.write_text("Unexpected exit\n", encoding="utf-8")
+    assert explain(run, store).log == str(output)
+
+
+def test_driver_exception_is_shortened(tmp_path: Path) -> None:
+    reason = "task_failed:T-7:Driver error: " + "x" * 500 + "\nTraceback details"
+    result = explain(run_data(reason), TaskStore(tmp_path))
+    assert "Driver error" in result.summary
+    assert "Traceback" not in result.summary and "\n" not in result.summary
+    assert len(result.summary) < 500
+
+
+def test_review_failure_and_failed_rollback(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    path = store.tasks_dir / "T-7"
+    path.mkdir(parents=True)
+    (path / "meta.json").write_text("{}", encoding="utf-8")
+    task = EventLog(path / "events.jsonl", "T-7")
+    task.append("state", to="failed", reason="reviewer_changed_worktree")
+    result = explain(run_data("planner_error:T-7"), store)
+    assert "reviewer modified" in result.summary and result.commands[1].command == "orch reopen T-7"
+    task.append("error", reason="integration_verify_failed", step="lint", message="could not roll back demo")
+    result = explain(run_data("integration_verify_failed:T-7"), store)
+    assert "Rollback failed" in result.summary and "undone" not in result.summary

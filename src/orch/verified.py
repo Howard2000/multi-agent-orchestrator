@@ -22,7 +22,7 @@ class Record:
     tree: str
     task: str
     round: int
-    source: Literal["task", "integration"]
+    source: Literal["task", "integration", "baseline"]
     ts: str
 
 
@@ -43,7 +43,7 @@ def _read(path: Path) -> Record | None:
         if (not isinstance(record.tree, str) or not record.tree
                 or not isinstance(record.task, str) or not record.task.strip()
                 or type(record.round) is not int or record.round < 0
-                or record.source not in ("task", "integration")
+                or record.source not in ("task", "integration", "baseline")
                 or datetime.fromisoformat(record.ts).tzinfo is None):
             return None
         return record
@@ -62,7 +62,7 @@ def find(data_dir: Path, project: str, tree: str, checks: list[CheckSpec],
 
 
 def write(data_dir: Path, project: str, tree: str, checks: list[CheckSpec], prepare_digest: str,
-          *, task: str, round: int, source: Literal["task", "integration"]) -> None:
+          *, task: str, round: int, source: Literal["task", "integration", "baseline"]) -> None:
     try:
         path = _path(data_dir, project, tree, checks, prepare_digest)
         path.parent.mkdir(parents=True, exist_ok=True)

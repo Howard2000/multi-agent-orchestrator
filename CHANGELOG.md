@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+**Autopilot**
+- Start and resume check the required programs and worker sandboxes before launching. Autopilot verifies the integration branch before selecting a task and reuses a matching verification record when available.
+- `orch autopilot status` and the TUI explain stopped and dead runs, point to the relevant log, and suggest commands. Human-only commands are marked. JSON status includes an `explanation` for these runs.
+
 **Checks**
 - Set `run: requested` to run a check only when a task names it in acceptance. Integration and doctor skip these checks.
 - Set `retry: 1` on a check to retry a failure once, except on timeout or abort. A pass on retry appears as `passed (flaky)` and cannot produce a reusable verification record. Run `orch stats --checks` for counts by project and check.

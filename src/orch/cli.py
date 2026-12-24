@@ -274,7 +274,7 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
         print(f"Stop requested for {directory}")
         return 0
     if action == "status":
-        runs = autopilot.list_runs(config, args.project)
+        runs = autopilot.list_runs(config, args.project, explain_stops=True)
         for run in runs:
             if run["dead"]:
                 run["status"] = "dead"
@@ -291,6 +291,13 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             for run in runs:
                 print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}")
                 print(f"  current task: {run['current_task'] or '-'}  stop reason: {run['stop_reason'] or '-'}")
+                if explanation := run.get("explanation"):
+                    print(f"  {explanation['summary']}")
+                    if explanation["log"]:
+                        print(f"  Log: {explanation['log']}")
+                    for suggestion in explanation["commands"]:
+                        prefix = "[human only] " if suggestion["human_only"] else ""
+                        print(f"  {prefix}{suggestion['command']}")
                 for group in ("counters", "usage", "budgets"):
                     print(f"  {group}: " + ", ".join(f"{k}={v}" for k, v in run[group].items()))
                 for command in run.get("review_commands", []):
@@ -911,9 +918,7 @@ def _rejections_command(config: Config, store: TaskStore, args: argparse.Namespa
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="orch")
     parser.add_argument("--version", action="version", version=f"orch {__version__}")
     parser.add_argument("--config", type=Path)
@@ -1137,6 +1142,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--commit requires --mark-merged")
     if args.command is None:
         parser.print_help()
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = _parse_args(argv)
+    if args.command is None:
         return 0
     try:
         if args.command == "gantt":
