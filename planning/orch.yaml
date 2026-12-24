@@ -15,7 +15,7 @@ workers:
 
 profiles:
   default: { model: gpt-6.2-sol, effort: high }
-  deep: { model: gpt-6.2-astra, effort: high }
+  deep: { model: gpt-6.3-astra, effort: high }
 
 routing:
   rules:
