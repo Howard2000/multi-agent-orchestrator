@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from orch import autopilot, integration
+from orch import autopilot, integration, ops, pipeline
 from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
@@ -267,6 +267,165 @@ def test_verify_failed(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert not record.events.read({"human", "merge"}) and not record.meta["merged"]
     assert tip(wt.path) == result.commit
     assert integration.get(env.config, "demo", registered.branch).merges == []
+
+
+def fail_integration_check(env: PipelineEnv, record: TaskRecord) -> TaskRecord:
+    record.update(session="demo-session", round=1)
+    project = env.config.project("demo")
+    project.build = BuildSpec('{python} -c "raise SystemExit(1)"')
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert result.failure == "integration_verify_failed"
+    project.build = BuildSpec(env.command)
+    return env.store.load(record.id)
+
+
+@pytest.mark.parametrize("needs_fix", [False, True])
+def test_reopen_and_merge_again(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                ready: tuple[TaskRecord, Worktree], monkeypatch: pytest.MonkeyPatch,
+                                needs_fix: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    target = Path(registered.worktree)
+    # Seed a tracked file to delete, leaving the fixture's answer edit unstaged.
+    deleted = wt.path / "old.txt"
+    deleted.write_bytes(b"old\n")
+    git(["add", "old.txt"], wt.path)
+    git(["commit", "-m", "seed old file"], wt.path)
+    git(["merge", "--ff-only", wt.branch], target)
+    base = tip(wt.path)
+    record.update(base_commit=base)
+    deleted.unlink()
+    added = wt.path / "new.bin"
+    added.write_bytes(b"\x00\xff\r\n")
+    answer = wt.path / "answer.txt"
+    if needs_fix:
+        answer.write_bytes(b"broken demo answer\n")
+        monkeypatch.setenv("FAKE_CODEX_MODE", "fixed")
+
+    record = fail_integration_check(env, record)
+    commit = record.meta["commit"]
+    patch = record.dir / "approved.patch"
+    assert tip(wt.path) == commit and patch.is_file()
+    before = answer.read_bytes(), added.read_bytes()
+    assert not deleted.exists()
+    pipeline.reopen_task(record)
+    assert tip(wt.path) == record.meta["base_commit"] == base
+    assert not git(["diff", "--cached", "--name-only"], wt.path)
+    assert (answer.read_bytes(), added.read_bytes()) == before and not deleted.exists()
+    assert record.meta["commit"] is None and record.meta["patch"] is None and not patch.exists()
+    assert record.events.read({"human"})[-1]["undone_commit"] == commit
+
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW and tip(wt.path) == base
+    audits = [event for event in record.events.read({"audit"}) if "violations" in event]
+    assert audits[0]["changed"] == ["answer.txt", "new.bin", "old.txt"]
+    assert all(not event["violations"] for event in audits)
+    checks = record.events.read({"check"})
+    assert [(event["name"], event["ok"]) for event in checks] == (
+        [("build", False), ("build", True)] if needs_fix else [("build", True)])
+    turns = record.events.read({"agent_turn"})
+    assert [event["round"] for event in turns] == ([3] if needs_fix else [])
+
+    ops.review(env.config, env.store, record.id, verdict="pass", by="planner")
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert result.ok and result.verified and env.store.load(record.id).state == State.MERGED
+    assert patch.read_bytes().startswith(f"From {result.commit} ".encode("ascii"))
+    assert git(["show", "HEAD:answer.txt"], target).strip() == "fixed"
+    if needs_fix:
+        assert result.commit != commit
+
+
+def test_reopen_rebased_approval(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").merge_method = "rebase"
+    target = Path(registered.worktree)
+    (target / "other.txt").write_bytes(b"other work\n")
+    git(["add", "other.txt"], target)
+    git(["commit", "-m", "advance integration"], target)
+    parent = tip(target)
+    record = fail_integration_check(env, record)
+    assert parent != record.meta["base_commit"]
+    assert tip(wt.path, "HEAD^1") == parent
+    pipeline.reopen_task(record)
+    assert tip(wt.path) == record.meta["base_commit"] == parent
+    pipeline.drive_task(env.config, record)
+    audit = record.events.read({"audit"})[-1]
+    assert not audit["violations"] and audit["changed"] == ["answer.txt"]
+
+
+@pytest.mark.parametrize(("method", "at_parent"), [("merge-commit", False), ("rebase", False),
+                                                   ("merge-commit", True)])
+def test_reopen_keeps_worker_commit_visible(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                            ready: tuple[TaskRecord, Worktree], method: str,
+                                            at_parent: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").merge_method = method
+    (wt.path / "worker.txt").write_bytes(b"worker change\n")
+    git(["add", "worker.txt"], wt.path)
+    git(["commit", "-m", "worker commit"], wt.path)
+    if method == "rebase":
+        git(["commit", "--allow-empty", "-m", "advance integration"], Path(registered.worktree))
+    record = fail_integration_check(env, record)
+    commit = record.meta["commit"]
+    patch = Path(record.meta["patch"])
+    contents = patch.read_bytes()
+    assert tip(wt.path) == commit
+    if at_parent:
+        git(["reset", "--mixed", "HEAD^1"], wt.path)
+    head = tip(wt.path)
+
+    pipeline.reopen_task(record)
+    pipeline.drive_task(env.config, record)
+    assert tip(wt.path) == head and record.meta["commit"] == commit
+    assert record.meta["base_commit"] == wt.base_commit
+    assert record.meta["patch"] == str(patch) and patch.read_bytes() == contents
+    assert "undone_commit" not in record.events.read({"human"})[-1]
+    audit = record.events.read({"audit"})[-1]
+    assert audit["head_moved"] and "worker.txt" in audit["changed"]
+    assert record.events.read({"state"})[-1]["reason"] == "audit_violation"
+    assert "worker.txt" in (record.dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_reopen_original_parent_after_base_deleted(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                   ready: tuple[TaskRecord, Worktree]) -> None:
+    record, wt = ready
+    record = fail_integration_check(pipeline_env, record)
+    git(["switch", "--detach"], Path(registered.worktree))
+    git(["branch", "-D", registered.branch], wt.repo)
+    pipeline.reopen_task(record)
+    assert tip(wt.path) == record.meta["base_commit"] == wt.base_commit
+    assert record.state == State.QUEUED and record.meta["commit"] is None
+
+
+@pytest.mark.parametrize("base", ["advanced", "deleted", "missing"])
+def test_reopen_rebased_parent_requires_base_history(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                     ready: tuple[TaskRecord, Worktree], base: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").merge_method = "rebase"
+    target = Path(registered.worktree)
+    git(["commit", "--allow-empty", "-m", "advance integration"], target)
+    parent = tip(target)
+    record = fail_integration_check(env, record)
+    commit = record.meta["commit"]
+    assert tip(wt.path, "HEAD^1") == parent != wt.base_commit
+    if base == "advanced":
+        git(["commit", "--allow-empty", "-m", "later integration work"], target)
+    elif base == "deleted":
+        git(["switch", "--detach"], target)
+        git(["branch", "-D", registered.branch], wt.repo)
+    else:
+        record.meta.pop("base_branch")
+    pipeline.reopen_task(record)
+    if base == "advanced":
+        assert tip(wt.path) == record.meta["base_commit"] == parent
+        assert record.meta["commit"] is None
+    else:
+        assert tip(wt.path) == record.meta["commit"] == commit
+        assert record.meta["base_commit"] == wt.base_commit
 
 
 @pytest.mark.parametrize("method", ["merge-commit", "squash", "rebase"])

@@ -211,6 +211,29 @@ def commit_all(wt: Worktree, message: str, *, exclude: set[str],
     return git(["rev-parse", "HEAD"], wt.path).strip()
 
 
+def undo_approval(wt: Worktree, commit: str, base_branch: str | None) -> str | None:
+    """Restore the approval's parent without touching working files or unrelated history."""
+    branch = git(["branch", "--show-current"], wt.path).strip()
+    if not branch or branch != wt.branch:
+        return None
+    parent = git(["rev-parse", "--verify", "--end-of-options", f"{commit}^1"], wt.path).strip()
+    # Accept a rebased parent only from the base branch, or a worker commit could escape audit.
+    if parent != wt.base_commit:
+        if not base_branch:
+            return None
+        base_ref = f"refs/heads/{base_branch}"
+        refs = git(["for-each-ref", "--format=%(refname)", f"--contains={parent}", base_ref], wt.path)
+        if base_ref not in refs.splitlines():
+            return None
+    head = git(["rev-parse", "HEAD"], wt.path).strip()
+    if head == parent:
+        return parent  # A previous reopen stopped after resetting the branch.
+    if head != commit:
+        return None
+    git(["reset", "--mixed", parent], wt.path)
+    return parent
+
+
 def branch_checkout(repo: Path, branch: str) -> Path | None:
     """The worktree that has `branch` checked out, if any (the main worktree included).
 

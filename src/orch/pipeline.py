@@ -26,7 +26,7 @@ from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError, parse_task
 from orch.worktree import (
     ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, create_worktree, diff, in_place, merge_dir,
-    open_worktree, snapshot, verify_base_branch, verify_branch_name,
+    open_worktree, snapshot, undo_approval, verify_base_branch, verify_branch_name,
 )
 
 
@@ -124,17 +124,30 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
     previous_reason = next((event.get("reason") for event in reversed(record.events.read({"state"}))
                             if event.get("to") == State.FAILED.value), None)
     auto = by == "auto"
+    fields = {"reason": reason, "previous_reason": previous_reason}
+    approval_updates: dict[str, str | None] = {}
+    if commit := record.meta.get("commit"):
+        try:
+            wt = open_worktree(Path(record.meta["repo"]), Path(worktree),
+                               record.meta["branch"], record.meta["base_commit"])
+            parent = undo_approval(wt, commit, record.meta.get("base_branch"))
+            if parent is not None:
+                (record.dir / "approved.patch").unlink(missing_ok=True)
+                approval_updates.update(base_commit=parent, commit=None, patch=None)
+                fields["undone_commit"] = commit
+        except (WorktreeError, OSError) as exc:
+            raise StoreError(f"{record.id}: cannot reopen: {exc}") from exc
     record.update(resume_mode="restart" if restart else "verify",
                   budget_base=record.meta.get("tokens_billable", 0),
+                  **approval_updates,
                   **({} if auto else {"driver_recoveries": 0}),
                   **({"profile": profile} if profile is not None else {}))
     record.transition(State.QUEUED, reopened=True, reason=reason,
                       **({"auto": True} if auto else {}), **({"restart": True} if restart else {}))
     if auto:
-        record.events.append("recovery", round=record.round, action="auto_reopen", reason=reason,
-                             previous_reason=previous_reason, attempt=record.meta["driver_recoveries"])
+        record.events.append("recovery", round=record.round, action="auto_reopen",
+                             attempt=record.meta["driver_recoveries"], **fields)
     else:
-        fields = {"reason": reason, "previous_reason": previous_reason}
         if profile is not None:
             fields.update(profile_from=previous_profile, profile_to=profile)
         record.events.append("human", round=record.round, action="reopen", by=by, **fields)
