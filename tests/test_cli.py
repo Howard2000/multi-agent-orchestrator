@@ -36,6 +36,28 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
 
 
+def test_stats_checks_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged", created="2026-11-02T10:00:00+08:00")
+    record.events.append("check", name="unit", exit=1)
+    record.events.append("check", name="unit", ok=True, attempts=2, flaky=True)
+    args = ("stats", "--checks", "--project", "demo", "--since", "2026-11-02")
+    assert invoke(env, *args) == 0
+    assert capsys.readouterr().out.splitlines() == ["PROJECT\tCHECK\tRUNS\tFAILURES\tFLAKY", "demo\tunit\t2\t1\t1"]
+    assert invoke(env, *args, "--json") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "checks": [{"project": "demo", "check": "unit", "runs": 2, "failures": 1, "flaky": 1}]}
+    assert invoke(env, "stats", "--checks", "--since", "2026-11-03") == 0
+    assert capsys.readouterr().out == "No checks.\n"
+    for by in ("profile", "tag", "profile,tag"):
+        with pytest.raises(SystemExit) as exc:
+            invoke(env, "stats", "--by", by, "--checks")
+        assert exc.value.code == 2
+        error = capsys.readouterr().err
+        assert "--by" in error and "--checks" in error
+
+
 def test_stats_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
     record = env.store.create(parse_task(env.spec), "quick")

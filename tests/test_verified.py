@@ -7,8 +7,35 @@ from typing import Any
 
 import pytest
 
-from orch import verified
+from orch import prepare, verified
 from orch.config import CheckSpec
+from orch.states import State
+from orch.worktree import commit_tree, open_worktree
+from test_pipeline import PipelineEnv, pipeline_env, set_acceptance, unstable_command
+
+
+@pytest.mark.parametrize("flaky", [False, True])
+def test_requested_check_verification(pipeline_env: PipelineEnv, flaky: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    unit = CheckSpec("unit", env.command)
+    balance = CheckSpec("balance", unstable_command(env, int(flaky)), run="requested", retry=1)
+    project.checks = [balance, unit]
+    set_acceptance(env, ["check: balance"])
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    extra, required = record.events.read({"check"})
+    assert extra.get("flaky", False) == flaky and required["ok"]
+    wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"],
+                       record.meta["base_commit"])
+    tree = commit_tree(wt, exclude=set(), exclude_globs=[])
+    digest = prepare.digest(project.prepare, wt.path)
+    prior = verified.find(env.config.server.data_dir, project.name, tree, [unit], digest)
+    if flaky:
+        assert prior is None and not (env.config.server.data_dir / "verified").exists()
+    else:
+        assert prior and prior.task == record.id
+        assert verified.find(env.config.server.data_dir, project.name, tree, project.check_list(), digest) == prior
 
 
 def test_key_includes_all_check_fields_and_context(monkeypatch: pytest.MonkeyPatch) -> None:

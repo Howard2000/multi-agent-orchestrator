@@ -290,6 +290,111 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert record.meta["tokens_billable"] == 206
 
 
+@pytest.mark.parametrize("requested", [False, True])
+def test_requested_check_selection(pipeline_env: PipelineEnv, requested: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.validation = "agent+verify"
+    project.checks = [
+        CheckSpec("lint", env.command),
+        CheckSpec("balance", env.command, run="requested", exclusive=True),
+        CheckSpec("unit", env.command),
+        CheckSpec("long", env.command, run="requested"),
+    ]
+    set_acceptance(env, ["check: unit", {"check": "balance"}, "check: balance"] if requested else ["check: lint"])
+    record = env.run()
+    expected = ["lint", "balance", "unit"] if requested else ["lint", "unit"]
+    assert record.state == State.AWAITING_REVIEW
+    assert [event["name"] for event in record.events.read({"check"})] == expected
+    prompt = env.history()[0]["stdin"]
+    assert ("must not run concurrently" in prompt) == requested
+    assert ("balance (from " in prompt) == requested and "long (from " not in prompt
+    positions = [prompt.index(f"{name} (from ") for name in expected]
+    assert positions == sorted(positions)
+
+
+def unstable_command(env: PipelineEnv, failures: int) -> str:
+    script = env.root / "unstable.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "counter = Path(__file__).with_suffix('.count')\n"
+        "n = int(counter.read_text(encoding='utf-8')) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(n), encoding='utf-8')\n"
+        f"if n <= {failures}:\n"
+        "    for i in range(1, 7):\n"
+        "        print(f'answer.txt({i},2): error C1234: failure number {n}')\n"
+        "    raise SystemExit(n)\n", encoding="utf-8",
+    )
+    return f'{{python}} "{script}"'
+
+
+def test_flaky_pass_keeps_lock_and_worker_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch.locks import test_lock_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", unstable_command(env, 1), parser="tsc", exclusive=True, retry=1)]
+    set_acceptance(env, ["check: unit"])
+    lock = test_lock_path(env.config.server.data_dir, project.name)
+    original = pipeline.run_check
+    locked = []
+
+    def run_check(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        locked.append(lock.exists())
+        return original(check, worktree, log_path, **kwargs)
+
+    monkeypatch.setattr(pipeline, "run_check", run_check)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and len(env.history()) == record.round == 1
+    assert locked == [True, True] and not lock.exists() and len(record.events.read({"lock"})) == 1
+    event, = record.events.read({"check"})
+    assert event["ok"] and event["flaky"] and event["attempts"] == 2 and event["issues"] == []
+    first = event["first_failure"]
+    assert first["exit"] == 1 and len(first["issues"]) == 5
+    assert Path(first["log_path"]).name == "r1.check.01.unit.log"
+    assert Path(event["log_path"]) == Path(first["log_path"]).with_suffix(".retry.log")
+    assert Path(first["log_path"]).exists() and Path(event["log_path"]).exists()
+    report = build_report(record)
+    assert "Check unit: passed (flaky)" in report and "Acceptance check unit: passed (flaky)" in report
+
+
+def test_failed_twice_uses_second_feedback(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("unit", unstable_command(env, 2), parser="tsc", retry=1)]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    failed, passed = record.events.read({"check"})
+    assert failed["attempts"] == 2 and not failed["ok"] and "flaky" not in failed
+    assert failed["exit"] == 2 and failed["first_failure"]["exit"] == 1
+    assert passed["ok"] and "attempts" not in passed and "first_failure" not in passed
+    feedback = env.history()[1]["stdin"]
+    assert "failed twice" in feedback and "failure number 2" in feedback and "failure number 1" not in feedback
+
+
+@pytest.mark.parametrize("reason", ["timeout", "abort", "disabled", "cancelled", "expired"])
+def test_no_check_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("unit", env.command, retry=0 if reason == "disabled" else 1)]
+    env.config.limits.max_fix_rounds = 0
+    calls = []
+
+    def fail(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        calls.append(log_path)
+        if reason == "cancelled":
+            kwargs["abort"].set()
+        if reason == "expired":
+            env.config.limits.task_timeout_min = 0
+        log_path.write_text("failure", encoding="utf-8")
+        return CheckResult(check.name, False, 1, reason == "timeout", reason == "abort", 1, False,
+                           [], [], [], [], False, log_path)
+
+    monkeypatch.setattr(pipeline, "run_check", fail)
+    record = env.run()
+    event, = record.events.read({"check"})
+    assert len(calls) == 1 and "attempts" not in event and "first_failure" not in event
+    assert record.state == (State.ABANDONED if reason in ("abort", "cancelled") else State.FAILED)
+
+
 def test_ordered_checks_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     project = env.config.project("demo")

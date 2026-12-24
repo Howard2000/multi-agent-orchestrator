@@ -230,6 +230,25 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     }
 
 
+@pytest.mark.parametrize("only_requested", [False, True])
+def test_requested_checks_not_probed(env: PipelineEnv, only_requested: bool) -> None:
+    project = env.config.project("demo")
+    project.build = None
+    project.checks = [CheckSpec("balance", '{python} -c "raise SystemExit(1)"', run="requested")]
+    if not only_requested:
+        project.checks.append(CheckSpec("unit", '{python} -c "print(123)"'))
+    report = run_doctor(env.config, "demo")
+    sandbox, host = report.checks[5:7]
+    for entry in (sandbox, host):
+        assert "Requested checks not probed: balance" in entry.detail
+        assert "balance: fail" not in entry.detail
+    assert host.status == "skip"
+    if only_requested:
+        assert sandbox.status == "skip" and "sandbox_checks" not in report.capabilities
+    else:
+        assert sandbox.status == "ok" and "unit: ok" in sandbox.detail
+
+
 def test_configured_checks_enable_auto_validation(env: PipelineEnv) -> None:
     project = env.config.project("demo")
     project.build = None

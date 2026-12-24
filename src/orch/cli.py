@@ -821,9 +821,21 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     if args.project is not None:
         config.project(args.project)
     skipped: list[str] = []
+    if args.checks:
+        checks = stats.collect_checks(store, project=args.project, since=args.since, skipped=skipped)
+        _warn_skipped(skipped)
+        if args.json:
+            print(json.dumps({"checks": [asdict(row) for row in checks]}, ensure_ascii=False, indent=2))
+        elif not checks:
+            print("No checks.")
+        else:
+            print("PROJECT\tCHECK\tRUNS\tFAILURES\tFLAKY")
+            for row in checks:
+                print(row.project, row.check, row.runs, row.failures, row.flaky, sep="\t")
+        return 0
     tasks = stats.collect(store, project=args.project, since=args.since, skipped=skipped)
     _warn_skipped(skipped)
-    by = tuple(args.by.split(","))
+    by = tuple((args.by or "profile,tag").split(","))
     groups = stats.aggregate(tasks, by)
     total = stats.totals(tasks)
     if args.json:
@@ -982,7 +994,9 @@ def main(argv: list[str] | None = None) -> int:
     stats_parser = commands.add_parser("stats", help="Show task statistics by profile and tag")
     stats_parser.add_argument("--project", metavar="NAME")
     stats_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
-    stats_parser.add_argument("--by", choices=("profile", "tag", "profile,tag"), default="profile,tag")
+    grouping = stats_parser.add_mutually_exclusive_group()
+    grouping.add_argument("--by", choices=("profile", "tag", "profile,tag"))
+    grouping.add_argument("--checks", action="store_true", help="Count runs, failures and flaky passes by check")
     stats_parser.add_argument("--json", action="store_true")
     rejection_parser = commands.add_parser("rejections", help="Show recurring review rejections and suggested rules")
     rejection_parser.add_argument("project", metavar="PROJECT")

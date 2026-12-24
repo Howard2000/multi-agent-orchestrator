@@ -402,10 +402,9 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         return result.ok, detail
 
     def probe_checks(*, in_sandbox: bool) -> tuple[str, str]:
-        assert project.checks is not None
         details: list[str] = []
         ok = True
-        for group in runner.check_groups(project.checks):
+        for group in runner.check_groups(always):
             with (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None, abort=abort)
                   if group[0].exclusive else nullcontext()) as lock:
                 if lock is not None and not lock.acquired:
@@ -516,13 +515,21 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         if write_check.status != "skip":
             report.capabilities["sandbox_write"] = write_check.status == "ok"
         if project.checks is not None:
-            checks_skip = unavailable if project.checks or prepare_failed else "no checks configured"
+            always = project.checks_for()
+            requested = [spec.name for spec in project.checks if spec.run == "requested"]
+            checks_skip = unavailable
+            if not always and not prepare_failed:
+                checks_skip = "no always checks" if requested else "no checks configured"
             sandbox_checks = check("sandbox_checks", lambda: probe_checks(in_sandbox=True),
                                    checks_skip or sandbox_unavailable or unsupported)
             if sandbox_checks.status != "skip" and not abort.is_set():
                 report.capabilities["sandbox_checks"] = sandbox_checks.status == "ok"
-            check("host_checks", lambda: probe_checks(in_sandbox=False), checks_skip or (
+            host_checks = check("host_checks", lambda: probe_checks(in_sandbox=False), checks_skip or (
                 "sandbox checks succeeded" if sandbox_checks.status == "ok" else None))
+            if requested:
+                note = "\nRequested checks not probed: " + ", ".join(requested)
+                sandbox_checks.detail += note
+                host_checks.detail += note
         else:
             build_skip = unavailable or ("project.build is not configured" if project.build is None else None)
             sandbox_skip = unavailable if prepare_failed else sandbox_unavailable or build_skip or unsupported

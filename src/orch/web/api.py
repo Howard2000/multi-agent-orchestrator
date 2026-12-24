@@ -21,6 +21,7 @@ from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.quota import WorkerBlock, worker_blocks
+from orch.runner import check_status
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
 from orch.states import TERMINAL, State
 from orch.store import TaskRecord, TaskStore
@@ -335,8 +336,7 @@ def _activity_summary(event: dict[str, Any]) -> str:
             text += f" ({reason})"
     elif event_type == "check":
         name = event.get("name") or event_type
-        result = "passed" if event.get("ok", event.get("exit") in (None, 0)) else "failed"
-        text = f"{name} {result}"
+        text = f"{name} {check_status(event)}"
         if event.get("timed_out"):
             text += " (timed out)"
     elif kind == "file_change":
