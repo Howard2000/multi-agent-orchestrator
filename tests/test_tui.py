@@ -286,9 +286,9 @@ def test_overview_from_persisted_events(config: Config) -> None:
     task_spec.depends_on = ["T-1"]
     record = backend.store.create(task_spec, "deep")
     record.update(round=2, tokens_billable=100, budget_base=70)
-    record.events.append("build", round=1, ok=False)
-    record.events.append("build", round=2, ok=True)
-    record.events.append("test", round=2, name="suite", ok=False)
+    record.events.append("check", name="build", round=1, ok=False)
+    record.events.append("check", name="build", round=2, ok=True)
+    record.events.append("check", round=2, name="suite", ok=False)
     record.events.append("audit", round=2, violations=[], changed=["app.py"])
     record.events.append("review", round=2, verdict="pass")
     record.events.append("error", round=2, message="failure", hint="retry")
@@ -818,7 +818,7 @@ def test_detail_pages_and_gantt(config: Config) -> None:
     note = notes / "A.md"
     note.write_text("Handoff text", encoding="utf-8")
     record.events.append("handoff", path=str(note))
-    record.events.append("build", round=1, ok=False, duration_s=4)
+    record.events.append("check", name="build", round=1, ok=False, duration_s=4)
     record.events.append("agent_event", round=1, kind="command", cmd="dir", exit=0)
     patch = record.dir / "approved.patch"
     patch.write_text(PATCH, encoding="utf-8")

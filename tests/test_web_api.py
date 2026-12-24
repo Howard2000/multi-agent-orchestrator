@@ -461,7 +461,7 @@ def test_agents_live_worker_and_activity(config: Config, monkeypatch: pytest.Mon
             assert node["ppid"] == psutil.Process(grandchild).ppid()
             assert node["ppid"] in tree.keys() | {child.pid} and node["name"] and node["rss_mb"] > 0
             record.update(profile="missing", children=[dict(tracked, created=tracked["created"] - 10)])
-            record.events.append("build", round=3, ok=False, exit=1)
+            record.events.append("check", name="build", round=3, ok=False, exit=1)
             stale, = api.list_agents(config, store)
             assert stale["worker"] is None and stale["model"] is None and stale["effort"] is None
             assert stale["last_activity"]["summary"] == "build failed"

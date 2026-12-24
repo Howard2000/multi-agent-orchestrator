@@ -12,13 +12,12 @@ from orch.events import EVENT_TYPES, EventLog, canonical_event, now_iso
 def test_roundtrip(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "nested" / "events.jsonl", "T1")
     assert log.read() == []
-    event = log.append("build", round=0, message="编译成功")
-    assert event == {"ts": event["ts"], "task": "T1", "round": 0, "type": "build", "message": "编译成功"}
-    check = {**event, "type": "check", "name": "build"}
-    assert log.read() == [check]
+    event = log.append("check", name="build", round=0, message="编译成功")
+    assert event == {"ts": event["ts"], "task": "T1", "round": 0, "type": "check", "name": "build", "message": "编译成功"}
+    assert log.read() == [event]
     assert "编译成功" in log.path.read_text(encoding="utf-8")
     assert "round" not in log.append("review", verdict="pass")
-    assert log.read({"build"}) == [check]
+    assert log.read({"build"}) == [event]
     assert log.read(set()) == []
     assert log.tail(1) == log.read()[1:]
     assert log.tail(10) == log.read()
@@ -90,7 +89,7 @@ def test_canonical_event_copies_only_to_rename() -> None:
 
 def test_invalid_type_and_reserved_fields(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "events.jsonl", "T1")
-    for name in ("unknown", "codex", "codex_event"):
+    for name in ("unknown", "codex", "codex_event", "build", "test"):
         with pytest.raises(ValueError, match="type"):
             log.append(name)
     for field in ("ts", "task"):

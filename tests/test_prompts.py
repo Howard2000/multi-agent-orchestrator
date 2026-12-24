@@ -36,10 +36,10 @@ def test_process_cleanup_rule_in_all_prompts() -> None:
     assert rule in review_prompt("Fix it").splitlines()
 
 
-@pytest.mark.parametrize("kind", ["build", "test"])
+@pytest.mark.parametrize("kind", ["build", "test", "types.demo-2"])
 def test_fix_prompt(kind: str) -> None:
     prompt = fix_prompt(kind, "broken.cpp(4): error C123: missing name", 2)
-    assert f"{kind} step failed in round 2" in prompt
+    assert prompt.startswith(f"The {kind} check failed in round 2.")
     assert "broken.cpp(4): error C123: missing name" in prompt
     assert "Fix only this failure" in prompt and "report" in prompt
     prompt = fix_prompt(kind, "x" * 20000 + "SECRET_TAIL", 1)
@@ -55,8 +55,6 @@ def test_truncate() -> None:
     assert len(truncate("abcdef", 3)) <= 3
     with pytest.raises(ValueError, match="max_chars"):
         truncate("abc", -1)
-    with pytest.raises(ValueError, match="kind"):
-        fix_prompt("unknown", "details", 1)
 
 
 @pytest.mark.parametrize("mode", ["orchestrator", "agent+verify"])
@@ -90,12 +88,12 @@ def test_review_prompt(mode: str) -> None:
 
 @pytest.mark.parametrize("mode", ["orchestrator", "agent+verify"])
 @pytest.mark.parametrize("exclusive", [False, True])
-def test_exclusive_tests_prompts(mode: str, exclusive: bool) -> None:
+def test_exclusive_prompts(mode: str, exclusive: bool) -> None:
     spec = TaskSpec("T1", "demo", "Task", [], None, [], [], "Body", None)
-    project = Project("demo", Path("repo"), "main", Path("wt"), exclusive_tests=exclusive)
-    prompts = [initial_prompt(spec, project, None, mode),
+    project = Project("demo", Path("repo"), "main", Path("wt"))
+    prompts = [initial_prompt(spec, project, None, mode, exclusive=exclusive),
                fix_prompt("test", "failed", 1, mode, exclusive),
-               review_prompt("Fix it", mode, exclusive_tests=exclusive)]
+               review_prompt("Fix it", mode, exclusive=exclusive)]
     for prompt in prompts:
         assert ("must not run concurrently" in prompt) == (exclusive and mode == "agent+verify")
         assert ("report it instead of changing code" in prompt) == (exclusive and mode == "agent+verify")

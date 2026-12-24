@@ -8,11 +8,11 @@ from typing import Any
 import pytest
 
 from orch import autopilot, integration
-from orch.config import BuildSpec, MERGE_METHODS, TestSpec as CheckSpec
+from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
-from orch.locks import FileLock
-from orch.runner import TestResult as CheckResult
+from orch.locks import FileLock, LockError, test_lock_path as project_lock_path
+from orch.runner import CheckResult
 from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
@@ -175,7 +175,7 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     project.merge_method = method
     project.delete_branch_after_merge = True
     project.build = BuildSpec(env.command)
-    project.tests = [CheckSpec("unit", env.command), CheckSpec("smoke", env.command)]
+    project.tests = [CommandTest("unit", env.command), CommandTest("smoke", env.command)]
     target = Path(registered.worktree)
     if method == "rebase":
         git(["commit", "--allow-empty", "-m", "advance integration"], target)
@@ -236,15 +236,19 @@ def test_refused_before_approval(pipeline_env: PipelineEnv, registered: Integrat
     assert not record.events.read({"human", "merge"})
 
 
-@pytest.mark.parametrize("step", ["build", "unit"])
+@pytest.mark.parametrize("step", ["build", "unit", "lint"])
 def test_verify_failed(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                        ready: tuple[TaskRecord, Worktree], step: str) -> None:
     env = pipeline_env
     record, wt = ready
     project = env.config.project("demo")
     fail = '{python} -c "raise SystemExit(1)"'
-    project.build = BuildSpec(fail if step == "build" else env.command)
-    project.tests = [CheckSpec("unit", fail)]
+    if step == "lint":
+        project.checks = [CheckSpec("types", env.command), CheckSpec("lint", fail, exclusive=True),
+                          CheckSpec("unit", env.command, exclusive=True)]
+    else:
+        project.build = BuildSpec(fail if step == "build" else env.command)
+        project.tests = [CommandTest("unit", fail), CommandTest("smoke", env.command)]
     target = Path(registered.worktree)
     git(["commit", "--allow-empty", "-m", "keep earlier integration work"], target)
     pre = tip(target)
@@ -257,6 +261,9 @@ def test_verify_failed(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     error = record.events.read({"error"})[-1]
     assert (error["reason"], error["branch"], error["step"]) == (result.failure, registered.branch, step)
     assert Path(error["log"]).is_file() and error["log"] in result.logs
+    expected = {"build": ["build"], "unit": ["build", "unit"], "lint": ["types", "lint"]}
+    assert [Path(log).name for log in result.logs] == [f"verify.{name}.log" for name in expected[step]]
+    assert not project_lock_path(env.config.server.data_dir, project.name).exists()
     assert not record.events.read({"human", "merge"}) and not record.meta["merged"]
     assert tip(wt.path) == result.commit
     assert integration.get(env.config, "demo", registered.branch).merges == []
@@ -301,22 +308,68 @@ def test_guard_rechecked_after_approval(pipeline_env: PipelineEnv, registered: I
     assert not record.events.read({"human", "merge"})
 
 
+def test_verify_exclusive_groups(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec(name, '{python} -c "print(123)"', exclusive=name != "lint")
+                      for name in ("unit", "smoke", "lint", "demo")]
+    path = project_lock_path(env.config.server.data_dir, project.name)
+    original_enter = FileLock.__enter__
+    original_check = integration.runner.run_check
+    calls: list[str] = []
+
+    def enter(lock: FileLock) -> FileLock:
+        if lock.path == path:
+            calls.append("lock")
+        return original_enter(lock)
+
+    def run_check(check: CheckSpec, target: Path, log: Path) -> CheckResult:
+        assert path.exists() == check.exclusive
+        calls.append(check.name)
+        return original_check(check, target, log)
+
+    monkeypatch.setattr(FileLock, "__enter__", enter)
+    monkeypatch.setattr(integration.runner, "run_check", run_check)
+    assert integration._verify(env.config, project, project.repo, env.root / "logs", []) is None
+    assert calls == ["lock", "unit", "smoke", "lint", "lock", "demo"]
+    assert not path.exists()
+
+
+def test_verify_lock_error_names_check(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("types", '{python} -c "print(123)"'),
+                      CheckSpec("unit", env.command, exclusive=True),
+                      CheckSpec("smoke", env.command, exclusive=True)]
+
+    def unavailable(lock: FileLock) -> FileLock:
+        assert lock.path == project_lock_path(env.config.server.data_dir, project.name)
+        raise LockError("lock unavailable")
+
+    monkeypatch.setattr(FileLock, "__enter__", unavailable)
+    logs: list[str] = []
+    failure = integration._verify(env.config, project, project.repo, env.root / "logs", logs)
+    assert failure == ("unit", logs[-1], "lock unavailable")
+    assert Path(logs[-1]).read_text(encoding="utf-8") == "lock unavailable"
+    assert len(logs) == 2 and Path(logs[0]).name == "verify.types.log"
+
+
 def test_rollback_rechecks_checkout(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                                     ready: tuple[TaskRecord, Worktree], monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     record, wt = ready
     project = env.config.project("demo")
-    project.tests = [CheckSpec("unit", '{python} -c "raise SystemExit(1)"')]
-    run_test = integration.runner.run_test
+    project.tests = [CommandTest("unit", '{python} -c "raise SystemExit(1)"')]
+    run_check = integration.runner.run_check
 
     def switch_checkout(test: CheckSpec, target: Path, log: Path) -> CheckResult:
         lock_path = env.config.server.data_dir / "integration" / "demo.dev-m1.lock"
         with FileLock(lock_path, timeout=0) as competing:
             assert not competing.acquired
         git(["switch", "-c", "release/other"], target)
-        return run_test(test, target, log)
+        return run_check(test, target, log)
 
-    monkeypatch.setattr(integration.runner, "run_test", switch_checkout)
+    monkeypatch.setattr(integration.runner, "run_check", switch_checkout)
     result = integration.merge_task(env.config, env.store, record.id)
     assert not result.ok and result.failure == "integration_verify_failed"
     assert result.merge_commit != registered.base_commit

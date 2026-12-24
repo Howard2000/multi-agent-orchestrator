@@ -95,6 +95,20 @@ projects:
     forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
     max_changed_files: 15
     standing_rules: rules/example.md
+    # This ordered checks list replaces build and tests.
+    # checks:
+    #   - name: build
+    #     cmd: msbuild.exe Code/Build/App.sln /p:Configuration=Debug /p:Platform=x64 /m /v:minimal /nologo
+    #     parser: msbuild
+    #     timeout_sec: 1200
+    #     warning_baseline: .orch/cpp-app-warnings.txt
+    #   - name: smoke
+    #     cwd: Code/Data
+    #     cmd: ../Build/x64/Debug/App.exe --headless
+    #     timeout_sec: 120
+    #     timeout_is_pass: true
+    #     exclusive: true
+    #     pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
     build:
       cmd: >-
         "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"

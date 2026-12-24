@@ -466,10 +466,62 @@ def test_check_list_explicit_override(tmp_path: Path) -> None:
     assert project.check_list() is checks
 
 
-def test_checks_key_is_not_accepted(project_data: dict, tmp_path: Path) -> None:
-    project_data["projects"]["demo"]["checks"] = []
-    with pytest.raises(ConfigError, match=r"projects\.demo\.checks is an unknown key"):
+def test_checks(project_data: dict, tmp_path: Path) -> None:
+    demo = project_data["projects"]["demo"]
+    pattern = r"(?P<file>.+):(?P<line>\d+):(?P<col>\d+) (?P<severity>\w+) (?P<code>\w+): (?P<msg>.+)"
+    demo["checks"] = [
+        {"name": "unit", "cmd": "run"},
+        {"name": "2.Lint_demo-x", "cmd": "lint", "cwd": "src", "parser": "regex", "pattern": pattern,
+         "warning_baseline": "warnings.txt", "timeout_sec": 45, "timeout_is_pass": True, "exclusive": True,
+         "pass_if": {"no_crash": False, "log_forbid": ["Exception"]}},
+        {"name": "types", "cmd": "tsc", "parser": "tsc"},
+        {"name": "lint", "cmd": "eslint", "parser": "eslint-json"},
+    ]
+    project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert project.checks == project.check_list() == [
+        CheckSpec("unit", "run", ".", 600, "none", None, None, False, PassIf(True, []), False),
+        CheckSpec("2.Lint_demo-x", "lint", "src", 45, "regex", pattern, "warnings.txt",
+                  True, PassIf(False, ["Exception"]), True),
+        CheckSpec("types", "tsc", parser="tsc"),
+        CheckSpec("lint", "eslint", parser="eslint-json"),
+    ]
+    demo["checks"] = []
+    project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert project.checks == project.check_list() == []
+
+
+@pytest.mark.parametrize(("field", "value"), [("build", None), ("tests", []), ("exclusive_tests", False)])
+def test_checks_conflict(project_data: dict, tmp_path: Path, field: str, value: object) -> None:
+    project_data["projects"]["demo"].update({"checks": [], field: value})
+    with pytest.raises(ConfigError, match=rf"projects\.demo\.checks.*{field}"):
         parse_config(project_data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize(("changes", "field"), [
+    ({"name": "unit"}, "name"),
+    ({"name": "_lint"}, "name"),
+    ({"name": "lint/all"}, "name"),
+    ({"name": "bad name"}, "name"),
+    ({"parser": "unknown"}, "parser"),
+    ({"parser": "regex"}, "pattern"),
+    ({"parser": "tsc", "pattern": "(?P<file>.+)(?P<msg>.*)"}, "pattern"),
+    ({"parser": "regex", "pattern": "["}, "pattern"),
+    ({"parser": "regex", "pattern": "(?P<file>.*)"}, "pattern"),
+    ({"parser": "regex", "pattern": "(?P<msg>.*)"}, "pattern"),
+    ({"parser": "regex", "pattern": "(?P<file>.*)(?P<msg>.*)(?P<column>.*)"}, "pattern"),
+    ({"exclusive": "yes"}, "exclusive"),
+    ({"timeout_sec": 0}, "timeout_sec"),
+    ({"pass_if": {"log_forbid": [1]}}, "pass_if.log_forbid"),
+    ({"pass_if": {"unknown": True}}, "pass_if.unknown"),
+    ({"unknown": 1}, "unknown"),
+])
+def test_invalid_check(project_data: dict, tmp_path: Path, changes: dict, field: str) -> None:
+    project_data["projects"]["demo"]["checks"] = [
+        {"name": "unit", "cmd": "run"}, {"name": "lint", "cmd": "lint", **changes},
+    ]
+    with pytest.raises(ConfigError) as error:
+        parse_config(project_data, tmp_path / "orch.yaml")
+    assert f"projects.demo.checks[1].{field}" in str(error.value)
 
 
 def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
