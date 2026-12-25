@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Configuration changes**
+- Tests in `tests` now fail on timeout by default, just like `checks`. For programs that never exit on their own, set `timeout_is_pass: true` explicitly. This applies to existing configurations too.
+- By default, orch deletes standalone task branches after merging into the recorded base, including a custom base. Tasks merged into a registered integration branch by a person or by Autopilot keep their branches until acceptance. At acceptance, orch also removes the integration branch if no unfinished task needs it. Set `delete_branch_after_merge: false` to keep all branches.
+  默认情况下，独立任务合入其记录的基准分支（包括自定义分支）后，orch 会删除任务分支。人工或 Autopilot 合入已登记集成分支的任务会保留分支，直到里程碑验收。验收时，如无未完成的任务依赖该集成分支，orch 也会删除它。设置 `delete_branch_after_merge: false` 可保留所有分支。
+
 **Task limits and reviews**
 - Default limits are now 50 changed files and 120 minutes per worker turn. Per-task token and time limits default to `null` (unlimited). Waiting for a project test lock no longer consumes task time.
 - Review packs flag files outside `files_hint` and changes to line endings. Workers receive review comments in full. Only headless reviewers are subject to the review round limit.
@@ -9,6 +14,9 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- The TUI reloads configuration before start, resume and acceptance. Manual resume applies current budgets and records changes while preserving usage. Automatic restart keeps saved budgets.
+- Autopilot recognizes tasks already merged into the integration branch's history. Accepted milestones remain available in `orch autopilot show` after branch cleanup.
+- Drafted tasks leave the full test suite and project checks to the orchestrator.
 - Autopilot parks tasks that need attention and continues with independent work. Status, the TUI and acceptance show the reasons. The tray notifies once per parked task and again when the run ends.
 - New runs default to three parked tasks before stopping, excluding abandoned tasks, and no task count limit. A task that passes checks over its own token budget still gets reviewed. Run budgets still apply.
 - Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.

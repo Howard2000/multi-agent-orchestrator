@@ -426,6 +426,21 @@ def delete_task_branch(project: Project, record: TaskRecord) -> None:
     record.update(branch_deleted=True, branch_delete_pending=False)
 
 
+def _delete_after_merge(config: Config, project: Project, wt: Worktree, base: str) -> bool:
+    from orch import integration
+    from orch.locks import LockError
+
+    if (not project.delete_branch_after_merge or wt.branch == base or wt.path.resolve() == wt.repo.resolve()
+            or integration.is_protected(config, project, wt.branch)):
+        return False
+    try:
+        return integration.get(config, project, base) is None
+    except (integration.IntegrationError, LockError, OSError) as exc:
+        print(f"Warning: keeping {wt.branch} because registration of {base} could not be checked: {exc}",
+              file=sys.stderr)
+        return False
+
+
 def _finish_branch_cleanup(project: Project, record: TaskRecord) -> None:
     if record.meta.get("branch_delete_pending") and record.meta.get("worktree_removed"):
         try:
@@ -606,9 +621,7 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
         commit = record.meta["merge_commit"]
         target = record.meta["merge_dir"]
         method = record.meta["merged_via"]
-        delete_branch = (project.delete_branch_after_merge and wt.branch != base
-                         and wt.path.resolve() != wt.repo.resolve())
-        record.update(merged=True, branch_delete_pending=delete_branch)
+        record.update(merged=True, branch_delete_pending=_delete_after_merge(config, project, wt, base))
         record.transition(State.MERGED, commit=record.meta["commit"], merged=True)
         record.events.append("merge", by=by, method=method, merge_dir=target,
                              commit=commit, base=base, source="merge")
@@ -720,8 +733,7 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
         retained = record.meta.get("commit")
         detail = f"; commit {retained} retained" if retained else ""
         raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
-    delete_branch = ((merge or mark_merged) and project.delete_branch_after_merge
-                     and wt.branch != base and wt.path.resolve() != wt.repo.resolve())
+    delete_branch = (merge or mark_merged) and _delete_after_merge(config, project, wt, base)
     record.update(branch_deleted=False, branch_delete_pending=delete_branch)
     if not keep_worktree:
         _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)

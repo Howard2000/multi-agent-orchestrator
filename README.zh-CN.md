@@ -132,7 +132,7 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 
 遇到需要人工处理的任务时，Autopilot 会将它搁置，继续处理其他独立任务。依赖它的任务会等到它合入后再启动。运行 `orch autopilot status` 可查看搁置原因和建议命令。处理完问题后，等运行停止，再用 `orch autopilot resume cpp-app --goal demo` 恢复。手动恢复会重新检查每个任务，自动重启则保留搁置列表。
 
-新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。整次运行的预算仍然有效，恢复时沿用原值。
+新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。手动恢复时会读取配置文件中的最新预算，保留已用额度和计数。自动重启沿用已保存的预算。TUI 在启动、恢复和验收前都会重新读取配置文件。如果更改了 `server.data_dir`，请重新打开 TUI。
 
 将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
 
@@ -161,6 +161,8 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
    uv run orch --config my-orch.yaml autopilot accept cpp-app --goal demo
    ```
 
+默认情况下，独立任务合入该任务记录的基准分支后，orch 会删除任务的本地分支，即使该基准分支与项目默认值不同。如果基准分支是已登记的集成分支，无论由人工还是 Autopilot 合并，orch 都会将任务分支保留到里程碑验收时。验收后会列出已删除的分支和警告。如有未完成的任务仍需使用集成分支，orch 会保留该分支。在项目配置中设置 `delete_branch_after_merge: false` 可保留所有分支。清理后仍可用 `orch autopilot show` 查看验收记录。
+
 自动合并仅限已登记的集成分支（默认是 `dev/demo`）。启动、恢复和验收都只能由人执行。[设计文档第 13 节](DESIGN.md)
 
 ## 安全模型
@@ -176,6 +178,8 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 - 数据：`~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}`，文件即数据库。
 
 ### 任务限制
+
+在 `tests` 和 `checks` 中，测试超时默认判为失败。对于不会自行退出的程序，请在对应条目中设置 `timeout_is_pass: true`。
 
 Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` 和 `limits.token_budget_per_task` 设为正整数，分别限制每个任务周期的时长和 token 用量。两项默认均为 `null`，表示不限。等待额度恢复和项目测试锁的时间不计入任务超时。修复轮次和里程碑预算仍然生效。
 

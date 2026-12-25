@@ -96,6 +96,8 @@ projects:
     validation: auto
     artifact_paths: ["**/x64/**", "**/*.obj", "__pycache__/**"]
     base_branch: main
+    # Set to false to keep merged branches. Milestone branches are kept until acceptance.
+    # delete_branch_after_merge: true
     # integration_prefix: dev/
     # protected_branches: [main, master, "release/*", "hotfix/*"]
     worktree_root: D:/.orch-wt
@@ -138,5 +140,5 @@ projects:
         cwd: Code/Data
         cmd: ../Build/x64/Debug/App.exe --headless
         timeout_sec: 120
-        timeout_is_pass: true
+        timeout_is_pass: true  # This program stays open. Tests fail on timeout by default.
         pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }

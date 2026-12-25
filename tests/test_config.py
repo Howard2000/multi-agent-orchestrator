@@ -485,6 +485,20 @@ def project_data(data: dict) -> dict:
     return data
 
 
+@pytest.mark.parametrize("value", [None, True, False])
+def test_timeout_and_branch_defaults(project_data: dict, tmp_path: Path, value: bool | None) -> None:
+    project = project_data["projects"]["demo"]
+    test = dict(name="unit", cmd="verify")
+    project["tests"] = [test]
+    if value is not None:
+        test["timeout_is_pass"] = value
+        project["delete_branch_after_merge"] = value
+    settings = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert not Spec("unit", "verify").timeout_is_pass
+    assert settings.check_list()[0].timeout_is_pass is (value is True)
+    assert settings.delete_branch_after_merge is (value is not False)
+
+
 def test_check_list_tracks_build_and_tests(tmp_path: Path) -> None:
     project = Project("demo", tmp_path, "main", tmp_path / "wt")
     assert project.check_list() == []
@@ -602,7 +616,7 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     source = tmp_path / "config/orch.yaml"
     project_data["projects"]["demo"]["standing_rules"] = "rules/demo.md"
     p = parse_config(project_data, source).project("demo")
-    assert (p.branch_name, p.merge_method, p.delete_branch_after_merge) == ("orch/{id}", "merge-commit", False)
+    assert (p.branch_name, p.merge_method, p.delete_branch_after_merge) == ("orch/{id}", "merge-commit", True)
     assert p.protected_branches == ["main", "master", "release/*", "hotfix/*"]
     assert p.integration_prefix == "dev/"
     assert p.repo == tmp_path / "repo"
@@ -626,7 +640,7 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     assert (p.build.cwd, p.build.timeout_min, p.build.error_parser) == (".", 20, "msbuild")
     assert p.build.warning_baseline is None
     assert p.tests[0].cwd == "." and p.tests[0].timeout_sec == 120
-    assert p.tests[0].timeout_is_pass and p.tests[0].pass_if.no_crash
+    assert not p.tests[0].timeout_is_pass and p.tests[0].pass_if.no_crash
     assert p.tests[0].pass_if.log_forbid == []
 
 

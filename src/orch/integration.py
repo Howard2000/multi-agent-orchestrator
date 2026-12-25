@@ -469,7 +469,7 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
         if run_checks and not flaky:
             _record_verification(config, project, target, record.id, record.round, "integration")
         record.update(merged=True, merge_commit=merged, merged_via=method, merge_dir=str(target),
-                      integration_branch=branch, branch_delete_pending=project.delete_branch_after_merge)
+                      integration_branch=branch, branch_delete_pending=False)
         record.transition(State.MERGED, commit=commit, merged=True)
         event = record.events.append("merge", by=by, source="integration", base=branch, commit=commit,
                                      merge_commit=merged, method=method, verified=verify, reused_from=reused_from)
@@ -478,7 +478,6 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                                                 verified=verify, ts=event["ts"], reused_from=reused_from))
             _save(path, branches)
         ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
-        ops._finish_branch_cleanup(project, record)
         (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
         return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs, reused_from)
 
@@ -517,10 +516,14 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
     if entry is None:
         raise UnknownIntegration(f"{project}/{branch}: unregistered integration branch")
     repo, base = settings.repo, entry.base_branch
-    ref = f"refs/heads/{branch}"
-    if not git(["show-ref", "--verify", "--hash", ref], repo, check=False).strip():
-        raise UnknownIntegration(f"{project}/{branch}: missing integration branch")
-    base_ref = f"refs/heads/{base}"
+    if entry.accepted:
+        commit = entry.accepted["merge_commit"]
+        base_ref, ref = f"{commit}^1", f"{commit}^2"
+    else:
+        ref = f"refs/heads/{branch}"
+        if not git(["show-ref", "--verify", "--hash", ref], repo, check=False).strip():
+            raise UnknownIntegration(f"{project}/{branch}: missing integration branch")
+        base_ref = f"refs/heads/{base}"
     blocking = []
     if entry.state != "active":
         blocking.append(f"Integration branch is {entry.state}")
@@ -540,7 +543,7 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
         diffstat = git(["diff", "--stat", span, "--"], repo)
         files = git(["diff", "--name-only", "-z", span, "--"], repo).count("\0")
     except WorktreeError as exc:
-        if git(["show-ref", "--verify", "--hash", base_ref], repo, check=False).strip():
+        if entry.accepted or git(["show-ref", "--verify", "--hash", base_ref], repo, check=False).strip():
             raise IntegrationError(f"{project}/{branch}: {exc}") from exc
         blocking.append(f"Missing base branch {base}")
         history, diffstat, files = None, "", 0
@@ -578,6 +581,81 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
                 warning=warning)
 
 
+def _delete_accepted_branch(config: Config, project: Project, branch: str, commit: str,
+                            deleted: list[str], *, squash_tip: str | None = None) -> None:
+    repo = project.repo
+    verify_branch_name(repo, branch, "recorded branch")
+    if is_protected(config, project, branch):
+        raise WorktreeError(f"{branch}: protected branch")
+    tip = git(["branch", "--list", "--format=%(objectname)", "--", branch], repo).strip()
+    if not tip:
+        return
+    if squash_tip is not None:
+        if tip != squash_tip:
+            raise WorktreeError(f"{branch}: tip differs from recorded squash source {squash_tip}")
+    elif not ops._ancestor(repo, tip, commit):
+        raise WorktreeError(f"{branch}: tip is not merged into {commit}")
+    if checkout := branch_checkout(repo, branch):
+        raise WorktreeError(f"{branch}: checked out in {checkout}")
+    # Refuse deletion if the branch moved after the ancestry check.
+    git(["update-ref", "--no-deref", "-d", f"refs/heads/{branch}", tip], repo)
+    deleted.append(branch)
+
+
+def _cleanup_accepted(config: Config, store: TaskStore, project: Project, entry: IntegrationBranch,
+                      commit: str, deleted: list[str], warnings: list[str]) -> None:
+    try:
+        records = store.list()
+    except Exception as exc:
+        warnings.append(f"{entry.branch}: cannot check task records: {exc}")
+        return
+
+    # Human merges into the integration branch are recorded on the task only.
+    registered = {merge["task"]: merge for merge in entry.merges}
+    for record in records:
+        meta = record.meta
+        merge = registered.get(record.id)
+        if meta.get("branch_deleted"):
+            continue
+        if merge is None and meta.get("base_branch") != entry.branch:
+            continue
+        branch = meta.get("branch")
+        try:
+            if record.state != State.MERGED or meta["project"] != project.name:
+                if merge is None:
+                    continue
+                raise WorktreeError(f"{branch}: task does not match the registered project or state")
+            if merge and (meta.get("integration_branch") != entry.branch or meta.get("commit") != merge["commit"]):
+                raise WorktreeError(f"{branch}: task does not match the recorded integration merge")
+            if (not branch or branch in (entry.branch, entry.base_branch) or not meta.get("base_commit")
+                    or not meta.get("repo") or Path(meta["repo"]).resolve() != project.repo.resolve()
+                    or (meta.get("worktree") and Path(meta["worktree"]).resolve() == project.repo.resolve())):
+                raise WorktreeError(f"{branch}: cannot verify a separate task branch in {project.repo}")
+            squash_tip = None
+            if meta.get("merged_via") == "squash":
+                source = merge or meta
+                squash_tip = source.get("commit")
+                squash_commit = source.get("merge_commit")
+                if not squash_tip or not squash_commit or not ops._ancestor(project.repo, squash_commit, commit):
+                    raise WorktreeError(f"{branch}: cannot verify squash commit in the accepted merge")
+            _delete_accepted_branch(config, project, branch, commit, deleted, squash_tip=squash_tip)
+            record.update(branch_deleted=True, branch_delete_pending=False)
+        except Exception as exc:
+            warnings.append(f"{record.id}: {exc}")
+
+    try:
+        for record in records:
+            if record.meta.get("base_branch") != entry.branch or record.state in (State.MERGED, State.ABANDONED):
+                continue
+            owner = config.projects.get(record.meta["project"])
+            repo = record.meta.get("repo") or (owner.repo if owner else None)
+            if repo is None or Path(repo).resolve() == project.repo.resolve():
+                raise WorktreeError(f"{entry.branch}: still needed by unfinished task {record.id}")
+        _delete_accepted_branch(config, project, entry.branch, commit, deleted)
+    except Exception as exc:
+        warnings.append(str(exc))
+
+
 def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,
            partial: bool = False) -> dict[str, Any]:
     from orch import autopilot
@@ -608,12 +686,15 @@ def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: s
             directory = autopilot.run_directory(config, project, milestone)
             EventLog(directory / "events.jsonl", milestone).append("autopilot", step="accepted",
                                                                    by=by, merge_commit=commit, partial=partial)
-        result = dict(merge_commit=commit, merge_dir=str(target))
+        deleted: list[str] = []
+        warnings: list[str] = []
         # Preserve local changes if Git refuses to remove the integration checkout.
         try:
             checkout = branch_checkout(settings.repo, branch)
             if checkout and checkout.resolve() == Path(entry.worktree).resolve():
                 git(["worktree", "remove", str(checkout)], settings.repo)
-        except WorktreeError as exc:
-            result["cleanup_warning"] = str(exc)
-        return result
+        except (OSError, WorktreeError) as exc:
+            warnings.append(str(exc))
+        if settings.delete_branch_after_merge:
+            _cleanup_accepted(config, store, settings, entry, commit, deleted, warnings)
+        return dict(merge_commit=commit, merge_dir=str(target), deleted_branches=deleted, warnings=warnings)

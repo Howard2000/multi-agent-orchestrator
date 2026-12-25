@@ -233,6 +233,8 @@ def test_spec_prompt_frontmatter_and_logs(planner_env: PipelineEnv) -> None:
     for snippet in ("Plan title", "Milestone title", "T1", "Deliver Unicode: café", "Keep the API stable.",
                     "Keep tasks focused.", "latest-example", "second-example", '"files_hint"', "x" * 6000):
         assert snippet in prompt
+    assert "Do not ask the coding agent to run the full test suite or the project's checks." in prompt
+    assert "You may name individual test files that cover the change." in prompt
     assert prompt.index("latest-example") < prompt.index("second-example")
     assert "oldest-example" not in prompt and "past the example limit" not in prompt
 

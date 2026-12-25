@@ -350,7 +350,10 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
         'Reply with only this JSON object: {"title": str, "tags": [str], "files_hint": [str], '
         '"acceptance": [str], "body": str}. Use repository-relative paths in files_hint. '
         "Write the body in markdown with background, what to change, what not to change, "
-        "and acceptance criteria precise enough that the coding agent needs no follow-up."
+        "and acceptance criteria precise enough that the coding agent needs no follow-up. "
+        "Do not ask the coding agent to run the full test suite or the project's checks. "
+        "The orchestrator runs all checks after every round. You may name individual test files "
+        "that cover the change."
     )
     return "\n\n".join(sections)
 

@@ -757,6 +757,24 @@ def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.Capt
     assert "True (reused from A, round 2)" in output and "Warning:" not in output
 
 
+def test_accept_warns_on_branch_cleanup_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
+
+    def fail_delete(args: list[str], cwd: Path, *, check: bool = True) -> str:
+        if args[0] == "update-ref" and "-d" in args:
+            raise integration.WorktreeError(f"{entry.branch}: deletion failed")
+        return git(args, cwd, check=check)
+
+    monkeypatch.setattr(integration, "git", fail_delete)
+    assert invoke(env, "autopilot", "accept", "demo", "--goal", "M1", "--yes") == 0
+    output = capsys.readouterr()
+    assert "Merged " in output.out and f"Warning: {entry.branch}: deletion failed" in output.err
+    assert git(["branch", "--list", entry.branch], env.config.project("demo").repo)
+
+
 def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                    capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
@@ -780,7 +798,11 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     assert invoke(env, "autopilot", "accept", *args, "--yes") == 0
     output = capsys.readouterr().out
     assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
+    assert f"Deleted branch {entry.branch}" in output and not git(["branch", "--list", entry.branch], repo)
     assert integration.get(env.config, "demo", entry.branch).accepted["by"] == "cli"
+    assert invoke(env, "autopilot", "show", *args, "--json") == 0
+    accepted = json.loads(capsys.readouterr().out)
+    assert accepted["accepted"]["by"] == "cli" and accepted["commits"] == view["commits"]
 
 
 @pytest.mark.parametrize("job", ["spec", "review"])
