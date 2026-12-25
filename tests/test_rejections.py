@@ -16,6 +16,18 @@ def test_normalize_categories() -> None:
     assert ", ".join(rejections.CATEGORIES) in str(exc.value)
 
 
+def test_headless_rejection_warnings() -> None:
+    warnings: list[str] = []
+    assert rejections.normalize_categories(["Tests", "unknown", "other"], warnings=warnings) == ["tests", "other"]
+    assert rejections.normalize_categories([], warnings=warnings) == ["other"]
+    assert rejections.normalize_lesson("One\nTwo", warnings=warnings) is None
+    assert rejections.normalize_lesson("x" * 301, warnings=warnings) is None
+    assert rejections.normalize_lesson("x" * 300, warnings=warnings) == "x" * 300
+    assert len(warnings) == 4
+    assert "unknown" in warnings[0] and "categories" in warnings[1]
+    assert "lesson" in warnings[2] and "lesson" in warnings[3]
+
+
 def test_normalize_lesson() -> None:
     assert rejections.normalize_lesson(" Cover \n\tthe edge case. ") == "Cover the edge case."
     assert rejections.normalize_lesson(" \t\n ") is None

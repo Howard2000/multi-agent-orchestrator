@@ -1,16 +1,19 @@
 """Milestone integration branches and verified automatic merges."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from fnmatch import fnmatchcase
 import json
+import logging
 from pathlib import Path
 import re
+import threading
 from typing import Any, Iterator, Literal
 from urllib.parse import quote
 
-from orch import ops, runner
+from orch import ops, prepare, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -19,7 +22,7 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
 from orch.worktree import (
     WorktreeError, branch_checkout, check_merge_target, create_worktree, export_commit_patch, git,
-    merge_into_base, open_worktree, remove_worktree, verify_branch_name,
+    in_place, merge_into_base, open_worktree, remove_worktree, verify_branch_name,
 )
 
 
@@ -56,6 +59,7 @@ class IntegrationResult:
     ok: bool
     failure: str | None
     logs: list[str]
+    reused_from: dict[str, Any] | None = None
 
 
 def _project(config: Config, project: str | Project) -> Project:
@@ -86,10 +90,11 @@ def _registry_path(config: Config, project: Project) -> Path:
     return config.server.data_dir / "integration" / f"{quote(project.name, safe='')}.json"
 
 
-def _branch_lock(config: Config, project: Project, branch: str) -> FileLock:
+def _branch_lock(config: Config, project: Project, branch: str, *,
+                 abort: threading.Event | None = None) -> FileLock:
     registry = _registry_path(config, project)
     safe = quote(branch.replace("/", "-"), safe="")
-    return FileLock(registry.with_name(f"{registry.stem}.{safe}.lock"), timeout=None)
+    return FileLock(registry.with_name(f"{registry.stem}.{safe}.lock"), timeout=None, abort=abort)
 
 
 def _decode(project: Project, key: str, value: dict) -> IntegrationBranch:
@@ -115,6 +120,12 @@ def _decode(project: Project, key: str, value: dict) -> IntegrationBranch:
                 or not all(isinstance(merge[k], str) for k in ("task", "commit", "merge_commit", "ts"))):
             raise ValueError(f"invalid merge record for {key!r}")
         datetime.fromisoformat(merge["ts"])
+        origin = merge.setdefault("reused_from", None)
+        if origin is not None:
+            if (not isinstance(origin, dict) or not merge["verified"]
+                    or not isinstance(origin["task"], str) or type(origin["round"]) is not int):
+                raise ValueError(f"invalid verification source for {key!r}")
+            datetime.fromisoformat(origin["ts"])
     return entry
 
 
@@ -232,34 +243,57 @@ def _check_target(config: Config, project: Project, branch: str, target: Path, t
 
 
 def _verify(config: Config, project: Project, target: Path, out: Path,
-            logs: list[str]) -> tuple[str, str, str] | None:
+            logs: list[str], *, on_result: Callable[[runner.CheckResult], None] | None = None,
+            abort: threading.Event | None = None) -> tuple[str, str, str] | None:
     """Return the first failed step, its log and diagnostic."""
     def check(spec: CheckSpec) -> tuple[str, str, str] | None:
         name = spec.name
         stem = "verify." + quote(name, safe="")
         log = out / (stem + ".log")
         index = 1
-        while log in map(Path, logs):
+        used = set(map(Path, logs))
+        while log in used or (spec.retry and log.with_suffix(".retry.log") in used):
             index += 1
             log = out / f"{stem}.{index}.log"
-        logs.append(str(log))
+
+        def attempt(path: Path) -> runner.CheckResult:
+            logs.append(str(path))
+            return runner.run_check(spec, target, path, abort=abort)
+
         try:
-            run_result = runner.run_check(spec, target, log)
+            run_result = runner.run_with_retry(spec, log, attempt, stopped=abort.is_set if abort else None)
+            if on_result is not None:
+                on_result(run_result)
             if not run_result.ok:
-                return name, str(log), f"{name} failed (exit {run_result.exit_code})"
+                failed = "failed twice" if run_result.first_failure else "failed"
+                return name, str(run_result.log_path), f"{name} {failed} (exit {run_result.exit_code})"
         except Exception as exc:
             # A command that cannot start or whose output cannot be evaluated
             # also invalidates the merge.
-            return name, str(log), str(exc)
+            return name, logs[-1], str(exc)
         return None
 
-    for group in runner.check_groups(project.check_list()):
+    if project.prepare:
+        log = out / "verify.prepare.log"
+        try:
+            result = prepare.run(project.prepare, in_place(target), log, abort=abort)
+            logs.extend(str(step.log_path) for step in result.steps)
+            if not result.ok:
+                if result.steps:
+                    log = result.steps[-1].log_path
+                return "prepare", str(log), f"{result.error}\n{result.tail()}".rstrip()
+        except Exception as exc:
+            return "prepare", str(log), str(exc)
+
+    for group in runner.check_groups(project.checks_for()):
         first = group[0]
         try:
-            lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None)
+            lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None, abort=abort)
                     if first.exclusive else nullcontext())
-            with lock:
+            with lock as held:
                 for spec in group:
+                    if (held and not held.acquired) or (abort and abort.is_set()):
+                        return spec.name, "", "verification interrupted"
                     failure = check(spec)
                     if failure:
                         return failure
@@ -272,14 +306,86 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
     return None
 
 
-def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
-    record.transition(State.FAILED, reason=reason)
+def _reuse(config: Config, project: Project, target: Path, merged: str,
+           record: TaskRecord | None = None) -> dict[str, Any] | None:
+    try:
+        # Check a flaky task again even if another run cached the same tree.
+        if record and any(event.get("flaky") and event.get("round") == record.round
+                          for event in record.events.read({"check"})):
+            return None
+        tree = git(["rev-parse", f"{merged}^{{tree}}"], target).strip()
+        digest = prepare.digest(project.prepare, target)
+        prior = verified.find(config.server.data_dir, project.name, tree, project.check_list(), digest)
+    except (OSError, WorktreeError, ValueError, TypeError):
+        return None
+    if prior is None:
+        return None
+    return dict(task=prior.task, round=prior.round, ts=prior.ts)
+
+
+def _record_verification(config: Config, project: Project, target: Path, task: str,
+                         round_number: int, source: Literal["integration", "baseline"]) -> None:
+    try:
+        if git(["status", "--porcelain"], target):
+            return
+        tree = git(["rev-parse", "HEAD^{tree}"], target).strip()
+        digest = prepare.digest(project.prepare, target)
+        verified.write(config.server.data_dir, project.name, tree, project.check_list(), digest,
+                       task=task, round=round_number, source=source)
+    except Exception as exc:
+        logging.warning("Could not record integration verification for %s: %s", task, exc)
+
+
+@dataclass
+class BaselineResult:
+    ok: bool
+    check: str | None = None
+    log: str | None = None
+    message: str = ""
+    reused_from: dict[str, Any] | None = None
+    flaky: bool = False
+
+
+def verify_baseline(config: Config, project_name: str, branch: str, out: Path, *,
+                    abort: threading.Event) -> BaselineResult:
+    """Check the registered starting tree without merging or resetting anything."""
+    project = config.project(project_name)
+    with _branch_lock(config, project, branch, abort=abort) as lock:
+        if not lock.acquired:
+            return BaselineResult(False, message="verification interrupted")
+        entry = assert_auto_merge_allowed(config, project, branch)
+        target = Path(entry.worktree)
+        tip = git(["rev-parse", "HEAD"], target).strip()
+        if git(["status", "--porcelain", "--untracked-files=no"], target):
+            return BaselineResult(False, "worktree", message=f"Dirty integration worktree at {target}")
+        prior = _reuse(config, project, target, tip)
+        if prior:
+            return BaselineResult(True, reused_from=prior)
+
+        logs: list[str] = []
+        results: list[runner.CheckResult] = []
+        failure = _verify(config, project, target, out, logs, on_result=results.append, abort=abort)
+        if failure:
+            check, log, message = failure
+            return BaselineResult(False, check, log or None, message)
+        if abort.is_set():
+            return BaselineResult(False, message="verification interrupted")
+        _check_target(config, project, branch, target, tip)
+        flaky = any(result.flaky for result in results)
+        if not flaky:
+            _record_verification(config, project, target, entry.milestone, 0, "baseline")
+        return BaselineResult(True, results[-1].name if results else "prepare" if logs else None,
+                              logs[-1] if logs else None, flaky=flaky)
+
+
+def _fail(record: TaskRecord, branch: str, reason: str, *, rollback_failed: bool = False, **details: str) -> None:
+    record.transition(State.FAILED, reason=reason, rollback_failed=rollback_failed)
     record.events.append("error", None, branch=branch, reason=reason, **details)
     (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
 
 
 def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "autopilot",
-               verify: bool = True) -> IntegrationResult:
+               verify: bool = True, reuse: bool = False) -> IntegrationResult:
     record = ops._load(store, task_id)
     project = config.project(record.meta["project"])
     branch = record.meta.get("base_branch")
@@ -319,38 +425,62 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                                              method="ff-only" if method == "rebase" else method,
                                              message=f"{task_id}: {record.meta['title']}")
         except WorktreeError as exc:
-            # merge_into_base and rebase_task abort their own in-progress operations.
+            # A failed abort can leave conflicts in the index without moving HEAD.
             _check_target(config, project, branch, target, pre)
+            message = str(exc)
+            rollback_problem = ""
+            try:
+                if git(["status", "--porcelain", "--untracked-files=no"], target):
+                    rollback_problem = "integration checkout is still dirty"
+            except WorktreeError as status_error:
+                rollback_problem = f"could not check integration checkout status: {status_error}"
+            if rollback_problem:
+                message += f"; could not roll back {target} to {pre}: {rollback_problem}"
             reason = "integration_conflict"
-            _fail(record, branch, reason, message=str(exc))
+            _fail(record, branch, reason, rollback_failed=bool(rollback_problem), message=message)
             return IntegrationResult(task_id, branch, commit, None, False, False, reason, logs)
 
-        failure = _verify(config, project, target, record.dir / "integration", logs) if verify else None
+        reused_from = _reuse(config, project, target, merged, record) if verify and reuse else None
+        run_checks = verify and reused_from is None
+        flaky = False
+
+        def record_check(result: runner.CheckResult) -> None:
+            nonlocal flaky
+            flaky |= result.flaky
+            record.events.append("check", round=record.round, source="integration", **result.event_fields())
+
+        failure = None
+        if run_checks:
+            failure = _verify(config, project, target, record.dir / "integration", logs, on_result=record_check)
         if failure:
             step, log, message = failure
+            rollback_failed = False
             try:
                 _check_target(config, project, branch, target, merged)
                 git(["reset", "--hard", pre], target)
             except (IntegrationError, WorktreeError, LockError) as exc:
+                rollback_failed = True
                 message += f"; could not roll back {target} to {pre}: {exc}"
             reason = "integration_verify_failed"
-            _fail(record, branch, reason, step=step, log=log, message=message)
+            _fail(record, branch, reason, rollback_failed=rollback_failed, step=step, log=log, message=message)
             return IntegrationResult(task_id, branch, commit, merged, False, False, reason, logs)
 
         _check_target(config, project, branch, target, merged)
+        if run_checks and not flaky:
+            _record_verification(config, project, target, record.id, record.round, "integration")
         record.update(merged=True, merge_commit=merged, merged_via=method, merge_dir=str(target),
                       integration_branch=branch, branch_delete_pending=project.delete_branch_after_merge)
         record.transition(State.MERGED, commit=commit, merged=True)
         event = record.events.append("merge", by=by, source="integration", base=branch, commit=commit,
-                                     merge_commit=merged, method=method, verified=verify)
+                                     merge_commit=merged, method=method, verified=verify, reused_from=reused_from)
         with _registry(config, project, branch) as (path, branches):
             branches[branch].merges.append(dict(task=task_id, commit=commit, merge_commit=merged,
-                                                verified=verify, ts=event["ts"]))
+                                                verified=verify, ts=event["ts"], reused_from=reused_from))
             _save(path, branches)
         ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
         ops._finish_branch_cleanup(project, record)
         (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
-        return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs)
+        return IntegrationResult(task_id, branch, commit, merged, verify, True, None, logs, reused_from)
 
 
 def _merge_into_checkout(repo: Path, branch: str, base: str, *, method: str, message: str) -> tuple[Path, str]:
@@ -429,6 +559,7 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
         reviews = record.events.read({"review"})
         tasks.append(dict(task=record.id, title=record.meta["title"], commit=merge["commit"],
                           merge_commit=merge["merge_commit"], verified=merge["verified"],
+                          reused_from=merge["reused_from"],
                           review_rounds=record.meta.get("review_rounds", 0),
                           last_review_verdict=reviews[-1].get("verdict") if reviews else None,
                           notes_path=str(notes) if notes.is_file() else None,
@@ -438,10 +569,13 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
         raise IntegrationError(f"{settings.plan_path}: expected project {project}")
     items = plan_items(plan, entry.milestone, store)
     incomplete = [item["id"] for item in items if item["state"] != State.MERGED]
+    warning = ("Warning: the latest merge reused verification. Checks were not rerun on this branch."
+               if tasks and tasks[-1]["reused_from"] else None)
     return dict(project=project, milestone=entry.milestone, branch=branch, base_branch=base,
                 state=entry.state, accepted=entry.accepted, run=run, commits=commits[:200],
                 truncated=len(commits) > 200, diffstat=diffstat, files_changed=files, tasks=tasks,
-                plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete)
+                plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete,
+                warning=warning)
 
 
 def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,

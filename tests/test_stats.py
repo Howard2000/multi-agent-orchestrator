@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.stats import aggregate, collect, task_stats, totals
+from orch.stats import CheckStats, aggregate, collect, collect_checks, task_stats, totals
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 
@@ -20,6 +20,34 @@ def make_task(
     )
     record.update(state=state)
     return record
+
+
+def test_check_stats(tmp_path: Path) -> None:
+    store = TaskStore(tmp_path)
+    record = make_task(store, "T1")
+    record.update(created="2026-11-02T10:00:00+08:00")
+    record.events.append("check", name="unit", exit=0)
+    record.events.append("check", name="unit", exit=1)
+    record.events.append("check", name="unit", ok=False, exit=0, attempts=2)
+    record.events.append("check", name="unit", ok=True, exit=0, flaky=True, attempts=2, source="integration")
+    record.events.append("check", name="build", exit=0, timed_out=True)
+    record.events.append("check", name="build", ok=True, exit=1, source="integration")
+    with record.events.path.open("a", encoding="utf-8") as stream:
+        stream.write('{"type":"test","name":"unit","exit":0}\n')
+    older = make_task(store, "T2")
+    older.update(created="2026-11-01T10:00:00+08:00")
+    older.events.append("check", name="unit", ok=True, flaky=True)
+    make_task(store, "T3", project="cpp-app").events.append("check", name="unit", ok=False)
+    make_task(store, "T4", state="draft").events.append("check", name="unit", ok=True)
+    assert collect_checks(store) == [
+        CheckStats("cpp-app", "unit", 1, 1, 0),
+        CheckStats("demo", "build", 2, 1, 0),
+        CheckStats("demo", "unit", 6, 2, 2),
+    ]
+    assert collect_checks(store, project="demo", since=date(2026, 11, 2)) == [
+        CheckStats("demo", "build", 2, 1, 0), CheckStats("demo", "unit", 5, 2, 1),
+    ]
+    assert task_stats(record).builds == 1
 
 
 def test_task_stats(tmp_path: Path) -> None:

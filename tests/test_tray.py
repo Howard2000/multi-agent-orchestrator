@@ -356,3 +356,37 @@ def test_autopilot_notifications(tmp_path: Path) -> None:
     assert tracker.update([], [], [run]) == [
         Notification("Autopilot M1 completed", "demo", "autopilot:demo:M1:completed:t3")]
     assert NotificationTracker(path, []).update([], [], [run]) == []
+
+
+def test_parked_notifications(tmp_path: Path) -> None:
+    path = tmp_path / "notify-state.json"
+    kinds = ["autopilot", "awaiting_review", "failed"]
+    tracker = NotificationTracker(path, kinds)
+    run = dict(project="demo", milestone="M1", started="t0", status="running", updated="t1", current_task="A")
+    tracker.update([], [], [run])
+    tasks = [task("A", "awaiting_review"), task("B", "failed")]
+    assert tracker.update(tasks[:1], [], [run]) == []
+    run.update(parked={"A": "audit_violation", "B": "dependency_change"}, current_task="C", updated="t2")
+    assert [n.title for n in tracker.update(tasks, [], [run])] == [
+        "Autopilot M1 parked A (audit_violation)", "Autopilot M1 parked B (dependency_change)"]
+    tracker = NotificationTracker(path, kinds)
+    assert tracker.update(tasks, [], [dict(run, updated="t3")]) == []
+    assert tracker.update(tasks, [], [dict(run, parked={})]) == []
+    run.update(status="stopped", stop_reason="parked:A,B", updated="t4")
+    assert [n.title for n in tracker.update(tasks, [], [run])] == ["Autopilot M1 stopped (parked:A,B)"]
+    assert tracker.update(tasks, [], [run]) == []
+    run.update(started="t5", parked={"A": "audit_violation", "B": "worker_error", "C": "worker_error"},
+               updated="t6", stop_reason="max_failures:A,B,C")
+    assert len(tracker.update(tasks, [], [run])) == 4
+
+
+def test_dead_autopilot_notifications(tmp_path: Path) -> None:
+    tracker = NotificationTracker(tmp_path / "notify-state.json", ["autopilot"])
+    tracker.update([], [])
+    run = dict(project="demo", milestone="M1", status="running", updated="t1", dead=True)
+    for status in ("pending", "restarting"):
+        assert tracker.update([], [], [dict(run, restart_status=status)]) == []
+    run["restart_status"] = "limit"
+    assert tracker.update([], [], [run]) == [
+        Notification("Autopilot M1 dead", "demo", "autopilot:demo:M1:dead:t1")]
+    assert tracker.update([], [], [run]) == []

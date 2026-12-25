@@ -96,6 +96,8 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
    ```
 4. **批准与合入（只能由人执行）**：`orch approve T-0007 --merge`，或在 TUI 里按 `a`。只批准不合入时任务停在 `approved`，之后用 `orch merge`（TUI 里按 `m`）或手工 `git merge` 合入，orch 会自动识别手工合并。
 
+如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
+
 ### 让 Claude Code 或 Antigravity 来驱动
 
 ```powershell
@@ -122,13 +124,21 @@ TUI 有五个视图。**Tasks** 提供可筛选的任务列表、状态灯和任
 
 用 `uv sync --extra app` 安装 Windows 托盘和通知功能，再从服务的托盘图标菜单中选择 **Open TUI**。如果已打开使用同一配置的 TUI，托盘会将其窗口切到前台，而不会另开一个窗口。
 
-Codex 或 Antigravity Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
+Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
 
 ## Autopilot
 
 Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 Claude Code 补写缺失的任务说明，默认也由 Claude Code 审查改动。审查通过后，Autopilot 会把任务合入该里程碑的集成分支并验证。
 
+遇到需要人工处理的任务时，Autopilot 会将它搁置，继续处理其他独立任务。依赖它的任务会等到它合入后再启动。运行 `orch autopilot status` 可查看搁置原因和建议命令。处理完问题后，等运行停止，再用 `orch autopilot resume cpp-app --goal demo` 恢复。手动恢复会重新检查每个任务，自动重启则保留搁置列表。
+
+新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。整次运行的预算仍然有效，恢复时沿用原值。
+
 将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
+
+规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。
+
+保持 `orch server` 运行并启用调度，服务器就能在 Autopilot 进程意外退出后尝试重启。默认在两次任务合入之间最多尝试一次，预检失败也计入次数。合入任务或手动恢复后，计数归零。将 `autopilot.auto_restart` 设为 `0` 可关闭自动重启。服务器不会重启正在停止或已经停止的运行。
 
 1. 从小里程碑开始。确保 Claude Code 可用，并在项目规划目录下的 `plans/cpp-app.yaml` 中定义仅含一个任务的里程碑 `demo`，然后在 `my-orch.yaml` 中设定较低的预算并启动。
 
@@ -164,6 +174,14 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 
 - `orch.yaml`：Worker、模型**档案**（任务引用档案名而不是模型名）、按标签的**路由**及失败升级梯度、各种限制（并发、超时、token 预算、恢复）和项目。真实项目的配置建议放在私有规划仓库里，用 `--config` 或 `ORCH_CONFIG` 指向它。
 - 数据：`~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}`，文件即数据库。
+
+### 任务限制
+
+Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` 和 `limits.token_budget_per_task` 设为正整数，分别限制每个任务周期的时长和 token 用量。两项默认均为 `null`，表示不限。等待额度恢复和项目测试锁的时间不计入任务超时。修复轮次和里程碑预算仍然生效。
+
+改动文件数超过 `projects.<name>.max_changed_files`（默认 50）时，审计会报告违规。`files_hint` 提示 Worker 从哪些文件入手。审查资料包会列出提示范围外的改动和换行符发生变化的文件。`limits.max_review_rounds` 仅限制自动审查，人工仍可用 `orch review` 继续要求修改。
+
+模型档案的 `effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
 
 ## 这个项目是怎么开发的
 

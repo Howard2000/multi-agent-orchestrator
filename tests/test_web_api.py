@@ -85,6 +85,17 @@ def test_config_and_summaries(config: Config, monkeypatch: pytest.MonkeyPatch) -
     assert "workers" not in result
 
 
+def test_budget_alert_uses_stored_limit_under_unlimited_defaults(config: Config) -> None:
+    config.limits = Limits()
+    store = TaskStore(config.server.data_dir)
+    unlimited = create_task(store)
+    unlimited.update(state="awaiting_review", tokens_billable=500000, token_budget_per_task=None)
+    prior = create_task(store, "T-002")
+    prior.update(state="awaiting_review", tokens_billable=500000, token_budget_per_task=400000)
+    alerts = {row["id"]: row["alerts"] for row in api.list_tasks(config, store)}
+    assert alerts == {unlimited.id: [], prior.id: ["budget"]}
+
+
 def test_quota_until_for_queued_and_live_waiting_tasks(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     config.profiles["default"] = Profile("default", "fake", "low")
     store = TaskStore(config.server.data_dir)

@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.config import Project
+from orch.config import PrepareSpec, Project
 from orch.open_issues import CarriedIssue, render
 from orch.prompts import fix_prompt, initial_prompt, review_prompt, truncate
 from orch.taskspec import TaskSpec
@@ -16,9 +16,11 @@ def test_initial_prompt_order_and_verbatim_body() -> None:
                       forbidden_paths=["**/*.sln", "secret/**"], max_changed_files=7)
     prompt = initial_prompt(spec, project, "Standing rule text")
     parts = ["coding worker", "Do not build or compile", "git commit/checkout/reset/stash",
-             "**/*.sln, secret/**", "at most 7 files", "existing encoding and line endings",
+             "**/*.sln, secret/**", "files hint is a starting point, not a limit", "existing encoding and line endings",
              "short report", "Standing rule text", spec.title, body,
              "widget.cpp", "build: pass", "Must work"]
+    assert "7 files" not in prompt and "Change at most" not in prompt
+    assert "Name any files changed outside the hint and explain why" in prompt
     positions = [prompt.index(part) for part in parts]
     assert positions == sorted(positions)
     assert "Standing rules" not in initial_prompt(spec, project, None)
@@ -90,10 +92,10 @@ def test_validation_prompts(mode: str) -> None:
 
 @pytest.mark.parametrize("mode", ["orchestrator", "agent+verify"])
 def test_review_prompt(mode: str) -> None:
-    prompt = review_prompt("Fix the edge case. " + "x" * 14000 + "SECRET_TAIL", mode,
-                           [("check", "D:/wt", "python check.py")])
+    comments = "Fix the edge case. " + "x" * 14000 + "SECRET_TAIL"
+    prompt = review_prompt(comments, mode, [("check", "D:/wt", "python check.py")])
     assert prompt.startswith("The reviewer requested changes:\nFix the edge case.")
-    assert "[truncated]" in prompt and "SECRET_TAIL" not in prompt
+    assert comments in prompt and "[truncated]" not in prompt
     assert "Address every point, keep the original rules" in prompt
     assert ("python check.py" in prompt) == (mode == "agent+verify")
     assert ("Do not build or compile" in prompt) == (mode == "orchestrator")
@@ -110,3 +112,16 @@ def test_exclusive_prompts(mode: str, exclusive: bool) -> None:
     for prompt in prompts:
         assert ("must not run concurrently" in prompt) == (exclusive and mode == "agent+verify")
         assert ("report it instead of changing code" in prompt) == (exclusive and mode == "agent+verify")
+
+
+def test_prepare_rules() -> None:
+    spec = TaskSpec("T1", "demo", "Task", [], None, [], [], "Body", None)
+    project = Project("demo", Path("repo"), "main", Path("wt"))
+    original = initial_prompt(spec, project, None)
+    assert "package installs" not in original
+    project.prepare = [PrepareSpec("{python} demo.py", inputs=["demo.lock", "src/demo.txt"])]
+    prompt = initial_prompt(spec, project, None)
+    rule = next(line for line in prompt.splitlines() if "Dependencies are already installed" in line)
+    assert "Do not run package installs" in rule and "demo.lock, src/demo.txt" in rule
+    assert "stops the task until a person" in rule
+    assert prompt.replace(rule + "\n", "") == original

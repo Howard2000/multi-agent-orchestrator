@@ -27,19 +27,31 @@ UNCATEGORIZED = "uncategorized"
 RULES_HEADING = "## Learned from reviews"
 
 
-def normalize_categories(values: Iterable[str]) -> list[str]:
+def normalize_categories(values: Iterable[str], *, warnings: list[str] | None = None) -> list[str]:
     categories: dict[str, None] = {}
     for value in values:
         category = value.strip().lower() if isinstance(value, str) else ""
         if category not in CATEGORIES:
-            raise ValueError(f"unknown rejection category {value!r}. Valid categories: {', '.join(CATEGORIES)}")
+            if warnings is None:
+                raise ValueError(f"unknown rejection category {value!r}. Valid categories: {', '.join(CATEGORIES)}")
+            warnings.append(f"Unknown rejection category {value!r} replaced with other")
+            category = "other"
         categories[category] = None
+    if not categories and warnings is not None:
+        warnings.append("Missing rejection categories replaced with other")
+        return ["other"]
     return list(categories)
 
 
-def normalize_lesson(text: str) -> str | None:
+def normalize_lesson(text: str, *, warnings: list[str] | None = None) -> str | None:
     lesson = " ".join(text.split())
+    if warnings is not None and text and text.splitlines() != [text]:
+        warnings.append("Dropped lesson because it must be one line")
+        return None
     if len(lesson) > 300:
+        if warnings is not None:
+            warnings.append("Dropped lesson longer than 300 characters")
+            return None
         raise ValueError("lesson must be at most 300 characters after whitespace normalization")
     return lesson or None
 

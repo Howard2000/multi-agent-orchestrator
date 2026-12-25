@@ -16,10 +16,12 @@ from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerCo
 from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
+from orch.quota import FailureKind, claude_failure
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
 from orch.workers import Worker, WorkerTurn, get_worker, merge_env
+from orch.workers.claude_code import ClaudeCodeWorker, result_errors
 from orch.worktree import Worktree, WorktreeError, audit, open_worktree, snapshot
 
 
@@ -46,7 +48,10 @@ class PlannerUsage:
 class PlannerError(Exception):
     """A planner job could not produce a usable result."""
 
-    def __init__(self, message: str, usage: PlannerUsage = PlannerUsage()) -> None:
+    def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
+                 kind: FailureKind = "other", reset_at: datetime | None = None) -> None:
+        self.kind = kind
+        self.reset_at = reset_at
         super().__init__(message)
         self.usage = usage
 
@@ -56,10 +61,9 @@ class ReviewerQuotaError(PlannerError):
 
     def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
                  reset_at: datetime | None = None) -> None:
-        self.reset_at = reset_at
         if reset_at is not None:
             message += f" (resets at {reset_at.isoformat()})"
-        super().__init__(message, usage)
+        super().__init__(message, usage, kind="quota", reset_at=reset_at)
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,7 @@ def validate_spec(answer: dict) -> None:
 
 
 def validate_review(answer: dict) -> None:
+    """Validate the verdict and normalize headless review metadata in place for logging and application."""
     verdict = _string(answer, "verdict")
     if verdict not in ("pass", "changes_requested"):
         raise ValueError("verdict must be pass or changes_requested")
@@ -183,13 +188,20 @@ def validate_review(answer: dict) -> None:
     categories = answer.get("categories", [])
     if not isinstance(categories, list) or not all(isinstance(category, str) for category in categories):
         raise ValueError("categories must be a list of strings")
-    rejections.normalize_categories(categories)
+    warnings: list[str] = []
     if verdict == "pass" and categories:
         raise ValueError("categories must be empty for pass")
-    if "lesson" in answer:
-        rejections.normalize_lesson(_string(answer, "lesson"))
-    if open_issues.normalize(answer.get("open_issues", [])) and verdict != "pass":
+    if verdict == "changes_requested":
+        categories = rejections.normalize_categories(categories, warnings=warnings)
+    lesson = _string(answer, "lesson") if "lesson" in answer else ""
+    lesson = rejections.normalize_lesson(lesson, warnings=warnings) or ""
+    issues = open_issues.normalize(answer.get("open_issues", []), warnings=warnings)
+    if issues and verdict != "pass":
         raise ValueError("open_issues must be empty for changes_requested")
+    if lesson and verdict == "pass":
+        warnings.append("Dropped lesson for pass")
+        lesson = ""
+    answer.update(categories=categories, lesson=lesson, open_issues=issues, warnings=warnings)
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -244,11 +256,12 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                     break
                 except FileExistsError:
                     continue
+            stderr = directory / f"{stem}.stderr.txt"
             with log:
                 process = run_streaming(
                     build_args(config.planner, resume), cwd=cwd, stdin_text=prompt,
                     timeout_s=config.planner.timeout_min * 60, on_stdout_line=log.write,
-                    stderr_path=directory / f"{stem}.stderr.txt", abort=abort,
+                    stderr_path=stderr, abort=abort,
                     on_spawn=on_spawn, env=merge_env(config.planner.env),
                 )
             output_error = None
@@ -263,14 +276,18 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                 raise PlannerError(f"{out}: planner aborted", usage)
             if process.timed_out:
                 raise PlannerError(f"{out}: planner timed out", usage)
-            if process.exit_code != 0:
-                raise PlannerError(f"{out}: planner exited with code {process.exit_code}", usage)
-            if result.get("is_error") is True:
-                detail = result.get("result") or result.get("subtype") or "unknown error"
-                raise PlannerError(f"{out}: Claude Code reported an error: {detail}", usage)
+            errors = result_errors(result)
+            if process.exit_code != 0 or errors or output_error:
+                kind, reset, detail = claude_failure(
+                    errors, stderr, quota_patterns=config.planner.quota_patterns,
+                    unavailable_patterns=config.planner.unavailable_patterns,
+                )
+                problem = (f"planner exited with code {process.exit_code}" if process.exit_code != 0
+                           else output_error or "Claude Code reported an error")
+                if detail:
+                    problem += f": {detail}"
+                raise PlannerError(f"{out}: {problem}", usage, kind=kind, reset_at=reset)
             try:
-                if output_error is not None:
-                    raise ValueError(output_error)
                 answer = _validated_answer(_string(result, "result"), validate)
             except (ValueError, RecursionError) as exc:
                 prompt = _retry_prompt(exc, attempt, out, usage)
@@ -382,23 +399,23 @@ def _review_directory(record: TaskRecord) -> Path:
 
 def _turn_error(turn: WorkerTurn, usage: PlannerUsage) -> PlannerError:
     detail = turn.errors[-1] if turn.errors else ""
+    if turn.aborted or turn.timed_out:
+        message = "reviewer aborted" if turn.aborted else "reviewer timed out"
+        return PlannerError(f"{message}: {detail}" if detail else message, usage)
     if turn.quota:
         return ReviewerQuotaError(turn.quota_message or detail or "Reviewer quota exhausted",
                                   usage, reset_at=turn.quota_reset_at)
-    if turn.aborted or turn.timed_out:
-        message = "reviewer aborted" if turn.aborted else "reviewer timed out"
-        if detail:
-            message += f": {detail}"
-    else:
-        message = (turn.sandbox_error or turn.unavailable_message or detail
-                   or f"reviewer exited with code {turn.exit_code}")
-    return PlannerError(message, usage)
+    message = (turn.sandbox_error or turn.unavailable_message or detail
+               or f"reviewer exited with code {turn.exit_code}")
+    return PlannerError(message, usage, kind="unavailable" if turn.unavailable else "other")
 
 
 def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Worktree,
                    worker: Worker, profile: Profile, prompt: str, *, timeout_s: int,
                    abort: threading.Event | None,
                    on_spawn: Callable[[int], None] | None) -> tuple[dict, PlannerUsage]:
+    if isinstance(worker, ClaudeCodeWorker):
+        worker.planner = config.planner
     out = _review_directory(record)
     before = snapshot(wt)
     usage = PlannerUsage()
@@ -504,20 +521,22 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         log(False, PlannerUsage(), error=str(exc))
         raise PlannerError(f"{task_id}: {exc}") from exc
 
+    if answer["warnings"]:
+        reviewer_fields["warnings"] = answer["warnings"]
     log(True, usage, answer["verdict"])
     return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
-                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""),
-                         open_issues=open_issues.normalize(answer.get("open_issues", [])))
+                         categories=answer["categories"], lesson=answer["lesson"], open_issues=answer["open_issues"])
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
                  by: str = "planner", launch: ops.Launch | None = None) -> TaskRecord | ops.Submitted:
     try:
-        validate_review(asdict(review))
+        answer = asdict(review)
+        validate_review(answer)
     except ValueError as exc:
         raise PlannerError(f"{task_id}: {exc}", review.usage) from exc
     notes = review.notes if review.notes.strip() else None
     return ops.review(config, store, task_id, verdict=review.verdict,
                       comments=review.comments, notes=notes, by=by, launch=launch,
-                      categories=review.categories or None, lesson=review.lesson or None,
-                      open_issues=review.open_issues)
+                      categories=answer["categories"] or None, lesson=answer["lesson"] or None,
+                      open_issues=answer["open_issues"], max_review_rounds=config.limits.max_review_rounds)

@@ -221,13 +221,20 @@ def _print_acceptance(view: dict[str, Any]) -> None:
     run = view["run"]
     if run:
         print(f"Run: {run['status']}  {run.get('stop_reason') or ''}" + (" (dead)" if run["dead"] else ""))
+        for task_id, reason in run.get("parked", {}).items():
+            print(f"Parked: {task_id} ({reason})")
         print(f"Usage: {run.get('usage', {})}  Budgets: {run.get('budgets', {})}")
     else:
         print("Run: none")
     print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit")
     for task in view["tasks"]:
-        print("\t".join(str(task[k]) for k in ("task", "title", "verified", "review_rounds",
-                                              "last_review_verdict", "tokens_billable", "merge_commit")))
+        verified = str(task["verified"])
+        if origin := task.get("reused_from"):
+            verified += f" (reused from {origin['task']}, round {origin['round']})"
+        print(task["task"], task["title"], verified, task["review_rounds"], task["last_review_verdict"],
+              task["tokens_billable"], task["merge_commit"], sep="\t")
+    if view.get("warning"):
+        print(view["warning"])
     print("Commits" + (" (newest 200)" if view["truncated"] else ""))
     for commit in view["commits"]:
         print(f"{commit['sha']}  {commit['subject']}")
@@ -237,6 +244,15 @@ def _print_acceptance(view: dict[str, Any]) -> None:
         print(f"Blocked: {reason}")
     if view["incomplete"]:
         print("Incomplete: " + ", ".join(view["incomplete"]))
+
+
+def _print_explanation(entry: dict[str, Any]) -> None:
+    print(f"  {entry['summary']}")
+    if entry["log"]:
+        print(f"  Log: {entry['log']}")
+    for suggestion in entry["commands"]:
+        prefix = "[human only] " if suggestion["human_only"] else ""
+        print(f"  {prefix}{suggestion['command']}")
 
 
 def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
@@ -269,7 +285,7 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
         print(f"Stop requested for {directory}")
         return 0
     if action == "status":
-        runs = autopilot.list_runs(config, args.project)
+        runs = autopilot.list_runs(config, args.project, explain_stops=True)
         for run in runs:
             if run["dead"]:
                 run["status"] = "dead"
@@ -284,8 +300,17 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             print("No autopilot runs.")
         else:
             for run in runs:
-                print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}")
+                parked = run.get("parked", {})
+                attention = "  Parked: " + ", ".join(parked) if parked else ""
+                print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}{attention}")
                 print(f"  current task: {run['current_task'] or '-'}  stop reason: {run['stop_reason'] or '-'}")
+                if waiting := run.get("waiting"):
+                    print(f"  waiting for {waiting['reason']} until {waiting['until']} (retry {waiting['attempt']})")
+                if explanation := run.get("explanation"):
+                    for task_id, entry in explanation["parked"].items():
+                        print(f"  {task_id} ({parked[task_id]})")
+                        _print_explanation(entry)
+                    _print_explanation(explanation)
                 for group in ("counters", "usage", "budgets"):
                     print(f"  {group}: " + ", ".join(f"{k}={v}" for k, v in run[group].items()))
                 for command in run.get("review_commands", []):
@@ -368,19 +393,34 @@ def _sandbox_delete(config: Config, project: Project) -> SandboxDelete | None:
     return ops.sandbox_delete(config, project, worker_factory=get_worker)
 
 
+def _confirm_approval(task_id: str) -> None:
+    try:
+        confirmed = input(f"Type {task_id} to approve: ")
+    except EOFError:
+        confirmed = ""
+    if confirmed != task_id:
+        raise StoreError("not approved")
+
+
 def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Namespace) -> int:
     if not args.yes and not sys.stdin.isatty():
         raise StoreError("not approved: non-TTY stdin requires --yes")
+    if args.dependencies:
+        decision, stat = ops.dependency_preview(config, store, task_id)
+        print(f"{task_id}: changed dependency inputs: {', '.join(decision.changed_inputs)}")
+        print(stat)
+        if not args.yes:
+            _confirm_approval(task_id)
+        submitted = ops.accept_dependencies(config, store, task_id, digest=decision.digest, by="cli",
+                                            launch=lambda candidate: _launch_driver(config, candidate),
+                                            run_schedule=schedule)
+        _submitted(submitted, False)
+        return 0
     preview = ops.approval_preview(config, store, task_id, mark_merged=args.mark_merged, commit=args.commit)
     if not args.yes:
         print(f"{task_id}: {preview.title}\nBranch: {preview.branch} → {preview.base_branch} ({preview.merge_method})")
         print(preview.diffstat)
-        try:
-            confirmed = input(f"Type {task_id} to approve: ")
-        except EOFError:
-            confirmed = ""
-        if confirmed != task_id:
-            raise StoreError("not approved")
+        _confirm_approval(task_id)
     result = ops.approve(config, store, task_id, merge=args.merge, mark_merged=args.mark_merged,
                          commit=args.commit, keep_worktree=args.keep_worktree, message=args.message,
                          by="cli", services=ops.ApprovalServices(export_commit_patch, remove_worktree,
@@ -801,9 +841,21 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     if args.project is not None:
         config.project(args.project)
     skipped: list[str] = []
+    if args.checks:
+        checks = stats.collect_checks(store, project=args.project, since=args.since, skipped=skipped)
+        _warn_skipped(skipped)
+        if args.json:
+            print(json.dumps({"checks": [asdict(row) for row in checks]}, ensure_ascii=False, indent=2))
+        elif not checks:
+            print("No checks.")
+        else:
+            print("PROJECT\tCHECK\tRUNS\tFAILURES\tFLAKY")
+            for row in checks:
+                print(row.project, row.check, row.runs, row.failures, row.flaky, sep="\t")
+        return 0
     tasks = stats.collect(store, project=args.project, since=args.since, skipped=skipped)
     _warn_skipped(skipped)
-    by = tuple(args.by.split(","))
+    by = tuple((args.by or "profile,tag").split(","))
     groups = stats.aggregate(tasks, by)
     total = stats.totals(tasks)
     if args.json:
@@ -879,9 +931,7 @@ def _rejections_command(config: Config, store: TaskStore, args: argparse.Namespa
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="orch")
     parser.add_argument("--version", action="version", version=f"orch {__version__}")
     parser.add_argument("--config", type=Path)
@@ -962,7 +1012,9 @@ def main(argv: list[str] | None = None) -> int:
     stats_parser = commands.add_parser("stats", help="Show task statistics by profile and tag")
     stats_parser.add_argument("--project", metavar="NAME")
     stats_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
-    stats_parser.add_argument("--by", choices=("profile", "tag", "profile,tag"), default="profile,tag")
+    grouping = stats_parser.add_mutually_exclusive_group()
+    grouping.add_argument("--by", choices=("profile", "tag", "profile,tag"))
+    grouping.add_argument("--checks", action="store_true", help="Count runs, failures and flaky passes by check")
     stats_parser.add_argument("--json", action="store_true")
     rejection_parser = commands.add_parser("rejections", help="Show recurring review rejections and suggested rules")
     rejection_parser.add_argument("project", metavar="PROJECT")
@@ -1066,6 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
     planner_review.add_argument("--json", action="store_true")
     approve = commands.add_parser("approve", help="Human approval: commit and optionally merge")
     approve.add_argument("id")
+    approve.add_argument("--dependencies", action="store_true", help="Accept changed prepare inputs and re-verify")
     approve.add_argument("--merge", action="store_true")
     approve.add_argument("--mark-merged", action="store_true")
     approve.add_argument("--commit")
@@ -1093,12 +1146,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rejections" and args.min_tasks < 1:
         rejection_parser.error("--min-tasks must be at least 1")
     if args.command == "approve":
+        if args.dependencies and (args.merge or args.mark_merged or args.keep_worktree
+                                  or args.commit is not None or args.message is not None):
+            parser.error("--dependencies can only be combined with --yes")
         if args.mark_merged and (args.merge or args.message is not None):
             parser.error("--mark-merged is mutually exclusive with --merge / --message")
         if args.commit is not None and not args.mark_merged:
             parser.error("--commit requires --mark-merged")
     if args.command is None:
         parser.print_help()
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    args = _parse_args(argv)
+    if args.command is None:
         return 0
     try:
         if args.command == "gantt":
@@ -1415,8 +1479,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except KeyboardInterrupt:
         return 1
+    except planner.PlannerError as exc:
+        reset = exc.reset_at.isoformat() if exc.reset_at else "unknown"
+        print(f"{exc} (kind={exc.kind}, reset_at={reset})", file=sys.stderr)
+        return 2
     except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
-            PlanError, SchedulerError, ops.OpsError, packs.PackError, planner.PlannerError, autopilot.AutopilotError,
+            PlanError, SchedulerError, ops.OpsError, packs.PackError, autopilot.AutopilotError,
             integration.IntegrationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

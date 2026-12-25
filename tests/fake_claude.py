@@ -20,6 +20,10 @@ PLANNER_SESSION = "fake-planner-session"
 def planner_result(mode: str, resume: str | None) -> int:
     if mode == "slow":
         time.sleep(60)
+    if diagnostic := os.environ.get("FAKE_CLAUDE_STDERR"):
+        print(diagnostic, file=sys.stderr, flush=True)
+    if mode == "no-result":
+        return 0
     if mode == "nonzero":
         return 19
     if resume is not None:
@@ -34,6 +38,8 @@ def planner_result(mode: str, resume: str | None) -> int:
         answer = {"verdict": "pass", "comments": "", "notes": "The change covers the requirement."}
         if mode == "review-issues":
             answer["open_issues"] = [{"for": "T3", "text": " Check parser. "}]
+    if mode == "review-limits":
+        answer = {"verdict": "pass", "comments": "", "notes": "Handles 429 rate limit and 503 correctly."}
     if mode == "review-changes":
         answer = {"verdict": "changes_requested", "comments": "Handle the edge case.", "notes": ""}
     if mode == "empty-title":
@@ -44,7 +50,7 @@ def planner_result(mode: str, resume: str | None) -> int:
     if mode == "invalid" or (mode == "retry" and resume is None):
         result = '{"title": }'
     if mode == "error":
-        result = "Fake planner error"
+        result = os.environ.get("FAKE_CLAUDE_ERROR", "Fake planner error")
     emit({"type": "result", "subtype": "error_during_execution" if mode == "error" else "success",
           "is_error": mode == "error", "result": result, "session_id": PLANNER_SESSION,
           "total_cost_usd": 0.0123, "usage": {"input_tokens": 101, "cache_read_input_tokens": 11,
@@ -91,7 +97,7 @@ def main() -> int:
                 stream.write(json.dumps(log, ensure_ascii=False) + "\n")
         print("fake planner stderr", file=sys.stderr, flush=True)
         return planner_result(mode, args.resume)
-    if mode in {"review-pass", "review-changes"}:
+    if mode in {"review-pass", "review-changes", "review-limits", "error", "nonzero", "no-result"}:
         emit({"type": "system", "subtype": "init", "session_id": PLANNER_SESSION})
         return planner_result(mode, args.resume)
     session = args.resume or str(uuid.uuid4())

@@ -24,8 +24,8 @@ if TYPE_CHECKING:
 
 from yaml import SafeLoader
 
-from orch.config import (AntigravityConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
-                         PassIf, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
+from orch.config import (AntigravityConfig, AutopilotConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
+                         PassIf, PlannerConfig, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
@@ -326,6 +326,10 @@ class ConfigDoc:
                 return "~/.orch"
             case ("server", _):
                 schema = ServerConfig
+            case ("autopilot", _):
+                schema = AutopilotConfig
+            case ("planner", _):
+                schema = PlannerConfig
             case ("limits", _):
                 schema = Limits
             case ("roles", "reviewer", _):
@@ -356,6 +360,8 @@ class ConfigDoc:
                 schema = PassIf
             case ("projects", _, "tests", _, _):
                 schema = TestSpec
+            case ("projects", _, "prepare", _, _):
+                schema = PrepareSpec
             case ("projects", _, "checks", _, _):
                 schema = CheckSpec
             case ("projects", _, "planning_dir"):
@@ -378,7 +384,9 @@ class ConfigDoc:
             raise ConfigError(f"{self.path}: a field path is required")
         if default is _MISSING:
             default = self._default(path)
-        if (value is None or value == default) and _lookup(self._original_data, path, _MISSING) is _MISSING:
+        # Explicit null disables the failure cap. Omitting it restores the default.
+        omit_null = value is None and path != ("autopilot", "max_failures")
+        if (omit_null or value == default) and _lookup(self._original_data, path, _MISSING) is _MISSING:
             if _lookup(self.data, path, _MISSING) is not _MISSING:
                 self.remove(path)
             return

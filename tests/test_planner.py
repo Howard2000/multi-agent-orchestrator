@@ -17,6 +17,7 @@ from orch.config import (
     AntigravityConfig, CheckSpec, ClaudeCodeConfig, PlannerConfig, Profile, ReviewerConfig, load_config,
 )
 from orch.proc import ProcResult, run_streaming
+from orch.quota import claude_failure
 from orch.states import State
 from orch.taskspec import parse_task
 from orch.workers import codex
@@ -109,11 +110,13 @@ def test_spec_schema(field: str, value: object) -> None:
 
 @pytest.mark.parametrize(("verdict", "comments", "notes", "error"), [
     ("merge", "", "", "verdict"),
+    (None, "", "Decision.", "verdict"),
+    ("pass", None, "Decision.", "comments"),
     ("pass", "", "", "notes"),
     ("changes_requested", " ", "", "comments"),
     ("changes_requested", "Fix it", None, "notes"),
 ])
-def test_review_schema(verdict: str, comments: str, notes: str | None, error: str) -> None:
+def test_review_schema(verdict: str | None, comments: str | None, notes: str | None, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         planner.validate_review({"verdict": verdict, "comments": comments, "notes": notes})
 
@@ -125,7 +128,6 @@ def test_review_schema_accepts_optional_classification(classification: dict) -> 
 
 
 @pytest.mark.parametrize(("verdict", "classification", "error"), [
-    ("changes_requested", {"categories": ["unknown"]}, "unknown rejection category"),
     ("changes_requested", {"categories": "tests"}, "categories must be a list of strings"),
     ("changes_requested", {"categories": [1]}, "categories must be a list of strings"),
     ("changes_requested", {"lesson": 1}, "lesson must be a string"),
@@ -137,13 +139,43 @@ def test_review_schema_rejects_invalid_classification(verdict: str, classificati
 
 
 @pytest.mark.parametrize(("verdict", "issues"), [
-    ("pass", None), ("pass", [{}]), ("pass", [{"for": "bad target", "text": "Check."}]),
+    ("pass", None),
     ("changes_requested", [{"text": "Fix this."}]),
 ])
 def test_review_schema_rejects_invalid_open_issues(verdict: str, issues: object) -> None:
     with pytest.raises(ValueError, match="open_issues"):
         planner.validate_review({"verdict": verdict, "comments": "Fix it.", "notes": "Decision.",
                                  "open_issues": issues})
+
+
+@pytest.mark.parametrize(("verdict", "metadata", "expected"), [
+    ("changes_requested", {"categories": ["tests", "unknown"], "lesson": "x" * 301}, ["category", "lesson"]),
+    ("changes_requested", {"lesson": "one\ntwo"}, ["categories", "lesson"]),
+    ("pass", {"open_issues": [{}, {"for": "bad target", "text": "bad"}, {"text": "x" * 2001},
+                              *[{"text": str(i)} for i in range(21)]]},
+     ["open_issues[0]", "open_issues[1]", "open_issues[2]", "surplus"]),
+])
+def test_review_metadata_warnings_preserve_verdict(planner_env: PipelineEnv, verdict: str,
+                                                   metadata: dict, expected: list[str]) -> None:
+    env = planner_env
+    record = env.run()
+    answer = {"verdict": verdict, "comments": "Fix it.", "notes": "Decision.", **metadata}
+    with patch.object(planner, "extract_answer", return_value=answer) as extract:
+        review = planner.review_task(env.config, env.store, record.id)
+    assert extract.call_count == 1 and len(history(env)) == 1
+    event, = record.events.read({"planner"})
+    assert event["ok"] and event["verdict"] == review.verdict == verdict
+    assert len(event["warnings"]) == len(expected)
+    for warning, field in zip(event["warnings"], expected):
+        assert field in warning
+    planner.apply_review(env.config, env.store, record.id, review)
+    applied, = record.events.read({"review"})
+    assert applied["verdict"] == verdict
+    if verdict == "pass":
+        assert applied["open_issues"] == [{"for": None, "text": str(i)} for i in range(20)]
+    else:
+        assert applied["categories"] == (["tests", "other"] if "categories" in metadata else ["other"])
+        assert "lesson" not in applied and not review.lesson
 
 
 def test_open_issues_from_headless_review_to_draft(planner_env: PipelineEnv) -> None:
@@ -248,6 +280,7 @@ def test_errors(planner_env: PipelineEnv, mode: str, message: str, runs: int) ->
         draft(planner_env)
     assert f"T2.spec.{runs}.out.json" in str(error.value)
     assert len(history(planner_env)) == runs
+    assert error.value.kind == "other" and error.value.reset_at is None
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -266,8 +299,9 @@ def test_timeout_and_abort(planner_env: PipelineEnv, monkeypatch: pytest.MonkeyP
         if cancel:
             timer.start()
         start = time.monotonic()
-        with pytest.raises(planner.PlannerError, match="aborted" if cancel else "timed out"):
+        with pytest.raises(planner.PlannerError, match="aborted" if cancel else "timed out") as error:
             draft(planner_env, abort=abort)
+        assert error.value.kind == "other"
         assert time.monotonic() - start < 15
     finally:
         timer.cancel()
@@ -454,6 +488,7 @@ def test_failed_reviewer_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
 
     with pytest.raises(planner.PlannerError, match=message) as error:
         planner.review_task(env.config, env.store, record.id, abort=abort, on_spawn=spawned)
+    assert error.value.kind == (mode if mode in {"quota", "unavailable"} else "other")
     if mode == "quota":
         assert isinstance(error.value, planner.ReviewerQuotaError)
         assert error.value.reset_at is not None
@@ -576,3 +611,65 @@ def test_review_failure_event(planner_env: PipelineEnv) -> None:
     assert not event["ok"] and "verdict" in event["error"]
     assert event["tokens_in"] == 216 and event["verdict"] is None
     assert env.store.load(record.id).meta == record.meta
+
+
+@pytest.mark.parametrize("mode", ["error", "nonzero", "no-result"])
+@pytest.mark.parametrize(("diagnostic", "kind"), [
+    ("overloaded 529, 429 rate limit, resets at 2099-01-01T00:00:00Z", "quota"),
+    ("Connection refused", "unavailable"),
+    ("Authentication failed (401)", "other"),
+])
+def test_planner_failure_kind(planner_env: PipelineEnv, mode: str, diagnostic: str, kind: str) -> None:
+    env = planner_env
+    set_mode(env, mode)
+    env.config.planner.env["FAKE_CLAUDE_ERROR" if mode == "error" else "FAKE_CLAUDE_STDERR"] = diagnostic
+    with pytest.raises(planner.PlannerError) as error:
+        draft(env)
+    assert error.value.kind == kind
+    assert len(history(env)) == 1
+    if kind == "quota":
+        assert error.value.reset_at is not None and error.value.reset_at.year == 2099
+    else:
+        assert error.value.reset_at is None
+
+
+@pytest.mark.parametrize("role", [False, True])
+@pytest.mark.parametrize(("message", "kind"), [
+    ("No credits", "quota"), ("POOL FULL", "unavailable"), ("503", "unavailable"),
+    ("Usage: claude -p", "other"), ("", "success"),
+])
+def test_claude_review_classification(planner_env: PipelineEnv, role: bool, message: str, kind: str) -> None:
+    env = planner_env
+    record = env.run()
+    settings = replace(env.config.planner, quota_patterns=["no credits"], unavailable_patterns=["pool full"])
+    env.config.planner = settings
+    settings.env.update(FAKE_CLAUDE_MODE="error" if message else "review-limits", FAKE_CLAUDE_ERROR=message)
+    if not message:
+        settings.env["FAKE_CLAUDE_STDERR"] = "429 rate limit"
+    if role:
+        env.config.workers["claude"] = ClaudeCodeConfig("claude", settings.executable, [], env=settings.env)
+        env.config.profiles["review"] = Profile("review", "demo", "high", "claude")
+        env.config.roles.reviewer = ReviewerConfig("review")
+    if message:
+        with pytest.raises(planner.PlannerError) as error:
+            planner.review_task(env.config, env.store, record.id)
+        assert error.value.kind == kind and error.value.usage.tokens_in == 108
+    else:
+        review = planner.review_task(env.config, env.store, record.id)
+        assert review.verdict == "pass" and "429 rate limit" in review.notes
+
+
+@pytest.mark.parametrize("message", [
+    "overloaded_error", "529", "500", "502", "503", "504", "Connection reset by peer",
+    "connection refused", "Connection timed out", "network is unreachable",
+])
+def test_unavailable_diagnostics(tmp_path: Path, message: str) -> None:
+    kind, reset, _ = claude_failure([message], tmp_path / "demo.stderr")
+    assert kind == "unavailable" and reset is None
+
+
+def test_quota_precedes_unavailable_across_streams(tmp_path: Path) -> None:
+    stderr = tmp_path / "demo.stderr"
+    stderr.write_text("429 retry in 5 min", encoding="utf-8")
+    kind, reset, _ = claude_failure(["overloaded"], stderr)
+    assert kind == "quota" and reset is not None

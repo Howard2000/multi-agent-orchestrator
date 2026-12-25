@@ -1,6 +1,7 @@
 """Milestone monitoring and local human confirmation screens."""
 
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 from textual import on
 from textual.app import ComposeResult
@@ -8,11 +9,15 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
 
+from orch.autopilot_help import TaskExplanation, explain
 from orch.store import StoreError, TaskStore
 from orch.tui.data import Row
 from orch.tui.dialogs import Dialog
 from orch.tui.view import Lights, StatusTable, light
 from orch.web import api
+
+if TYPE_CHECKING:
+    from orch.tui.app import OrchApp
 
 
 def _status(run: Row) -> str:
@@ -32,7 +37,7 @@ def _signal(run: Row, lights: Lights, tasks: dict[str, Row]) -> Content:
     if status in {"planned", "closed"}:
         return Content.styled("o" if lights.glyphs == "ascii" else "○", "dim")
     reason = (run.get("stop_reason") or "").partition(":")[0]
-    if status == "stopped" and reason in {"budget", "task_over_budget", "blocked", "review_rounds",
+    if status == "stopped" and reason in {"budget", "task_over_budget", "blocked", "review_rounds", "parked",
                                           "integration_conflict", "awaiting_review", "awaiting_human",
                                           "stop_requested", "interrupted", "foreign_state"}:
         return lights.cell({"state": "awaiting_human"})
@@ -64,6 +69,16 @@ def budget_lines(run: Row) -> list[str]:
         else:
             filled = min(10, round(10 * used / limit)) if limit else 10
             lines.append(f"{label} {_amount(used)} / {_amount(limit)}  " + "▓" * filled + "░" * (10 - filled))
+    return lines
+
+
+def _explanation_lines(entry: TaskExplanation) -> list[Content]:
+    lines = [Content(f"\n{entry.summary}")]
+    if entry.log:
+        lines.append(Content(f"\nLog: {entry.log}"))
+    for suggestion in entry.commands:
+        prefix = "[human only] " if suggestion.human_only else ""
+        lines.append(Content(f"\n{prefix}{suggestion.command}"))
     return lines
 
 
@@ -147,6 +162,16 @@ class AutopilotView(Horizontal):
                           f"{_status(run)} · {run.get('stop_reason') or '—'}\n"
                           f"Current task: {run.get('current_task') or '—'}\n\n" + "\n".join(budget_lines(run)))
         lines = [content]
+        if waiting := run.get("waiting"):
+            lines.append(Content(f"\n\nWaiting for {waiting['reason']} until {waiting['until']} "
+                                 f"(retry {waiting['attempt']})"))
+        if _status(run) in {"stopped", "dead"} or run.get("parked"):
+            explanation = explain(run, cast("OrchApp", self.app).store)
+            for task_id, entry in explanation.parked.items():
+                lines.append(Content.styled(f"\n\nParked: {task_id} ({run['parked'][task_id]})", "yellow"))
+                lines.extend(_explanation_lines(entry))
+            lines.append(Content("\n"))
+            lines.extend(_explanation_lines(explanation))
         if error := run.get("error"):
             lines.append(Content.styled(f"\n\nWarning: {error}", "yellow"))
         lines.append(Content("\n\nMilestone items"))
@@ -201,6 +226,10 @@ class MilestoneDialog(Dialog):
                                  markup=False)
                 else:
                     yield Static(f"{view['branch']} → {view['base_branch']}  ·  {view['state']}", markup=False)
+                    for task_id, reason in (view.get("run") or run).get("parked", {}).items():
+                        yield Static(f"Parked: {task_id} ({reason})", markup=False)
+                    if view.get("warning"):
+                        yield Static(view["warning"], markup=False)
                     if view["tasks"]:
                         yield Label("Merged tasks · Enter opens planner notes and report")
                         yield DataTable(id="accepted-tasks", cursor_type="row", show_row_labels=False)
@@ -227,7 +256,10 @@ class MilestoneDialog(Dialog):
             for task in self.preview["tasks"]:
                 cols = ("task", "title", "last_review_verdict", "review_rounds", "verified", "tokens_billable",
                         "commit", "merge_commit")
-                table.add_row(*(Content(str(task[k])) for k in cols), key=task["task"])
+                row = dict(task)
+                if origin := task.get("reused_from"):
+                    row["verified"] = f"True (reused from {origin['task']}, round {origin['round']})"
+                table.add_row(*(Content(str(row[k])) for k in cols), key=task["task"])
         self.query_one(Input).focus()
 
     @on(DataTable.RowSelected, "#accepted-tasks")

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from io import StringIO
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,7 @@ from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import git
-from test_autopilot import Scenario
+from test_autopilot import Scenario, plan
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
 from test_planner import history, make_plan, planner_env
 
@@ -34,6 +35,28 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "autopilot" in output and "_autopilot" not in output
     assert "run" in output and "abort" in output
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
+
+
+def test_stats_checks_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged", created="2026-11-02T10:00:00+08:00")
+    record.events.append("check", name="unit", exit=1)
+    record.events.append("check", name="unit", ok=True, attempts=2, flaky=True)
+    args = ("stats", "--checks", "--project", "demo", "--since", "2026-11-02")
+    assert invoke(env, *args) == 0
+    assert capsys.readouterr().out.splitlines() == ["PROJECT\tCHECK\tRUNS\tFAILURES\tFLAKY", "demo\tunit\t2\t1\t1"]
+    assert invoke(env, *args, "--json") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "checks": [{"project": "demo", "check": "unit", "runs": 2, "failures": 1, "flaky": 1}]}
+    assert invoke(env, "stats", "--checks", "--since", "2026-11-03") == 0
+    assert capsys.readouterr().out == "No checks.\n"
+    for by in ("profile", "tag", "profile,tag"):
+        with pytest.raises(SystemExit) as exc:
+            invoke(env, "stats", "--by", by, "--checks")
+        assert exc.value.code == 2
+        error = capsys.readouterr().err
+        assert "--by" in error and "--checks" in error
 
 
 def test_stats_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
@@ -299,7 +322,8 @@ def test_planner_review_cli_apply_launches_rework(planner_env: PipelineEnv, monk
     out = capsys.readouterr().out
     if as_json:
         result = json.loads(out)
-        assert set(result) == {"verdict", "comments", "notes", "usage", "applied"}
+        assert set(result) == {"verdict", "comments", "notes", "usage", "categories", "applied"}
+        assert result["categories"] == ["other"]
         assert result["verdict"] == "changes_requested"
         assert result["comments"] == "Handle the edge case."
         assert result["applied"] == {"id": record.id, "state": "changes_requested", "pid": 123,
@@ -552,9 +576,43 @@ def test_background_driver_and_children_have_no_visible_console(tmp_path: Path) 
     assert json.loads(result.read_text()) == {"driver": False, "child": False}
 
 
-def test_autopilot_cli(pipeline_env: PipelineEnv,
+@pytest.fixture
+def autopilot_env(pipeline_env: PipelineEnv) -> PipelineEnv:
+    path = pipeline_env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["planner"] = {"executable": sys.executable}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    return pipeline_env
+
+
+@pytest.mark.parametrize("worker,keys", [
+    ("codex", "codex.wrapper or workers.codex.wrapper"),
+    ("claude-code", "workers.demo.wrapper or workers.demo.executable"),
+])
+def test_autopilot_bad_worker_path(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                   worker: str, keys: str) -> None:
+    env = autopilot_env
+    make_plan(env)
+    path = env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    missing = str(env.root / "missing-demo-worker")
+    if worker == "codex":
+        raw["codex"]["wrapper"] = missing
+    else:
+        del raw["codex"]
+        raw["workers"] = {"demo": {"type": worker, "wrapper": missing}}
+        for profile in raw["profiles"].values():
+            profile["worker"] = "demo"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
+    error = capsys.readouterr().err
+    assert f"- {keys} ({missing}): --version failed" in error
+    assert not autopilot.list_runs(env.config) and not integration.list_branches(env.config)
+
+
+def test_autopilot_cli(autopilot_env: PipelineEnv,
                        capsys: pytest.CaptureFixture[str]) -> None:
-    env = pipeline_env
+    env = autopilot_env
     make_plan(env)
     assert invoke(env, "autopilot", "start", "demo", "--goal", "missing", "--foreground") == 2
     assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
@@ -562,36 +620,50 @@ def test_autopilot_cli(pipeline_env: PipelineEnv,
     assert invoke(env, "autopilot", "status", "demo", "--json") == 0
     run, = json.loads(capsys.readouterr().out)
     assert run["status"] == "stopped" and run["stop_reason"] == "blocked:T1"
+    explanation = run["explanation"]
+    assert "dependencies" in explanation["summary"] and "T1" in explanation["summary"]
+    assert explanation["commands"][-1] == {"command": "orch autopilot resume demo --goal M1", "human_only": True}
     assert run["review_commands"] == ["git log --oneline main..dev/m1", "git diff --stat main...dev/m1"]
     assert invoke(env, "autopilot", "status") == 0
     table = capsys.readouterr().out
+    assert explanation["summary"] in table and explanation["log"] in table
+    assert "[human only] orch autopilot resume demo --goal M1" in table
     assert all(term in table for term in ["demo/M1", "dev/m1", "usage", "budgets", "blocked:T1",
                                           "git diff --stat main...dev/m1"])
 
     path = env.config.server.data_dir / "autopilot" / "demo" / "m1" / "state.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()))
+    data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()),
+                waiting=dict(reason="quota", until="2099-01-01T00:00:00Z", attempt=1))
     path.write_text(json.dumps(data), encoding="utf-8")
     assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
     assert "already running" in capsys.readouterr().err
+    assert invoke(env, "autopilot", "status", "--json") == 0
+    running, = json.loads(capsys.readouterr().out)
+    assert "explanation" not in running
+    assert invoke(env, "autopilot", "status") == 0
+    table = capsys.readouterr().out
+    assert explanation["summary"] not in table
+    assert "waiting for quota until 2099-01-01T00:00:00Z" in table
     assert invoke(env, "autopilot", "stop", "demo") == 0
     assert path.with_name("STOP").is_file()
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["status"] == "stopping"
-    data.update(status="running", pid=0)
+    data.update(status="running", pid=0, waiting=None)
     path.write_text(json.dumps(data), encoding="utf-8")
     capsys.readouterr()
     assert invoke(env, "autopilot", "status", "--json") == 0
     dead, = json.loads(capsys.readouterr().out)
     assert dead["status"] == "dead" and dead["dead"]
+    assert "exited unexpectedly" in dead["explanation"]["summary"]
     assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
-    assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "branch_ready"
+    assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "baseline"
     assert not path.with_name("STOP").exists()
 
 
-def test_autopilot_background_arguments(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+def test_autopilot_background_arguments(autopilot_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str]) -> None:
-    env = pipeline_env
+    env = autopilot_env
     make_plan(env)
     spawned = []
 
@@ -612,9 +684,9 @@ def test_autopilot_background_arguments(pipeline_env: PipelineEnv, monkeypatch: 
     assert autopilot.list_runs(env.config)[0]["stop_reason"] == "blocked:T1"
 
 
-def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+def test_autopilot_foreground_completed(autopilot_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str]) -> None:
-    s = Scenario(pipeline_env)
+    s = Scenario(autopilot_env)
     monkeypatch.setattr(cli, "_launch_driver", lambda config, record: s.launch(record))
     monkeypatch.setattr(autopilot.planner, "write_spec", s.planner.write_spec)
     monkeypatch.setattr(autopilot.planner, "review_task", s.planner.review_task)
@@ -622,6 +694,67 @@ def test_autopilot_foreground_completed(pipeline_env: PipelineEnv, monkeypatch: 
     assert invoke(s.env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 0
     assert "completed" in capsys.readouterr().out
     assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED
+
+
+def test_parked_status_and_show(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = autopilot_env
+    env.config.planner = replace(env.config.planner, executable=sys.executable)
+    s = Scenario(env)
+    plan(env, {"id": "A"}, {"id": "B"}, {"id": "C"})
+    s.states.update(A="audit_violation", B="dependency_change")
+    state = s.stopped("parked:A,B")
+    for status in ("stopped", "running"):
+        state.status = status
+        if status == "running":
+            state.stop_reason = None
+        autopilot._write(s.directory, state)
+        assert invoke(env, "autopilot", "status") == 0
+        output = capsys.readouterr().out
+        assert "Parked: A, B" in output.splitlines()[0]
+        assert "orch review A --pass" in output and "orch approve B --dependencies" in output
+        assert output.count("orch autopilot resume demo --goal M1") == 1
+        assert invoke(env, "autopilot", "status", "--json") == 0
+        run, = json.loads(capsys.readouterr().out)
+        assert run["status"] == status and run["parked"] == state.parked
+        assert list(run["explanation"]["parked"]) == ["A", "B"]
+        args = ("autopilot", "show", "demo", "--goal", "M1")
+        assert invoke(env, *args) == 0
+        output = capsys.readouterr().out
+        assert "Parked: A (audit_violation)" in output and "Parked: B (dependency_change)" in output
+        assert invoke(env, *args, "--json") == 0
+        view = json.loads(capsys.readouterr().out)
+        assert view["run"]["parked"] == state.parked and not view["ready"]
+
+
+def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    target = Path(entry.worktree)
+    git(["commit", "--allow-empty", "-m", "release"], target)
+    commit = git(["rev-parse", "HEAD"], target).strip()
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged")
+    project = env.config.project("demo")
+    args = ("autopilot", "show", "demo", "--goal", "M1")
+    with integration._registry(env.config, project) as (path, branches):
+        branches[entry.branch].merges.append(dict(
+            task=record.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
+            reused_from=dict(task="A", round=2, ts=entry.created)))
+        integration._save(path, branches)
+    assert invoke(env, *args) == 0
+    output = capsys.readouterr().out
+    assert "True (reused from A, round 2)" in output and "Ready: yes" in output
+    assert "Warning: the latest merge reused verification" in output
+    second = env.store.create(replace(parse_task(env.spec), id="T2"), "quick")
+    second.update(state="merged")
+    with integration._registry(env.config, project) as (path, branches):
+        branches[entry.branch].merges.append(dict(
+            task=second.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
+            reused_from=None))
+        integration._save(path, branches)
+    assert invoke(env, *args) == 0
+    output = capsys.readouterr().out
+    assert "True (reused from A, round 2)" in output and "Warning:" not in output
 
 
 def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
@@ -648,3 +781,18 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     output = capsys.readouterr().out
     assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
     assert integration.get(env.config, "demo", entry.branch).accepted["by"] == "cli"
+
+
+@pytest.mark.parametrize("job", ["spec", "review"])
+def test_planner_cli_prints_kind_and_reset(planner_env: PipelineEnv, job: str,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+    env = planner_env
+    make_plan(env)
+    raw = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    raw["planner"]["env"].update(FAKE_CLAUDE_MODE="error", FAKE_CLAUDE_ERROR="429 resets at 2099-01-01T00:00:00Z")
+    env.config.path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    args = ["demo", "T2"] if job == "spec" else [env.run().id]
+    assert invoke(env, "planner", job, *args) == 2
+    error = capsys.readouterr().err
+    assert "kind=quota" in error and "reset_at=2099-01-01T00:00:00+00:00" in error
+    assert len(history(env)) == 1

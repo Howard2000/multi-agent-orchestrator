@@ -3,15 +3,16 @@ from pathlib import Path
 
 import pytest
 
-from orch import cli, ops
+from orch import claude_hook, cli, ops, pipeline
 from orch.pipeline import drive_task
 from orch.states import State
-from orch.store import TaskRecord
+from orch.store import StoreError, TaskRecord
 from orch.taskspec import parse_task
+from orch.workers import WorkerTurn
 from orch.worktree import (
     Worktree, WorktreeError, commit_all, create_worktree, git, merge_into_base, remove_worktree,
 )
-from test_pipeline import PipelineEnv, pipeline_env
+from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
 @pytest.fixture
@@ -435,3 +436,147 @@ def test_sandbox_delete_adapter(ready: tuple, monkeypatch: pytest.MonkeyPatch) -
     assert not delete(wt.path, wt.path.parent)
     worker.supports_sandbox_exec = lambda: False
     assert cli._sandbox_delete(env.config, project) is None
+
+
+@pytest.fixture
+def stopped(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> PipelineEnv:
+    env = pipeline_env
+    configure_install(env)
+    assert env.run().state == State.FAILED
+    monkeypatch.setattr(cli, "load_config", lambda path: env.config)
+    monkeypatch.setattr(cli, "schedule", lambda config, store, launch: [])
+    return env
+
+
+def test_accept_dependencies(stopped: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    env = stopped
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO("wrong\nT1\n"))
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    assert invoke(env, "approve", "T1", "--dependencies") == 2
+    assert "accepted_prepare" not in env.store.load("T1").meta
+    assert invoke(env, "approve", "T1", "--dependencies") == 0
+    out = capsys.readouterr().out
+    assert "answer.txt" in out and "1 file changed" in out and "Type T1" in out
+    record = env.store.load("T1")
+    assert record.state == State.QUEUED and record.meta["resume_mode"] == "verify"
+    action = next(event for event in record.events.read({"human"}) if event["action"] == "accept_dependencies")
+    assert action["by"] == "cli" and action["inputs"] == ["answer.txt"]
+    assert action["digest"] == record.meta["accepted_prepare"] == record.events.read({"error"})[-1]["digest"]
+    drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    assert len(env.history()) == 1
+    assert [e["changed_inputs"] for e in record.events.read({"prepare"})] == [[], ["answer.txt"]]
+    path = Path(record.meta["worktree"])
+    assert (path / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
+    (path / "answer.txt").write_bytes(b"another change")
+    comments = env.root / "comments.md"
+    comments.write_text("Try again.", encoding="utf-8")
+    record.update(review_comments_path=str(comments))
+    record.transition(State.CHANGES_REQUESTED)
+    drive_task(env.config, record)
+    assert record.state == State.FAILED and record.events.read({"state"})[-1]["reason"] == "dependency_change"
+    assert len(env.history()) == 1 and len(record.events.read({"prepare"})) == 2
+
+
+@pytest.mark.parametrize("problem", ["state", "reason", "changed", "during_confirmation"])
+def test_refuse_dependencies(stopped: PipelineEnv, problem: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = stopped
+    record = env.store.load("T1")
+    path = Path(record.meta["worktree"]) / "answer.txt"
+    flags = ["--yes"]
+    if problem == "state":
+        record.update(state="awaiting_human")
+    elif problem == "reason":
+        record.events.append("state", round=record.round, to="failed", reason="prepare_failed")
+    elif problem == "changed":
+        path.write_bytes(b"different")
+    else:
+        flags = []
+        monkeypatch.setattr(cli.sys, "stdin", io.StringIO())
+        monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+        def confirm(prompt: str) -> str:
+            path.write_bytes(b"different")
+            return "T1"
+
+        monkeypatch.setattr("builtins.input", confirm)
+    assert invoke(env, "approve", "T1", "--dependencies", *flags) == 2
+    assert "accepted_prepare" not in env.store.load("T1").meta
+
+
+@pytest.mark.parametrize("flags", [["--merge"], ["--mark-merged"], ["--keep-worktree"],
+                                   ["--message", "demo"], ["--commit", "HEAD"]])
+def test_dependencies_exclusive(flags: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["approve", "T1", "--dependencies", "--yes", *flags])
+    assert error.value.code == 2
+
+
+def test_hook_denies_dependency_approval() -> None:
+    assert claude_hook.PATTERN.search("orch approve t1 --dependencies --yes")
+
+
+def test_changed_input_after_review_cannot_be_approved(ready: tuple[PipelineEnv, TaskRecord, Worktree]) -> None:
+    env, record, wt = ready
+    configure_install(env)
+    with pytest.raises(ops.OpsError, match="dependency_change"):
+        ops.approve(env.config, env.store, record.id, by="cli")
+    assert env.store.load(record.id).state == State.FAILED
+    assert record.events.read({"error"})[-1]["changed_inputs"] == ["answer.txt"]
+    assert git(["rev-parse", "HEAD"], wt.path).strip() == wt.base_commit
+
+
+@pytest.mark.parametrize(("autocrlf", "content"), [
+    ("false", b"one\ntwo\n"), ("true", b"one\ntwo\n"), ("true", b"one\r\ntwo\n"),
+])
+def test_approve_after_dependency_acceptance(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                            autocrlf: str, content: bytes) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    git(["config", "core.autocrlf", autocrlf], project.repo)
+    configure_install(env)
+    project.prepare[0].inputs.append("demo.lock")
+    run_turn = pipeline._TaskDriver._run_worker_turn
+
+    def add_input(driver: pipeline._TaskDriver, prompt: str, cwd: Path) -> WorkerTurn:
+        turn = run_turn(driver, prompt, cwd)
+        (cwd / "demo.lock").write_bytes(content)
+        return turn
+
+    monkeypatch.setattr(pipeline._TaskDriver, "_run_worker_turn", add_input)
+    monkeypatch.setattr(cli, "load_config", lambda path: env.config)
+    monkeypatch.setattr(cli, "schedule", lambda config, store, launch: [])
+    record = env.run()
+    assert record.state == State.FAILED
+    assert "demo.lock" in record.events.read({"error"})[-1]["changed_inputs"]
+    assert invoke(env, "approve", "T1", "--dependencies", "--yes") == 0
+    record = drive_task(env.config, env.store.load("T1"))
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    ops.review(env.config, env.store, "T1", verdict="pass", by="demo")
+    assert invoke(env, "approve", "T1", "--yes", "--keep-worktree") == 0
+    record = env.store.load("T1")
+    assert record.state == State.APPROVED
+    assert git(["show", record.meta["commit"] + ":demo.lock"], project.repo) == "one\ntwo\n"
+
+
+def test_approval_rejects_different_committed_input(stopped: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = stopped
+    assert invoke(env, "approve", "T1", "--dependencies", "--yes") == 0
+    record = drive_task(env.config, env.store.load("T1"))
+    assert record.state == State.AWAITING_REVIEW
+    ops.review(env.config, env.store, "T1", verdict="pass", by="demo")
+
+    def different_blob(wt: Worktree, message: str, *, exclude: set[str], exclude_globs: list[str]) -> str:
+        path = wt.path / "answer.txt"
+        accepted = path.read_bytes()
+        path.write_bytes(b"different\n")
+        try:
+            return commit_all(wt, message, exclude=exclude, exclude_globs=exclude_globs)
+        finally:
+            path.write_bytes(accepted)
+
+    monkeypatch.setattr(ops, "commit_all", different_blob)
+    with pytest.raises(StoreError, match="unaccepted dependency inputs in commit: answer.txt"):
+        ops.approve(env.config, env.store, record.id, by="cli")
+    assert env.store.load("T1").state == State.AWAITING_HUMAN

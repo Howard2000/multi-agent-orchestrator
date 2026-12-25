@@ -1,11 +1,13 @@
 """Milestone orchestration using the offline Git/pipeline sandbox."""
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -14,17 +16,19 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from orch import autopilot, integration, planner
-from orch.config import AntigravityConfig, ClaudeCodeConfig, Config, Profile, ReviewerConfig
+from orch import autopilot, integration, ops, planner, prepare, verified, worktree
+from orch.config import (
+    AntigravityConfig, CheckSpec, ClaudeCodeConfig, Config, PrepareSpec, Profile, ReviewerConfig, RoutingRule,
+)
 from orch.events import EventLog
-from orch.quota import worker_block
+from orch.quota import block_worker, worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
 from orch.workers import WorkerTurn
 from orch.workers.claude_code import ClaudeCodeWorker
-from orch.worktree import git
-from test_pipeline import PipelineEnv, pipeline_env
+from orch.worktree import WorktreeError, create_worktree, git
+from test_pipeline import PipelineEnv, pipeline_env, unstable_command
 
 
 def plan(env: PipelineEnv, *items: dict) -> None:
@@ -45,7 +49,8 @@ class Scenario:
         self.planner = SimpleNamespace(write_spec=Mock(side_effect=self.draft),
                                        review_task=Mock(side_effect=self.review),
                                        apply_review=planner.apply_review)
-        self.integration = SimpleNamespace(create=integration.create, merge_task=Mock(side_effect=self.merge))
+        self.integration = SimpleNamespace(create=integration.create, merge_task=Mock(side_effect=self.merge),
+                                           verify_baseline=integration.verify_baseline)
         self.states: dict[str, str] = {}
         self.verdicts: list[str] = []
         self.launches: list[str] = []
@@ -74,14 +79,17 @@ class Scenario:
             record.update(state="merged", base_branch="main")
         elif state in {"failed", "abandoned"}:
             record.transition(State(state), reason="worker_error")
-        elif state == "audit_violation":
+        elif state == "dependency_change":
+            record.transition(State.FAILED, reason=state)
+        elif state in {"audit_violation", "over_budget"}:
             record.update(state="coding")
-            record.transition(State.AWAITING_REVIEW, reason=state)
+            record.transition(State.AWAITING_REVIEW, reason=state, over_budget=state == "over_budget")
         else:
             record.update(state=state)
         return 10
 
-    def merge(self, config: Config, store: TaskStore, task_id: str, *, by: str) -> integration.IntegrationResult:
+    def merge(self, config: Config, store: TaskStore, task_id: str, *, by: str,
+              reuse: bool = False) -> integration.IntegrationResult:
         record = store.load(task_id)
         assert by == "autopilot" and record.meta["base_branch"] == "dev/m1"
         assert record.events.read({"review"})[-1]["verdict"] == "pass"
@@ -109,6 +117,7 @@ class Scenario:
 
 @pytest.fixture
 def scenario(pipeline_env: PipelineEnv) -> Scenario:
+    pipeline_env.config.planner = replace(pipeline_env.config.planner, executable=sys.executable)
     return Scenario(pipeline_env)
 
 
@@ -132,7 +141,7 @@ def test_dependencies_and_usage(scenario: Scenario) -> None:
     assert state.counters == dict(tasks_submitted=2, tasks_merged=2, failures=0, planner_calls=4)
     assert state.usage == dict(worker_tokens=66, planner_tokens=48, planner_cost_usd=0.5)
     assert [e["step"] for e in s.events.read()] == [
-        "started", "branch_ready", "spec_written", "submitted", "reviewed", "merged",
+        "started", "branch_ready", "baseline", "spec_written", "submitted", "reviewed", "merged",
         "spec_written", "submitted", "reviewed", "merged", "completed",
     ]
     assert all(e["type"] == "autopilot" for e in s.events.read())
@@ -162,13 +171,11 @@ def test_override(scenario: Scenario) -> None:
 
 @pytest.mark.parametrize("state,reason", [
     ("approved", "foreign_state:A"), ("foreign_merge", "foreign_state:A"),
-    ("abandoned", "abandoned:A"), ("failed", "task_failed:A:worker_error"),
-    ("audit_violation", "audit_violation:A"),
 ])
 def test_task_stops(scenario: Scenario, state: str, reason: str) -> None:
     scenario.states["A"] = state
     result = scenario.stopped(reason)
-    assert result.counters["failures"] == (state == "failed")
+    assert not result.parked and result.counters["failures"] == 0
     stopped = scenario.env.store.load("A").events.read({"autopilot"})[-1]
     assert stopped["step"] == "stopped" and stopped["reason"] == reason
     scenario.planner.review_task.assert_not_called()
@@ -181,43 +188,260 @@ def test_existing_over_budget_task(scenario: Scenario) -> None:
     plan(s.env, {"id": record.id})
     record.update(state="coding", base_branch="dev/m1")
     record.transition(State.AWAITING_REVIEW, over_budget=True)
-    result = s.stopped(f"task_over_budget:{record.id}")
-    assert result.counters["planner_calls"] == 0
+    result = s.run()
+    assert result.status == "completed" and not result.parked
+    assert result.counters["planner_calls"] == result.counters["tasks_merged"] == 1
     s.planner.write_spec.assert_not_called()
-    s.planner.review_task.assert_not_called()
-    assert record.events.read({"autopilot"})[-1]["reason"] == result.stop_reason
+    reviewed, = [e for e in record.events.read({"autopilot"}) if e["step"] == "reviewed"]
+    assert reviewed["over_budget"] is True
 
 
-def test_failure_skips_dependent(scenario: Scenario) -> None:
+def independent_plan(s: Scenario) -> None:
+    plan(s.env, {"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C"},
+         {"id": "D", "depends_on": ["B"]})
+
+
+@pytest.mark.parametrize("reason", [
+    "abandoned", "audit_violation", "worker_error", "dependency_change", "review_rounds",
+    "integration_verify_failed", "integration_conflict",
+])
+def test_park_one_task(scenario: Scenario, reason: str) -> None:
     s = scenario
-    plan(s.env, {"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C"})
+    independent_plan(s)
+    if reason == "review_rounds":
+        s.env.config.limits.max_review_rounds = 1
+        s.verdicts = ["changes_requested", "changes_requested"]
+    elif reason.startswith("integration_"):
+        def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+            if task_id == "A":
+                store.load(task_id).transition(State.FAILED, reason=reason)
+                return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False, reason, [])
+            return s.merge(config, store, task_id, **kwargs)
+
+        s.integration.merge_task.side_effect = merge
+    else:
+        s.states["A"] = "failed" if reason == "worker_error" else reason
+    state = s.stopped("parked:A")
+    assert state.parked == {"A": reason}
+    assert state.counters["failures"] == int(reason != "abandoned")
+    assert state.submitted_ids == ["A", "C"] and state.counters["tasks_merged"] == 1
+    assert s.env.store.load("C").state == State.MERGED
+    assert not s.env.store.exists("B") and not s.env.store.exists("D")
+    parked, = [e for e in s.events.read() if e["step"] == "parked"]
+    assert parked["task_id"] == "A" and parked["reason"] == reason
+    if reason == "audit_violation":
+        assert not s.env.store.load("A").events.read({"review"})
+        assert [c.args[2] for c in s.planner.review_task.call_args_list] == ["C"]
+    calls = state.counters["planner_calls"]
+    launches = s.launches.copy()
+    unchanged = s.run(mode="resume")
+    assert unchanged.stop_reason == "parked:A" and unchanged.parked == state.parked
+    assert unchanged.counters["planner_calls"] == calls and s.launches == launches
+    assert unchanged.counters["failures"] == state.counters["failures"]
+    if reason == "review_rounds":
+        s.env.config.limits.max_review_rounds = 2
+        assert s.run(mode="resume").status == "completed"
+        assert s.env.store.load("A").meta["review_rounds"] == 2
+
+
+@pytest.mark.parametrize("action", ["pass", "coding", "awaiting_review"])
+def test_resume_after_human_action(scenario: Scenario, action: str) -> None:
+    s = scenario
+    independent_plan(s)
+    s.states["A"] = "audit_violation" if action == "pass" else "failed"
+    s.stopped("parked:A")
+    if action == "pass":
+        ops.review(s.env.config, s.env.store, "A", verdict="pass", by="cli")
+    else:
+        s.env.store.load("A").update(worktree=str(s.env.root))
+        s.states["A"] = action
+        ops.reopen(s.env.config, s.env.store, "A", by="cli", launch=s.launch)
+
+    def finish(seconds: float) -> None:
+        assert action == "coding"
+        s.env.store.load("A").transition(State.AWAITING_REVIEW)
+
+    resumed = s.run(mode="resume", sleep=finish)
+    assert resumed.status == "completed" and resumed.parked == {}
+    assert resumed.counters["failures"] == 0 and resumed.submitted_ids == ["A", "C", "B", "D"]
+    assert [c.args[2] for c in s.integration.merge_task.call_args_list] == ["C", "A", "B", "D"]
+
+
+@pytest.mark.parametrize("limit,reason", [
+    ("default", "max_failures:B,C,D"), (2, "max_failures:B,C"), (None, "parked:A,B,C,D"),
+])
+def test_failure_limit(scenario: Scenario, limit: int | str | None, reason: str) -> None:
+    s = scenario
+    plan(s.env, *({"id": i} for i in "ABCDE"))
+    if limit != "default":
+        s.env.config.autopilot.max_failures = limit
+    s.states.update(A="abandoned", B="audit_violation", C="failed", D="dependency_change")
+    result = s.stopped(reason)
+    assert result.counters["failures"] == len(result.parked) - 1
+    assert s.launches == list("ABCDE" if limit is None else "ABC" if limit == 2 else "ABCD")
+
+
+def test_human_merge_releases_dependents_before_failure_limit(scenario: Scenario) -> None:
+    s = scenario
+    independent_plan(s)
     s.env.config.autopilot.max_failures = 2
     s.states["A"] = "failed"
-    state = s.stopped("task_failed:A:worker_error")
+
+    def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+        if task_id == "C":
+            # A person finished A while C was being integrated. Both are on
+            # the parked list when the loop next checks the failure cap.
+            store.load("A").update(state="merged", integration_branch="dev/m1")
+            store.load("C").transition(State.FAILED, reason="integration_conflict")
+            return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False,
+                                                 "integration_conflict", [])
+        return s.merge(config, store, task_id, **kwargs)
+
+    s.integration.merge_task.side_effect = merge
+    result = s.stopped("parked:C")
+    assert result.parked == result.failed_ids == {"C": "integration_conflict"}
+    assert result.counters["failures"] == 1
+    assert s.launches == ["A", "C", "B", "D"]
+    assert s.env.store.load("B").state == s.env.store.load("D").state == State.MERGED
+
+
+def test_parked_summary_in_plan_order(scenario: Scenario) -> None:
+    s = scenario
+    plan(s.env, {"id": "C"}, {"id": "A", "start": "2026-01-01", "days": 1})
+    s.states.update(A="failed", C="abandoned")
+    s.stopped("parked:C,A")
     assert s.launches == ["A", "C"]
-    assert state.counters["failures"] == state.counters["tasks_merged"] == 1
 
 
-@pytest.mark.parametrize("rounds,reason", [(2, "completed"), (1, "review_rounds:A")])
-def test_review_cycles(scenario: Scenario, rounds: int, reason: str) -> None:
-    scenario.env.config.limits.max_review_rounds = rounds
-    scenario.verdicts = ["changes_requested", "changes_requested", "pass"]
+def test_unlimited_default_milestone(scenario: Scenario) -> None:
+    plan(scenario.env, *({"id": f"T{i}"} for i in range(21)))
     state = scenario.run()
-    assert state.stop_reason == reason
-    assert state.status == ("completed" if rounds == 2 else "stopped")
-    assert scenario.env.store.load("A").meta["review_rounds"] == rounds
+    assert state.status == "completed" and state.counters["tasks_merged"] == 21
 
 
-@pytest.mark.parametrize("failure", ["integration_verify_failed", "integration_conflict", "integration_error"])
-def test_integration_stops(scenario: Scenario, failure: str) -> None:
-    merge = scenario.integration.merge_task
-    if failure == "integration_error":
-        merge.side_effect = integration.IntegrationError("unregistered branch")
+def test_park_and_external_block(scenario: Scenario) -> None:
+    s = scenario
+    plan(s.env, {"id": "A", "depends_on": ["outside"]}, {"id": "B"}, {"id": "C"})
+    s.states["B"] = "failed"
+    state = s.stopped("blocked:outside")
+    assert state.parked == {"B": "worker_error"} and s.launches == ["B", "C"]
+
+
+def test_review_cycles(scenario: Scenario) -> None:
+    scenario.env.config.limits.max_review_rounds = 2
+    scenario.verdicts = ["changes_requested", "changes_requested", "pass"]
+    assert scenario.run().status == "completed"
+    assert scenario.env.store.load("A").meta["review_rounds"] == 2
+
+
+def test_dependency_change_at_approval(scenario: Scenario) -> None:
+    s = scenario
+    independent_plan(s)
+
+    def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+        if task_id == "A":
+            store.load("A").transition(State.FAILED, reason="dependency_change")
+            raise ops.OpsError("dependency_change", 409)
+        return s.merge(config, store, task_id, **kwargs)
+
+    s.integration.merge_task.side_effect = merge
+    assert s.stopped("parked:A").parked == {"A": "dependency_change"}
+    assert s.launches == ["A", "C"] and s.env.store.load("C").state == State.MERGED
+
+
+def test_integration_stops(scenario: Scenario) -> None:
+    independent_plan(scenario)
+    scenario.integration.merge_task.side_effect = integration.IntegrationError("unregistered branch")
+    scenario.stopped("integration_error:A")
+    assert scenario.events.tail(2)[0]["step"] == "error" and scenario.launches == ["A"]
+
+
+@pytest.mark.parametrize("failure,problem", [
+    ("integration_verify_failed", None), ("integration_verify_failed", "reset"),
+    ("integration_conflict", None), ("integration_conflict", "reset"), ("integration_conflict", "status"),
+])
+def test_real_merge_rollback(scenario: Scenario, failure: str, problem: str | None) -> None:
+    s = scenario
+    independent_plan(s)
+    project = s.env.config.project("demo")
+    entry = integration.create(s.env.config, "demo", "M1", by="autopilot")
+    target = Path(entry.worktree)
+    conflict = failure == "integration_conflict"
+    for task_id in ("A", "C"):
+        record = s.env.store.create(replace(parse_task(s.env.spec), id=task_id), "quick")
+        wt = create_worktree(project.repo, project.worktree_root, task_id, entry.branch)
+        record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
+                      base_commit=wt.base_commit, base_branch=entry.branch)
+        (wt.path / f"{task_id}.txt").write_text(task_id, encoding="utf-8")
+        if conflict and task_id == "A":
+            (wt.path / "answer.txt").write_bytes(b"task change\n")
+        record.events.append("review", verdict="pass")
+    s.integration.merge_task.side_effect = integration.merge_task
+    if conflict:
+        (target / "answer.txt").write_bytes(b"integration change\n")
+        git(["commit", "-am", "other integration work"], target)
     else:
-        merge.side_effect = None
-        merge.return_value = integration.IntegrationResult("A", "dev/m1", "c", None, False, False, failure, [])
-    scenario.stopped(f"{failure}:A")
-    assert scenario.events.tail(2)[0]["step"] == ("error" if failure == "integration_error" else "merge_failed")
+        command = '{python} -c "from pathlib import Path; assert not Path(\'A.txt\').exists()"'
+        project.checks = [CheckSpec("unit", command)]
+    pre = git(["rev-parse", "HEAD"], target).strip()
+    reset_attempted = False
+
+    def checked_git(args: list[str], cwd: Path, *, check: bool = True) -> str:
+        nonlocal reset_attempted
+        if cwd == target:
+            if problem == "reset" and args == ["merge", "--abort"]:
+                # Simulate a failed unchecked abort so the index stays conflicted.
+                assert not check
+                return ""
+            if args[:2] == ["reset", "--merge" if conflict else "--hard"]:
+                reset_attempted = True
+                if problem == "reset":
+                    raise WorktreeError("demo rollback failure")
+            if problem == "status" and reset_attempted and args[0] == "status":
+                raise WorktreeError("demo status failure")
+        return git(args, cwd, check=check)
+
+    with patch.object(worktree, "git", checked_git), patch.object(integration, "git", checked_git):
+        result = s.stopped(f"{failure}:A" if problem else "parked:A")
+    a = s.env.store.load("A")
+    assert reset_attempted and a.state == State.FAILED and Path(a.meta["worktree"]).is_dir()
+    assert a.events.read({"state"})[-1]["rollback_failed"] is bool(problem)
+    if problem:
+        assert not result.parked and s.env.store.load("C").state == State.AWAITING_HUMAN
+        message = a.events.read({"error"})[-1]["message"]
+        assert f"could not roll back {target} to {pre}" in message
+        if problem == "status":
+            assert "demo status failure" in message
+        elif conflict:
+            assert git(["ls-files", "--unmerged"], target)
+    else:
+        assert result.parked == {"A": failure}
+        assert (target / "C.txt").is_file() and not (target / "A.txt").exists()
+        assert not ops._ancestor(project.repo, a.meta["commit"], f"refs/heads/{entry.branch}")
+        assert s.env.store.load("C").state == State.MERGED
+
+
+@pytest.mark.parametrize("pending,legacy", [(False, False), (True, False), (False, True)])
+def test_saved_rollback_failure(scenario: Scenario, pending: bool, legacy: bool) -> None:
+    s = scenario
+    independent_plan(s)
+    state = dead_run(s)
+    record = s.env.store.create(replace(parse_task(s.env.spec), id="A"), "quick")
+    record.update(state="failed", base_branch=state.branch)
+    if legacy:
+        failure = "integration_verify_failed"
+        record.events.append("state", to="failed", reason=failure)
+        record.events.append("error", reason=failure, message="could not roll back demo")
+    else:
+        failure = "integration_conflict"
+        record.events.append("state", to="failed", reason=failure, rollback_failed=True)
+    if pending:
+        state.pending_action = "merged"
+        state.current_task = "A"
+        autopilot._write(s.directory, state)
+    result = s.stopped(f"{failure}:A")
+    assert not result.parked and not s.launches and not result.pending_action
+    assert any(e.get("recovered") for e in s.events.read() if e["step"] == "merge_failed") == pending
 
 
 @pytest.mark.parametrize("job", ["spec", "review"])
@@ -240,6 +464,8 @@ def test_planner_error_usage(scenario: Scenario, job: str) -> None:
 def test_budgets(scenario: Scenario, name: str, limit: float, submitted: int, merged: int) -> None:
     s = scenario
     setattr(s.env.config.autopilot, name, limit)
+    if name == "worker_token_budget":
+        s.states["A"] = "over_budget"
     plan(s.env, {"id": "A"}, {"id": "B"})
     state = s.stopped("budget:" + name)
     assert state.counters["tasks_submitted"] == submitted
@@ -260,7 +486,7 @@ def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: 
         assert s.run(stop_event=stop).stop_reason == "stop_requested"
         # The saved limit still applies after a config edit.
         config.autopilot.planner_cost_budget_usd = None
-    config.workers["agy"] = AntigravityConfig("agy")
+    config.workers["agy"] = AntigravityConfig("agy", sys.executable)
     config.profiles["review"] = Profile("review", "demo", "high", worker)
     config.roles.reviewer = ReviewerConfig("review")
     with pytest.raises(autopilot.AutopilotError, match=reason) as error:
@@ -274,7 +500,7 @@ def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: 
 def test_missing_reported_cost_stops_before_apply(scenario: Scenario) -> None:
     s = scenario
     config = s.env.config
-    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.workers["claude"] = ClaudeCodeConfig("claude", sys.executable, [])
     config.profiles["review"] = Profile("review", "demo", "high", "claude")
     config.roles.reviewer = ReviewerConfig("review")
     config.autopilot.planner_cost_budget_usd = 1.0
@@ -300,7 +526,7 @@ def prepare_review(scenario: Scenario) -> TaskRecord:
 def test_unpriced_retry_keeps_known_cost(scenario: Scenario) -> None:
     record = prepare_review(scenario)
     config = scenario.env.config
-    config.workers["claude"] = ClaudeCodeConfig("claude", "claude", [])
+    config.workers["claude"] = ClaudeCodeConfig("claude", sys.executable, [])
     config.profiles["review"] = Profile("review", "demo", "high", "claude")
     config.roles.reviewer = ReviewerConfig("review")
     config.autopilot.planner_cost_budget_usd = 1.0
@@ -325,6 +551,8 @@ def test_reviewer_quota_resume_and_token_budget(scenario: Scenario) -> None:
     env.config.roles.reviewer = ReviewerConfig("deep")
     env.config.autopilot.planner_token_budget = 103
     env.config.codex.env["FAKE_CODEX_MODE"] = "quota"
+    env.config.codex.env["FAKE_CODEX_QUOTA_MESSAGE"] = "429 try again in 2 hours"
+    env.config.limits.quota_max_wait_h = 1
     state = s.stopped("reviewer_quota:T1")
     assert state.current_task == record.id and not state.pending_planner
     assert env.store.load(record.id).state == State.AWAITING_REVIEW
@@ -363,6 +591,27 @@ def test_stop_between_waits(scenario: Scenario) -> None:
     assert [e["step"] for e in s.events.read()].count("waiting") == 1
     assert s.events.tail(1)[0]["task_left_running"]
     assert s.env.store.load("A").state == State.CODING
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_reuse_until_last_milestone_merge(scenario: Scenario, resume: bool) -> None:
+    s = scenario
+    items: list[dict] = [{"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C", "depends_on": ["B"]}]
+    if resume:
+        plan(s.env, *items[:2])
+
+        def stop_after_first(*args: Any, **kwargs: Any) -> integration.IntegrationResult:
+            result = s.merge(*args, **kwargs)
+            (s.directory / "STOP").touch()
+            return result
+
+        s.integration.merge_task.side_effect = stop_after_first
+        s.stopped("stop_requested")
+        s.integration.merge_task.side_effect = s.merge
+    plan(s.env, *items)
+    result = s.run(mode="resume") if resume else s.run()
+    assert result.status == "completed" and s.launches == ["A", "B", "C"]
+    assert [call.kwargs["reuse"] for call in s.integration.merge_task.call_args_list] == [True, True, False]
 
 
 def test_dead_run_resumes_after_merge(scenario: Scenario) -> None:
@@ -531,3 +780,455 @@ def test_interrupt_running_planner(scenario: Scenario, job: str, signal: str) ->
     assert result.usage["planner_tokens"] == 12 * count
     assert result.usage["planner_cost_usd"] == 0.125 * count
     assert not any(e["step"] == "error" for e in s.events.read())
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_preflight_reports_all_errors_without_starting(scenario: Scenario, resume: bool) -> None:
+    s = scenario
+    env, config = s.env, s.env.config
+    if resume:
+        stop = threading.Event()
+        stop.set()
+        assert s.run(stop_event=stop).stop_reason == "stop_requested"
+        (s.directory / "STOP").touch()
+    before = {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}
+    for name in ("coding", "review", "unused"):
+        config.workers[name] = ClaudeCodeConfig(name, str(env.root / f"missing-{name}"), [])
+        config.profiles[name] = Profile(name, "demo", "high", name)
+    config.routing.default = "coding"
+    config.roles.reviewer = ReviewerConfig("review")
+    config.planner = replace(config.planner, executable=str(env.root / "missing-planner"))
+    config.codex.env["FAKE_CODEX_PREFLIGHT_FAIL"] = "1"
+    config.codex.sandbox_repair_hint = "Repair the demo sandbox"
+    with patch.object(autopilot, "subprocess") as processes, pytest.raises(autopilot.AutopilotError) as problem:
+        autopilot.launch_background(config, "demo", "M1", resume=resume)
+    processes.Popen.assert_not_called()
+    message = str(problem.value)
+    for text in ("workers.coding.executable", "missing-coding", "roles.reviewer.profile",
+                 "workers.review.executable", "missing-review", "workers.codex.wrapper", str(config.codex.wrapper),
+                 "Repair the demo sandbox", "planner.executable", "missing-planner"):
+        assert text in message
+    assert "unused" not in message and not s.launches
+    assert before == {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}
+    assert not (env.store.tasks_dir / "A").exists()
+    assert not integration.list_branches(config)
+    assert not git(["branch", "--list", "dev/m1"], config.project("demo").repo)
+
+
+@pytest.mark.parametrize("header", ["profile: selected", "tags: [demo]"])
+def test_preflight_resolves_spec_and_skips_unused_workers(scenario: Scenario, header: str) -> None:
+    s = scenario
+    config = s.env.config
+    for name in ("unused", "selected"):
+        config.workers[name] = ClaudeCodeConfig(name, str(s.env.root / f"missing-{name}"), [])
+        config.profiles[name] = Profile(name, "demo", "low", name)
+    config.routing.default = "unused"
+    config.routing.rules = [RoutingRule(["demo"], "selected")]
+    config.routing.ladder = []
+    config.planner = replace(config.planner, executable=str(s.env.root / "missing-planner"))
+    config.roles.reviewer = ReviewerConfig("deep")
+    path = planner.spec_path(config, "demo", "A")
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\nid: A\nproject: demo\ntitle: demo\n{header}\n---\n", encoding="utf-8")
+    plan(s.env, {"id": "A"}, {"id": "T1"})
+    done = s.env.store.create(parse_task(s.env.spec), "unused")
+    done.update(state="merged", base_branch="dev/m1")
+    with pytest.raises(autopilot.AutopilotError, match="missing-selected") as problem:
+        s.run()
+    assert "unused" not in str(problem.value) and "missing-planner" not in str(problem.value)
+    config.workers["selected"].executable = sys.executable
+    block_worker(config.server.data_dir, "selected", datetime.now().astimezone() + timedelta(hours=1), "quota", "A")
+    stop = threading.Event()
+    stop.set()
+    assert s.run(stop_event=stop).stop_reason == "stop_requested"
+
+
+def test_planner_needed_for_review_even_with_spec(scenario: Scenario) -> None:
+    config = scenario.env.config
+    path = planner.spec_path(config, "demo", "A")
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nid: A\nproject: demo\ntitle: demo\n---\n", encoding="utf-8")
+    config.planner = replace(config.planner, executable=str(scenario.env.root / "missing-planner"))
+    with pytest.raises(autopilot.AutopilotError, match="planner.executable"):
+        scenario.run()
+    assert not scenario.directory.exists()
+
+
+def test_baseline_and_unchanged_resume(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.prepare = [PrepareSpec('{python} -c "print(123)"', inputs=["answer.txt"])]
+    project.checks = [CheckSpec("unit", '{python} -c "print(456)"', exclusive=True),
+                      CheckSpec("optional", s.env.command, run="requested")]
+    plan(s.env, {"id": "A", "depends_on": ["outside"]})
+    s.stopped("blocked:outside")
+    entry, = integration.list_branches(config)
+    target = Path(entry.worktree)
+    assert prepare.stamp_path(target).is_file()
+    tree = git(["rev-parse", "HEAD^{tree}"], target).strip()
+    record = verified.find(config.server.data_dir, "demo", tree, project.check_list(),
+                           prepare.digest(project.prepare, target))
+    assert record and record.source == "baseline"
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["check"] == "unit" and event["reused_from"] is None
+    assert "456" in Path(event["log"]).read_text(encoding="utf-8")
+    with patch.object(integration.runner, "run_check") as run_check, patch.object(prepare, "run") as install:
+        assert s.run(mode="resume").stop_reason == "blocked:outside"
+        run_check.assert_not_called()
+        install.assert_not_called()
+    reused = s.events.tail(3)[0]
+    assert reused["step"] == "baseline" and reused["ok"] and reused["reused_from"]["ts"] == record.ts
+
+
+def test_baseline_reuses_existing_task(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.checks = [CheckSpec("unit", s.env.command)]
+    tree = git(["rev-parse", "HEAD^{tree}"], project.repo).strip()
+    verified.write(config.server.data_dir, "demo", tree, project.check_list(), prepare.digest([], project.repo),
+                   task="T1", round=2, source="task")
+    with patch.object(integration.runner, "run_check") as run_check:
+        assert s.run().status == "completed"
+        run_check.assert_not_called()
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["reused_from"]["task"] == "T1"
+
+
+@pytest.mark.parametrize("check", ["unit", "prepare"])
+def test_baseline_failure(scenario: Scenario, check: str) -> None:
+    s = scenario
+    project = s.env.config.project("demo")
+    if check == "prepare":
+        project.prepare = [PrepareSpec(s.env.command)]
+    else:
+        project.checks = [CheckSpec(check, s.env.command)]
+    state = s.stopped(f"baseline_failed:{check}")
+    assert state.counters["tasks_submitted"] == 0 and not s.launches
+    s.planner.write_spec.assert_not_called()
+    assert not s.env.store.exists("A")
+    entry, = integration.list_branches(s.env.config)
+    assert git(["rev-parse", "HEAD"], Path(entry.worktree)).strip() == entry.base_commit
+    event = s.events.tail(2)[0]
+    assert event["step"] == "baseline" and not event["ok"] and event["check"] == check
+    assert Path(event["log"]).is_file() and not (s.env.config.server.data_dir / "verified").exists()
+
+
+def test_flaky_baseline_cannot_be_reused(scenario: Scenario) -> None:
+    s = scenario
+    s.env.config.project("demo").checks = [CheckSpec("unit", unstable_command(s.env, 1), retry=1)]
+    assert s.run().status == "completed"
+    event, = [e for e in s.events.read() if e["step"] == "baseline"]
+    assert event["ok"] and event["flaky"] and event["log"].endswith(".retry.log")
+    assert not (s.env.config.server.data_dir / "verified").exists()
+
+
+def test_stop_during_baseline(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.checks = [CheckSpec("unit", s.env.command, retry=1, exclusive=True)]
+    observed = []
+
+    def interrupt(spec: CheckSpec, target: Path, log: Path, *, abort: threading.Event) -> None:
+        assert (config.server.data_dir / "integration" / "demo.dev-m1.lock").exists()
+        assert autopilot.stop(config, "demo") == s.directory
+        observed.append(abort.wait(5))
+        raise RuntimeError("interrupted")
+
+    with patch.object(integration.runner, "run_check", interrupt):
+        s.stopped("stop_requested")
+    assert observed == [True] and not s.launches
+    assert not (config.server.data_dir / "verified").exists()
+    assert not s.events.tail(2)[0]["ok"]
+
+
+def test_unavailable_retries_account_all_attempts(scenario: Scenario) -> None:
+    s = scenario
+    limits = s.env.config.limits
+    limits.unavailable_retries = 2
+    limits.unavailable_backoff_s = [30, 90]
+    busy = planner.PlannerError("overloaded", s.usage, kind="unavailable")
+    s.planner.review_task.side_effect = [busy, busy, planner.PlannerReview("pass", "", "ok", s.usage)]
+    waits = []
+
+    def sleep(seconds: float) -> None:
+        run, = autopilot.list_runs(s.env.config)
+        assert run["waiting"]["attempt"] == len(waits) + 1
+        assert run["waiting"]["reason"] == "unavailable"
+        waits.append(seconds)
+
+    state = s.run(sleep=sleep)
+    assert waits == pytest.approx([30, 90], abs=3)
+    assert state.status == "completed" and state.waiting is None
+    assert state.counters["planner_calls"] == 4
+    assert state.usage["planner_tokens"] == 48 and state.usage["planner_cost_usd"] == 0.5
+    assert [e["attempt"] for e in s.events.read() if e["step"] == "waiting"] == [1, 2]
+
+
+@pytest.mark.parametrize("budget", [12, 100])
+def test_unavailable_stops_at_budget_or_retry_limit(scenario: Scenario, budget: int) -> None:
+    s = scenario
+    s.env.config.autopilot.planner_token_budget = budget
+    s.env.config.limits.unavailable_retries = 1
+    s.env.config.limits.unavailable_backoff_s = [60]
+    s.planner.write_spec.side_effect = planner.PlannerError("busy", s.usage, kind="unavailable")
+    sleep = Mock()
+    state = s.run(sleep=sleep)
+    assert state.stop_reason == ("budget:planner_token_budget" if budget == 12 else "planner_error:A")
+    assert sleep.call_count == (0 if budget == 12 else 1)
+    assert state.usage["planner_tokens"] == 12 * (sleep.call_count + 1)
+    assert not s.launches
+
+
+def test_quota_deadlines_and_cumulative_limit(scenario: Scenario) -> None:
+    s = scenario
+    limits = s.env.config.limits
+    limits.quota_margin_s = 15
+    limits.quota_default_wait_min = 30
+    limits.quota_max_wait_h = 1
+    reset = datetime.now().astimezone() + timedelta(minutes=10)
+    quota = planner.ReviewerQuotaError("quota", s.usage)
+    s.planner.review_task.side_effect = [planner.ReviewerQuotaError("quota", s.usage, reset_at=reset), quota, quota]
+    waits: list[float] = []
+    state = s.run(sleep=waits.append)
+    assert state.stop_reason == "reviewer_quota:A" and state.waiting is None
+    assert waits == pytest.approx([615, 1800], abs=15)
+    assert state.quota_wait_s == pytest.approx(sum(waits), abs=3)
+    assert state.usage["planner_tokens"] == 48
+    first, second = [e for e in s.events.read() if e["step"] == "waiting"]
+    assert first["until"] == (reset + timedelta(seconds=15)).isoformat()
+    assert second["reason"] == "quota" and second["attempt"] == 2
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_continue_quota_wait(scenario: Scenario, automatic: bool) -> None:
+    s = scenario
+    config = s.env.config
+    config.limits.quota_default_wait_min = 30
+    s.planner.review_task.side_effect = [planner.ReviewerQuotaError("quota", s.usage),
+                                         planner.PlannerReview("pass", "", "ok", s.usage)]
+
+    def stop_wait(seconds: float) -> None:
+        assert seconds > 0
+        autopilot.stop(config, "demo")
+
+    stopped = s.run(sleep=stop_wait)
+    assert stopped.stop_reason == "stop_requested" and stopped.waiting
+    assert stopped.waiting["attempt"] == 1 and stopped.quota_wait_s == 1800
+    if automatic:
+        # Restore the running snapshot as if the process had died mid-wait.
+        (s.directory / "STOP").unlink()
+        autopilot._write(s.directory, replace(stopped, status="running", pid=0, stop_reason=None))
+        with patch.object(autopilot, "subprocess") as processes:
+            processes.Popen.return_value.pid = os.getpid()
+            autopilot.restart_dead_runs(config)
+            processes.Popen.assert_called_once()
+
+    def continue_wait(seconds: float) -> None:
+        run, = autopilot.list_runs(config)
+        assert run["waiting"] == stopped.waiting and 0 < seconds <= 1800
+        assert run["restarts"] == int(automatic)
+
+    resumed = s.run(mode="handoff" if automatic else "resume", sleep=continue_wait)
+    assert resumed.status == "completed" and resumed.restarts == 0
+    assert resumed.quota_wait_s == 1800 and resumed.waiting is None
+    assert [e["step"] for e in s.events.read()].count("waiting") == 1
+
+
+def dead_run(s: Scenario) -> autopilot.RunState:
+    directory, state, _ = autopilot._prepare(s.env.config, "demo", "M1", "start")
+    state.pid = 0
+    state.counters["failures"] = 1
+    state.usage["planner_tokens"] = 25
+    autopilot._write(directory, state)
+    return state
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_restart_with_parked_task(scenario: Scenario, pending: bool) -> None:
+    s = scenario
+    s.states["A"] = "failed"
+    stopped = s.stopped("parked:A")
+    independent_plan(s)
+    if pending:
+        # The process died after the integration transaction but before parking.
+        s.env.store.load("A").events.append("state", to="failed", reason="integration_conflict")
+        stopped.pending_action = "merged"
+        stopped.current_task = "A"
+        stopped.parked.clear()
+        stopped.failed_ids.clear()
+        stopped.counters["failures"] = 0
+        stopped.waiting = dict(reason="unavailable", attempt=1, until="2099-01-01T00:00:00Z")
+        stopped.unavailable_attempts = 1
+        s.events.append("autopilot", step="resumed")
+    autopilot._write(s.directory, replace(stopped, status="running", pid=0, stop_reason=None))
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(s.env.config)
+        processes.Popen.assert_called_once()
+    result = s.run(mode="handoff")
+    assert result.stop_reason == "parked:A" and s.launches == ["A", "C"]
+    assert result.parked == {"A": "integration_conflict" if pending else "worker_error"}
+    assert result.counters["failures"] == 1 and result.counters["tasks_merged"] == 1
+    assert not result.waiting and not result.unavailable_attempts
+    steps = [e["step"] for e in s.events.read()]
+    assert steps[steps.index("auto_restarted"):].count("parked") == int(pending)
+
+
+def test_restart_parking_does_not_reset_restart_limit(scenario: Scenario) -> None:
+    s = scenario
+    dead_run(s)
+    s.states["A"] = "failed"
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(s.env.config)
+    result = s.run(mode="handoff")
+    assert result.stop_reason == "parked:A" and result.restarts == 1
+
+
+def test_restart_once_and_manual_resume_legacy(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    state = dead_run(s)
+    data = asdict(state)
+    state.budgets.update(max_tasks=20, max_failures=1)
+    data["budgets"] = state.budgets
+    for key in ("waiting", "restarts", "quota_wait_s", "unavailable_attempts", "parked", "parked_reviews"):
+        del data[key]
+    (s.directory / "state.json").write_text(json.dumps(data), encoding="utf-8")
+    config.autopilot.planner_token_budget = 100
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = 0
+        autopilot.restart_dead_runs(config)
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+        run, = autopilot.list_runs(config)
+        assert run["dead"] and run["restart_status"] == "limit" and run["restarts"] == 1
+        assert run["budgets"] == state.budgets and "auto_restart" not in state.budgets
+        assert run["usage"] == state.usage and run["counters"] == state.counters
+        assert run["started"] == state.started and run["milestone"] == "M1"
+        assert s.events.tail(1)[0]["step"] == "auto_restarted"
+        _, resumed = autopilot.launch_background(config, "demo", "M1", resume=True)
+        assert resumed.restarts == 0 and resumed.parked == {} and resumed.budgets == state.budgets
+
+
+def test_restart_again_after_merge(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+    completed = s.run(mode="handoff")
+    assert completed.status == "completed" and completed.counters["tasks_merged"] == 1
+    assert completed.restarts == 0
+    autopilot._write(s.directory, replace(completed, status="running", pid=0, stop_reason=None))
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+
+
+def test_restart_exclusions(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    state = dead_run(s)
+    with patch.object(autopilot, "launch_background") as launch:
+        for status in ("stopping", "stopped", "completed"):
+            autopilot._write(s.directory, replace(state, status=status))
+            autopilot.restart_dead_runs(config)
+        pid = os.getpid()
+        autopilot._write(s.directory, replace(state, pid=pid, pid_created=autopilot.process_created(pid)))
+        autopilot.restart_dead_runs(config)
+        autopilot._write(s.directory, state)
+        (s.directory / "STOP").touch()
+        autopilot.restart_dead_runs(config)
+        (s.directory / "STOP").unlink()
+        config.autopilot.auto_restart = 0
+        autopilot.restart_dead_runs(config)
+        launch.assert_not_called()
+
+
+def test_restart_concurrent_servers(scenario: Scenario) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    config.autopilot.auto_restart = 2
+    ready = threading.Barrier(2)
+
+    def scan() -> None:
+        ready.wait(timeout=5)
+        autopilot.restart_dead_runs(config)
+
+    with patch.object(autopilot, "subprocess") as processes, ThreadPoolExecutor(max_workers=2) as pool:
+        processes.Popen.return_value.pid = os.getpid()
+        futures = [pool.submit(scan) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=15)
+        processes.Popen.assert_called_once()
+    assert autopilot.list_runs(config)[0]["restarts"] == 1
+
+
+@pytest.mark.parametrize("failure", ["preflight", "launch"])
+def test_restart_failure_consumes_attempt(scenario: Scenario, failure: str) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    with patch.object(autopilot, "_preflight") as preflight, patch.object(autopilot, "subprocess") as processes:
+        if failure == "preflight":
+            preflight.side_effect = autopilot.AutopilotError("demo preflight failed")
+        else:
+            processes.Popen.side_effect = OSError("demo launch failed")
+        autopilot.restart_dead_runs(config)
+        autopilot.restart_dead_runs(config)
+        preflight.assert_called_once()
+        assert processes.Popen.call_count == int(failure == "launch")
+    event, = s.events.read()
+    assert event["step"] == "auto_restart_failed" and f"demo {failure} failed" in event["message"]
+    run, = autopilot.list_runs(config, explain_stops=True)
+    assert run["dead"] and run["restarts"] == 1
+    assert "limit" in run["explanation"]["summary"]
+
+
+def test_dead_run_restart_status(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    dead_run(s)
+    assert autopilot.list_runs(config)[0]["restart_status"] == "no_server"
+    with patch.object(autopilot, "read_state", return_value=SimpleNamespace(schedule_interval=5, pid=os.getpid())):
+        run, = autopilot.list_runs(config, explain_stops=True)
+        assert run["restart_status"] == "pending" and "server will restart" in run["explanation"]["summary"]
+        with autopilot._ownership(config, "demo"):
+            assert autopilot.list_runs(config)[0]["restart_status"] == "restarting"
+        (s.directory / "STOP").touch()
+        assert autopilot.list_runs(config)[0]["restart_status"] == "stop_requested"
+
+
+def test_stop_arrives_during_restart_preflight(scenario: Scenario) -> None:
+    s = scenario
+    dead_run(s)
+    with patch.object(autopilot, "_preflight", side_effect=lambda *_: (s.directory / "STOP").touch()), \
+            patch.object(autopilot, "subprocess") as processes:
+        autopilot.restart_dead_runs(s.env.config)
+        processes.Popen.assert_not_called()
+    assert (s.directory / "STOP").exists()
+    assert s.events.tail(1)[0]["step"] == "auto_restart_failed"
+
+
+def test_resume_does_not_reset_backoff_attempts(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    config.limits.unavailable_retries = 1
+    config.limits.unavailable_backoff_s = [300]
+    s.planner.write_spec.side_effect = planner.PlannerError("busy", s.usage, kind="unavailable")
+    stop = threading.Event()
+    stopped = s.run(sleep=lambda _: stop.set(), stop_event=stop)
+    assert stopped.stop_reason == "stop_requested" and stopped.waiting is not None
+    assert stopped.waiting["attempt"] == 1
+    sleep = Mock()
+    result = s.run(sleep=sleep, mode="resume")
+    assert result.stop_reason == "planner_error:A" and result.waiting is None
+    assert result.counters["planner_calls"] == 2 and result.usage["planner_tokens"] == 24
+    assert sleep.call_count == 1 and 0 < sleep.call_args.args[0] <= 300
+    assert [e["step"] for e in s.events.read()].count("waiting") == 1

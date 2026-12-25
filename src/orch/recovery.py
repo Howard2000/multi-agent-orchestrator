@@ -77,7 +77,10 @@ def detect_manual_merges(config: Config, store: TaskStore) -> None:
 
 
 def _driver_gone(record: TaskRecord, ignore_pid: int | None) -> bool:
-    return (record.state in scheduler.RUNNING_STATES
+    preparing_rework = record.state == State.CHANGES_REQUESTED and any(
+        child.get("role") == "prepare" for child in record.meta.get("children", [])
+    )
+    return ((record.state in scheduler.RUNNING_STATES or preparing_rework)
             and not (record.dir / "driver.launch").exists()
             and not scheduler.driver_alive(record, ignore_pid=ignore_pid))
 
@@ -99,6 +102,12 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
             continue
         record.events.append("error", reason="driver_died", pid=record.meta.get("pid"),
                              state=record.state.value, killed=killed)
+        if record.state == State.CHANGES_REQUESTED:
+            # Leave the review request runnable. A verification-only reopen
+            # would skip the worker turn that has yet to address the comments.
+            record.update(pid=None, pid_created=None, children=[], foreground_command=None)
+            changed.append(record.id)
+            continue
         record.transition(State.FAILED, reason="driver_died")
         record.update(pid=None, pid_created=None, children=[], foreground_command=None)
         attempts = record.meta.get("driver_recoveries", 0)

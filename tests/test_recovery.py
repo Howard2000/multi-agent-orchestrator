@@ -343,3 +343,24 @@ def test_tracking_each_command(pipeline_env: PipelineEnv, monkeypatch: pytest.Mo
     assert record.state == State.AWAITING_REVIEW
     assert updates == ["sandbox_preflight", None, "worker", None, "build", None,
                        "first", None, "second", None]
+
+
+def test_reconcile_orphaned_rework_prepare(config: Config, store: TaskStore, dead_driver: TaskRecord,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    record = dead_driver
+    record.transition(State.AWAITING_REVIEW)
+    record.transition(State.CHANGES_REQUESTED)
+    kill = Mock(return_value=True)
+    monkeypatch.setattr(proc, "kill_tree", kill)
+    assert reconcile(config, store) == []
+    record.update(children=[{"role": "prepare", "pid": 123, "created": 4.5}])
+    monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: True)
+    assert reconcile(config, store) == []
+    kill.assert_not_called()
+    monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: False)
+    assert reconcile(config, store) == [record.id]
+    kill.assert_called_once_with(123, created=4.5)
+    recovered = store.load(record.id)
+    assert recovered.state == State.CHANGES_REQUESTED
+    assert recovered.meta["pid"] is None and not recovered.meta["children"]
+    assert reconcile(config, store) == []

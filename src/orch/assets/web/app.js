@@ -390,7 +390,7 @@ function summary(event) {
     case "agent_turn": return `${event.profile || ""} ${event.model || ""} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
     case "check": {
       const count = event.error_count ?? event.issues?.length ?? 0;
-      const result = checkFailed(event) ? "失败" : "通过";
+      const result = checkFailed(event) ? "失败" : event.flaky ? "passed (flaky)" : "通过";
       return `${event.name || "检查"} · ${result} · ${duration(event.duration_s)}` + (count > 0 ? ` · ${count} 个错误` : "");
     }
     case "review": return `${event.by || ""} · ${event.verdict || ""} · 意见 ${plain(event.comments)}`;
@@ -528,7 +528,7 @@ function renderTimeline(ctx) {
       const from = x(timestamp(event.ts) - Math.max(0, Number(event.duration_s) || 0) * 1000);
       const bad = event.type === "check" && checkFailed(event);
       node = svg("rect", {x: from, y, width: Math.max(2, to - from), height: 19, rx: 2,
-        fill: bad ? "var(--red)" : lane === 1 ? "var(--blue)" : "var(--green)"});
+        fill: bad ? "var(--red)" : lane === 1 ? "var(--blue)" : event.flaky ? "var(--amber)" : "var(--green)"});
     } else {
       node = svg("path", {d: `M ${to} ${y} l 6 9 l -6 9 l -6 -9 Z`, fill: lane === 4 ? "var(--red)" : "var(--purple)"});
     }
@@ -536,7 +536,7 @@ function renderTimeline(ctx) {
   });
   ctx.timelineBody.append(chart);
   legend(ctx.timelineBody, [["运行 / Worker", "var(--blue)"], ["合并 / 成功", "var(--green)"],
-    ["等待", "var(--amber)"], ["失败 / 异常", "var(--red)"], ["审查", "var(--purple)"], ["其他状态", "var(--grey)"]]);
+    ["等待 / 重试通过", "var(--amber)"], ["失败 / 异常", "var(--red)"], ["审查", "var(--purple)"], ["其他状态", "var(--grey)"]]);
 }
 
 // Live driver table. Keep the user's expanded child-process groups on polling.

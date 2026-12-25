@@ -78,7 +78,7 @@ pre { margin: 10px 0; max-height: 480px; overflow: auto; white-space: pre-wrap; 
 .event-log li { padding: 5px 2px; border-bottom: 1px solid var(--border); white-space: pre-wrap; overflow-wrap: anywhere; }
 .file-list { padding-left: 20px; }
 .file-list button { border: 0; padding: 3px; color: var(--blue); overflow-wrap: anywhere; text-align: left; }
-.timeline { width: 100%; display: block; height: 280px; }
+.timeline { width: 100%; display: block; height: 248px; }
 svg text { fill: var(--text); font: 11px system-ui, sans-serif; }
 svg .grid { stroke: var(--border); stroke-width: 1; }
 svg .week { stroke: var(--muted); }

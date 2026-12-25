@@ -1,9 +1,10 @@
 """Load and validate orchestrator configuration."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 from typing import Any, NoReturn
 
@@ -153,6 +154,8 @@ class PlannerConfig:
     max_diff_kb: int = 200
     instructions: Path | None = None
     env: dict[str, str] = field(default_factory=dict)
+    quota_patterns: list[str] = field(default_factory=list)
+    unavailable_patterns: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -168,12 +171,13 @@ class RolesConfig:
 
 @dataclass
 class AutopilotConfig:
-    max_tasks: int = 20
+    max_tasks: int | None = None
     worker_token_budget: int = 3_000_000
     planner_token_budget: int = 2_000_000
     planner_cost_budget_usd: float | None = None
-    max_failures: int = 1
+    max_failures: int | None = 3
     poll_interval_s: int = 10
+    auto_restart: int = 1
 
 
 @dataclass
@@ -195,9 +199,9 @@ class Limits:
     max_parallel_workers: int = 2
     max_fix_rounds: int = 4
     max_review_rounds: int = 3
-    turn_timeout_min: int = 30
-    task_timeout_min: int = 180
-    token_budget_per_task: int = 400000
+    turn_timeout_min: int = 120
+    task_timeout_min: int | None = None
+    token_budget_per_task: int | None = None
     auto_recover_driver: int = 1
     unavailable_retries: int = 2
     unavailable_backoff_s: list[int] = field(default_factory=lambda: [60, 300])
@@ -232,6 +236,14 @@ class BuildSpec:
 
 
 @dataclass
+class PrepareSpec:
+    cmd: str
+    cwd: str = "."
+    timeout_sec: int = 600
+    inputs: list[str] = field(default_factory=list)
+
+
+@dataclass
 class CheckSpec:
     name: str
     cmd: str
@@ -243,6 +255,8 @@ class CheckSpec:
     timeout_is_pass: bool = False
     pass_if: PassIf = field(default_factory=PassIf)
     exclusive: bool = False
+    run: str = "always"
+    retry: int = 0
 
     @classmethod
     def from_build(cls, build: BuildSpec) -> "CheckSpec":
@@ -267,7 +281,7 @@ class Project:
     isolation: str = "worktree"
     sandbox: str = "workspace-write"
     forbidden_paths: list[str] = field(default_factory=list)
-    max_changed_files: int = 15
+    max_changed_files: int = 50
     standing_rules: Path | None = None
     build: BuildSpec | None = None
     tests: list[TestSpec] = field(default_factory=list)
@@ -286,6 +300,7 @@ class Project:
     protected_branches: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_BRANCHES))
     integration_prefix: str = "dev/"
     checks: list[CheckSpec] | None = None
+    prepare: list[PrepareSpec] = field(default_factory=list)
 
     def check_list(self) -> list[CheckSpec]:
         if self.checks is not None:
@@ -293,6 +308,11 @@ class Project:
         checks = [CheckSpec.from_build(self.build)] if self.build is not None else []
         checks.extend(CheckSpec.from_test(test, exclusive=self.exclusive_tests) for test in self.tests)
         return checks
+
+    def checks_for(self, requested: Iterable[str] = ()) -> list[CheckSpec]:
+        """Select checks in project order, including only requested opt-ins."""
+        names = set(requested)
+        return [check for check in self.check_list() if check.run == "always" or check.name in names]
 
     def supports_sandbox_validation(self, capabilities: dict[str, object]) -> bool:
         if self.checks is not None:
@@ -487,6 +507,26 @@ def _check_pattern(item: _Reader, parser: str) -> str | None:
     return pattern
 
 
+def _prepare(project: _Reader) -> list[PrepareSpec]:
+    if project.data.get("prepare", []) is None:
+        project.fail("prepare", "must be a list")
+    entries = []
+    for index, value in enumerate(project.items("prepare")):
+        item = _Reader(value, project.source, f"{project.prefix}.prepare[{index}]")
+        item.reject_unknown(set(PrepareSpec.__dataclass_fields__))
+        if item.data.get("inputs", []) is None:
+            item.fail("inputs", "must be a list")
+        inputs = item.strings("inputs")
+        for name in inputs:
+            path = PureWindowsPath(name)
+            if (not name.strip() or not path.parts or path.anchor or ".." in path.parts
+                    or any(char in name for char in "*?[]:\x00") or name.endswith(("/", "\\"))):
+                item.fail("inputs", f"expected a literal repository-relative file path, got {name!r}")
+        entries.append(PrepareSpec(item.string("cmd"), item.string("cwd", PrepareSpec.cwd),
+                                   item.integer("timeout_sec", PrepareSpec.timeout_sec), inputs))
+    return entries
+
+
 def _checks(project: _Reader) -> list[CheckSpec] | None:
     if "checks" not in project.data:
         return None
@@ -507,6 +547,9 @@ def _checks(project: _Reader) -> list[CheckSpec] | None:
             item.fail("name", f"duplicates check {name!r}")
         names.add(name)
         parser = item.choice("parser", PARSERS, CheckSpec.parser)
+        retry = item.data.get("retry", CheckSpec.retry)
+        if type(retry) is not int or retry not in (0, 1):
+            item.fail("retry", "must be 0 or 1")
         checks.append(CheckSpec(
             name=name, cmd=item.string("cmd"), cwd=item.string("cwd", CheckSpec.cwd),
             timeout_sec=item.integer("timeout_sec", CheckSpec.timeout_sec),
@@ -514,6 +557,7 @@ def _checks(project: _Reader) -> list[CheckSpec] | None:
             warning_baseline=(item.string("warning_baseline") if item.data.get("warning_baseline") is not None else None),
             timeout_is_pass=item.boolean("timeout_is_pass", CheckSpec.timeout_is_pass),
             pass_if=_pass_if(item), exclusive=item.boolean("exclusive", CheckSpec.exclusive),
+            run=item.choice("run", ("always", "requested"), CheckSpec.run), retry=retry,
         ))
     return checks
 
@@ -554,14 +598,19 @@ def parse_config(data: dict, source: Path) -> Config:
     if cost is not None and (type(cost) not in (int, float) or cost <= 0
                              or (isinstance(cost, float) and not math.isfinite(cost))):
         auto.fail("planner_cost_budget_usd", "must be a positive number or null")
-    autopilot = AutopilotConfig(planner_cost_budget_usd=cost, **{
-        key: auto.integer(key, default) for key, default in vars(auto_defaults).items()
-        if key != "planner_cost_budget_usd"
-    })
+    auto_values: dict[str, Any] = {"planner_cost_budget_usd": cost}
+    for key, default in vars(auto_defaults).items():
+        if key == "planner_cost_budget_usd":
+            continue
+        if key in {"max_tasks", "max_failures"} and auto.data.get(key, default) is None:
+            auto_values[key] = None
+        else:
+            auto_values[key] = auto.integer(key, default, allow_zero=key == "auto_restart")
+    autopilot = AutopilotConfig(**auto_values)
     planner_reader = root.section("planner")
     defaults = PlannerConfig()
     planner_reader.reject_unknown(set(vars(defaults)))
-    for key in ("common_args", "allowed_tools"):
+    for key in ("common_args", "allowed_tools", "quota_patterns", "unavailable_patterns"):
         if key in planner_reader.data and not isinstance(planner_reader.data[key], list):
             planner_reader.fail(key, "must be a list")
     if "env" in planner_reader.data and not isinstance(planner_reader.data["env"], dict):
@@ -585,6 +634,8 @@ def parse_config(data: dict, source: Path) -> Config:
         instructions=(planner_reader.path("instructions")
                       if planner_reader.data.get("instructions") is not None else None),
         env=planner_reader.environment("env"),
+        quota_patterns=planner_reader.regexes("quota_patterns", ()),
+        unavailable_patterns=planner_reader.regexes("unavailable_patterns", ()),
     )
     w = root.section("workers")
     if "codex" in data and "codex" in w.data:
@@ -672,7 +723,10 @@ def parse_config(data: dict, source: Path) -> Config:
         worker = item.string("worker", "codex")
         if worker not in workers:
             item.fail("worker", f"references unknown worker {worker!r}")
-        profiles[name] = Profile(name, item.string("model"), item.choice("effort", EFFORTS), worker)
+        effort = item.string("effort")
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", effort):
+            item.fail("effort", "must match [a-z][a-z0-9_-]*")
+        profiles[name] = Profile(name, item.string("model"), effort, worker)
 
     roles_reader = root.section("roles")
     roles_reader.reject_unknown({"reviewer"})
@@ -713,7 +767,8 @@ def parse_config(data: dict, source: Path) -> Config:
     limits = Limits(
         **{key: lim.integer(key, value,
                             allow_zero=key in {"auto_recover_driver", "unavailable_retries", "quota_margin_s"})
-           for key, value in limit_defaults.items() if key != backoff_key},
+           for key, value in limit_defaults.items()
+           if key != backoff_key and (value is not None or lim.data.get(key) is not None)},
         unavailable_backoff_s=list(backoff),
     )
 
@@ -724,7 +779,7 @@ def parse_config(data: dict, source: Path) -> Config:
             project_entries.fail("", "names must be nonempty strings")
         item = project_entries.section(name)
         item.reject_unknown({"repo", "base_branch", "worktree_root", "isolation", "sandbox",
-                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests", "checks",
+                             "forbidden_paths", "max_changed_files", "standing_rules", "build", "tests", "checks", "prepare",
                              "worker_temp", "validation", "artifact_paths", "planning_dir",
                              "max_parallel_tasks", "exclusive_tests", "branch_name", "merge_method",
                              "delete_branch_after_merge", "protected_branches", "integration_prefix"})
@@ -755,7 +810,7 @@ def parse_config(data: dict, source: Path) -> Config:
             name, item.path("repo"), item.string("base_branch"), item.path("worktree_root"),
             item.choice("isolation", ("worktree", "in-place"), "worktree"),
             item.choice("sandbox", SANDBOXES, "workspace-write"), item.strings("forbidden_paths"),
-            item.integer("max_changed_files", 15),
+            item.integer("max_changed_files", Project.max_changed_files),
             item.path("standing_rules") if item.data.get("standing_rules") is not None else None,
             build, tests, item.choice("worker_temp", ("worktree", "inherit"), "worktree"),
             item.choice("validation", ("orchestrator", "agent+verify", "auto"), "auto"),
@@ -766,9 +821,11 @@ def parse_config(data: dict, source: Path) -> Config:
             item.string("branch_name", DEFAULT_BRANCH_NAME),
             item.choice("merge_method", MERGE_METHODS, "merge-commit"),
             item.boolean("delete_branch_after_merge", False),
-            protected, prefix, checks=checks,
+            protected, prefix, checks=checks, prepare=_prepare(item),
         )
         project = projects[name]
+        if project.prepare and project.isolation != "worktree":
+            item.fail("prepare", "requires isolation: worktree")
         if re.search(r"[{}]", re.sub(r"\{(?:id|project|base)\}", "", project.branch_name)):
             item.fail("branch_name", "supports only {id}, {project}, and {base} placeholders")
         branch = project.task_branch("T-0001", project.base_branch)

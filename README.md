@@ -96,6 +96,8 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
    ```
 4. **Approve and merge (human only)** — `orch approve T-0007 --merge`, or press `a` in the TUI. Approving without merging leaves the task `approved`; merge later with `orch merge` (`m` in the TUI) or by hand — orch detects manual merges.
 
+For local dependencies, add `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
+
 ### Let Claude Code or Antigravity drive
 
 ```powershell
@@ -122,13 +124,21 @@ Use `orch server restart` or **Restart server** in the Windows tray to restart w
 
 Install the Windows tray and notifications with `uv sync --extra app`, then choose **Open TUI** from the server's tray icon. If a TUI for this config is already open, the tray brings its window to the front instead of opening another one.
 
-When a Codex or Antigravity worker runs out of quota, affected tasks pause until the window resets, then reuse their existing session.
+When a worker runs out of quota, affected tasks pause until the window resets and reuse the existing session if available.
 
 ## Autopilot
 
 Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and, by default, review changes. It then merges and verifies reviewed tasks on the milestone's integration branch.
 
+If a task needs attention, Autopilot parks it and continues with independent tasks. Its dependents wait until it merges. Run `orch autopilot status` to see the parked tasks, reasons and suggested commands. After addressing them, use `orch autopilot resume cpp-app --goal demo` when the run has stopped. Manual resume rechecks each task. An automatic restart keeps the parked list.
+
+New runs stop after three parked tasks by default, excluding abandoned tasks. Set `autopilot.max_failures` to `null` to disable this limit. `autopilot.max_tasks` defaults to `null` for the entire milestone. Tasks that pass checks over their own token budget still get reviewed. Run budgets still apply and stay unchanged on resume.
+
 Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
+
+If the planner or reviewer is temporarily unavailable, Autopilot retries twice by default, after 60 and 300 seconds. For quota errors it waits until the reset plus a minute, or 30 minutes if the reset is unknown. Quota waits total at most 24 hours per run by default. Failed calls count toward the budget. Check `orch autopilot status` for the reason and retry time. Direct `orch planner spec` and `orch planner review` commands report the error immediately.
+
+Keep `orch server` running with scheduling enabled to recover from a process exit. By default the server tries once between task merges. A failed preflight counts as an attempt. A merge or manual resume resets the count. Set `autopilot.auto_restart` to `0` to disable recovery. The server leaves stopping and stopped runs alone.
 
 1. Start with a small milestone. With Claude Code available and `demo` defined as a one-task milestone in `plans/cpp-app.yaml` (relative to the project's planning directory), add low budgets to `my-orch.yaml` and start the run.
 
@@ -164,6 +174,14 @@ Automatic merges go only into the registered integration branch (`dev/demo` by d
 
 - `orch.yaml`: workers, model **profiles** (tasks name a profile, not a model), **routing** by tag with an escalation ladder, limits (parallelism, timeouts, token budget, recovery) and projects. Keep real project configs in a private planning repository and point to them with `--config` or `ORCH_CONFIG`.
 - Data: `~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}` — files are the database.
+
+### Task limits
+
+By default, each worker turn can run for 120 minutes. Set `limits.task_timeout_min` and `limits.token_budget_per_task` to positive integers to limit a task cycle, or leave either at `null` for no limit. Quota waits and time waiting for the project's test lock are excluded from the task timeout. Fix rounds and milestone budgets still apply.
+
+The audit flags changes above `projects.<name>.max_changed_files` (default 50). Use `files_hint` to point the worker to likely files. The review pack highlights changes outside those paths and files with changed line endings. Only headless reviews are subject to `limits.max_review_rounds`. People can always request another change with `orch review`.
+
+A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
 
 ## How this project is built
 

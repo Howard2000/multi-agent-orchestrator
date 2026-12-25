@@ -1,13 +1,14 @@
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import ast
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
 import pytest
 
-from orch import autopilot, integration, ops, pipeline
+from orch import autopilot, integration, ops, pipeline, prepare, verified
 from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
@@ -16,9 +17,9 @@ from orch.runner import CheckResult
 from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
-from orch.worktree import Worktree, create_worktree, git
+from orch.worktree import Worktree, commit_tree, create_worktree, git
 from test_autopilot import plan
-from test_pipeline import PipelineEnv, pipeline_env
+from test_pipeline import PipelineEnv, configure_install, pipeline_env, unstable_command
 
 
 def tip(directory: Path, ref: str = "HEAD") -> str:
@@ -200,9 +201,98 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
         "planner", "integration", registered.branch, method)
     assert (merged["commit"], merged["merge_commit"], merged["verified"]) == (
         result.commit, result.merge_commit, True)
-    assert integration.get(env.config, "demo", registered.branch).merges == [
-        dict(task=record.id, commit=result.commit, merge_commit=result.merge_commit, verified=True, ts=merged["ts"])
+    entry = integration.get(env.config, "demo", registered.branch)
+    assert entry and entry.merges == [
+        dict(task=record.id, commit=result.commit, merge_commit=result.merge_commit, verified=True,
+             ts=merged["ts"], reused_from=None)
     ]
+    prior = verified.find(env.config.server.data_dir, project.name, tip(target, "HEAD^{tree}"),
+                          project.check_list(), prepare.digest(project.prepare, target))
+    assert prior and prior.source == "integration" and prior.task == record.id
+
+
+@pytest.mark.parametrize("method", ["merge-commit", "squash", "rebase"])
+def test_reuse_task_verification(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                 method: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    configure_install(env, "protected.txt")
+    project = env.config.project("demo")
+    project.merge_method = method
+    spec = env.spec.read_text(encoding="utf-8")
+    env.spec.write_text(spec.replace("id: T1", f"id: T1\nbase_branch: {registered.branch}"), encoding="utf-8")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    record.update(state="awaiting_human")
+    record.events.append("review", verdict="pass")
+    path, = (env.config.server.data_dir / "verified/demo").glob("*.json")
+    original = json.loads(path.read_text(encoding="utf-8"))
+    origin = dict(task=record.id, round=record.round, ts=original["ts"])
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("verification was already completed")
+
+    monkeypatch.setattr(integration.runner, "run_check", unexpected)
+    monkeypatch.setattr(prepare, "run", unexpected)
+    result = integration.merge_task(env.config, env.store, record.id, reuse=True)
+    assert result.ok and result.verified and result.reused_from == origin and not result.logs
+    assert env.store.load(record.id).state == State.MERGED
+    event, = record.events.read({"merge"})
+    assert event["verified"] and event["reused_from"] == origin
+    entry = integration.get(env.config, "demo", registered.branch)
+    assert entry is not None
+    merge, = entry.merges
+    assert merge["verified"] and merge["reused_from"] == origin
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize("reason", ["content", "checks", "prepare", "expired", "manual", "flaky"])
+def test_verification_miss(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                           ready: tuple[TaskRecord, Worktree], reason: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("lint", env.command)]
+    if reason == "prepare":
+        configure_install(env, "protected.txt")
+    tree = commit_tree(wt, exclude=set(), exclude_globs=[])
+    verified.write(env.config.server.data_dir, project.name, tree, project.check_list(),
+                   prepare.digest(project.prepare, wt.path), task=record.id, round=1, source="task")
+    target = Path(registered.worktree)
+    if reason == "content":
+        path = target / "protected.txt"
+        path.write_bytes(path.read_bytes().replace(b"original", b"Original"))
+        git(["commit", "-am", "one byte"], target)
+    elif reason == "checks":
+        project.checks[0] = replace(project.checks[0], exclusive=True)
+    elif reason == "prepare":
+        project.prepare[0].cmd += " extra"
+    elif reason == "flaky":
+        record.update(round=1)
+        record.events.append("check", round=1, name="unit", ok=True, flaky=True, attempts=2)
+    elif reason == "expired":
+        path, = (env.config.server.data_dir / "verified/demo").glob("*.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["ts"] = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        path.write_text(json.dumps(data), encoding="utf-8")
+    result = integration.merge_task(env.config, env.store, record.id, reuse=reason != "manual")
+    assert result.ok and result.verified and result.reused_from is None
+    if reason == "prepare":
+        assert [Path(log).name for log in result.logs] == ["verify.prepare.log", "verify.installed.log"]
+    else:
+        assert len(result.logs) == 1 and "sample warning" in Path(result.logs[0]).read_text(encoding="utf-8")
+    assert record.events.read({"merge"})[-1]["reused_from"] is None
+
+
+def test_untracked_integration_output_is_not_recorded(pipeline_env: PipelineEnv,
+                                                       ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, _ = ready
+    env.config.project("demo").checks = [
+        CheckSpec("output", '''{python} -c "from pathlib import Path; Path('out.txt').touch()"''')
+    ]
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert result.ok and result.verified
+    assert not (env.config.server.data_dir / "verified").exists()
 
 
 def test_skip_verification(pipeline_env: PipelineEnv, registered: IntegrationBranch,
@@ -234,6 +324,33 @@ def test_refused_before_approval(pipeline_env: PipelineEnv, registered: Integrat
     assert env.store.load(record.id).meta == record.meta
     assert tip(wt.path) == tip(Path(registered.worktree)) == registered.base_commit
     assert not record.events.read({"human", "merge"})
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_integration_retry(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                           ready: tuple[TaskRecord, Worktree], failures: int) -> None:
+    env = pipeline_env
+    record, _ = ready
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("balance", env.command, run="requested"),
+                      CheckSpec("unit", unstable_command(env, failures), retry=1, exclusive=True)]
+    target = Path(registered.worktree)
+    pre = tip(target)
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert [Path(path).name for path in result.logs] == ["verify.unit.log", "verify.unit.retry.log"]
+    event, = record.events.read({"check"})
+    assert event["source"] == "integration" and event["attempts"] == 2
+    assert event["log_path"] == result.logs[1] and event["first_failure"]["log_path"] == result.logs[0]
+    assert not (env.config.server.data_dir / "verified").exists()
+    if failures == 1:
+        assert result.ok and result.verified and tip(target) == result.merge_commit != pre
+        assert event["ok"] and event["flaky"]
+        assert "Integration check unit: passed (flaky)" in pipeline.build_report(env.store.load(record.id))
+    else:
+        assert result.failure == "integration_verify_failed" and tip(target) == pre
+        assert not event["ok"] and event["exit"] == 2 and "flaky" not in event
+        error = record.events.read({"error"})[-1]
+        assert "failed twice" in error["message"] and error["log"] == result.logs[1]
 
 
 @pytest.mark.parametrize("step", ["build", "unit", "lint"])
@@ -320,7 +437,8 @@ def test_reopen_and_merge_again(pipeline_env: PipelineEnv, registered: Integrati
     audits = [event for event in record.events.read({"audit"}) if "violations" in event]
     assert audits[0]["changed"] == ["answer.txt", "new.bin", "old.txt"]
     assert all(not event["violations"] for event in audits)
-    checks = record.events.read({"check"})
+    integration_check, *checks = record.events.read({"check"})
+    assert integration_check["source"] == "integration" and not integration_check["ok"]
     assert [(event["name"], event["ok"]) for event in checks] == (
         [("build", False), ("build", True)] if needs_fix else [("build", True)])
     turns = record.events.read({"agent_turn"})
@@ -482,10 +600,10 @@ def test_verify_exclusive_groups(pipeline_env: PipelineEnv, monkeypatch: pytest.
             calls.append("lock")
         return original_enter(lock)
 
-    def run_check(check: CheckSpec, target: Path, log: Path) -> CheckResult:
+    def run_check(check: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
         assert path.exists() == check.exclusive
         calls.append(check.name)
-        return original_check(check, target, log)
+        return original_check(check, target, log, abort=abort)
 
     monkeypatch.setattr(FileLock, "__enter__", enter)
     monkeypatch.setattr(integration.runner, "run_check", run_check)
@@ -521,12 +639,12 @@ def test_rollback_rechecks_checkout(pipeline_env: PipelineEnv, registered: Integ
     project.tests = [CommandTest("unit", '{python} -c "raise SystemExit(1)"')]
     run_check = integration.runner.run_check
 
-    def switch_checkout(test: CheckSpec, target: Path, log: Path) -> CheckResult:
+    def switch_checkout(test: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
         lock_path = env.config.server.data_dir / "integration" / "demo.dev-m1.lock"
         with FileLock(lock_path, timeout=0) as competing:
             assert not competing.acquired
         git(["switch", "-c", "release/other"], target)
-        return run_check(test, target, log)
+        return run_check(test, target, log, abort=abort)
 
     monkeypatch.setattr(integration.runner, "run_check", switch_checkout)
     result = integration.merge_task(env.config, env.store, record.id)
@@ -554,6 +672,17 @@ def milestone_merge(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree
     return pipeline_env.store.load(record.id)
 
 
+def test_old_merge_entry(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                         milestone_merge: TaskRecord) -> None:
+    env = pipeline_env
+    path = integration._registry_path(env.config, env.config.project("demo"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["branches"][registered.branch]["merges"][0]["reused_from"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["tasks"][0]["reused_from"] is None and view["warning"] is None
+
+
 def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                           milestone_merge: TaskRecord) -> None:
     env, record = pipeline_env, milestone_merge
@@ -576,7 +705,8 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert view["files_changed"] == 1 and "answer.txt" in view["diffstat"]
     assert view["plan_items"] == [dict(id=record.id, title=record.id + " title", state="merged")]
     assert view["tasks"] == [dict(task=record.id, title=record.meta["title"], commit=record.meta["commit"],
-                                  merge_commit=record.meta["merge_commit"], verified=True, review_rounds=2,
+                                  merge_commit=record.meta["merge_commit"], verified=True, reused_from=None,
+                                  review_rounds=2,
                                   last_review_verdict="pass", notes_path=str(record.dir / "planner_notes.md"),
                                   tokens_billable=137)]
     result = integration.accept(*args, by="tui")
@@ -673,3 +803,26 @@ def test_only_human_interfaces_call_accept() -> None:
             if qualified or imported:
                 callers.add(path.relative_to(package).as_posix())
     assert callers == {"cli.py", "tui/app.py"}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_merged_dependencies(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                             ready: tuple[TaskRecord, Worktree], fail: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    target = Path(registered.worktree)
+    original = tip(target)
+    project = env.config.project("demo")
+    if fail:
+        project.prepare[0].cmd = '{python} -c "raise SystemExit(2)"'
+    record.update(accepted_prepare=prepare.digest(project.prepare, wt.path))
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert Path(result.logs[0]).name == "verify.prepare.log"
+    if fail:
+        assert not result.ok and result.failure == "integration_verify_failed" and tip(target) == original
+        assert record.events.read({"error"})[-1]["step"] == "prepare" and len(result.logs) == 1
+    else:
+        assert result.ok and result.verified
+        assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
+        assert Path(result.logs[1]).name == "verify.installed.log"

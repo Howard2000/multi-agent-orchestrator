@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+**Task limits and reviews**
+- Default limits are now 50 changed files and 120 minutes per worker turn. Per-task token and time limits default to `null` (unlimited). Waiting for a project test lock no longer consumes task time.
+- Review packs flag files outside `files_hint` and changes to line endings. Workers receive review comments in full. Only headless reviewers are subject to the review round limit.
+- Headless reviews retain the verdict and log warnings for unknown or missing rejection categories, unusable lessons and invalid or surplus issues. Passing reviews can carry up to 20 issues of 2,000 characters each.
+- Profile settings suggest known effort levels and accept new worker-specific names.
+
+**Autopilot**
+- Autopilot parks tasks that need attention and continues with independent work. Status, the TUI and acceptance show the reasons. The tray notifies once per parked task and again when the run ends.
+- New runs default to three parked tasks before stopping, excluding abandoned tasks, and no task count limit. A task that passes checks over its own token budget still gets reviewed. Run budgets still apply.
+- Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.
+- The server can restart a run whose process exited unexpectedly. The default allows one attempt between merges. Set `autopilot.auto_restart` to `0` to disable it.
+- Start and resume check the required programs and worker sandboxes before launching. Autopilot verifies the integration branch before selecting a task and reuses a matching verification record when available.
+- `orch autopilot status` and the TUI explain stopped and dead runs, point to the relevant log, and suggest commands. Human-only commands are marked. JSON status includes an `explanation` for these runs.
+
+**Checks**
+- Set `run: requested` to run a check only when a task names it in acceptance. Integration and doctor skip these checks.
+- Set `retry: 1` on a check to retry a failure once, except on timeout or abort. A pass on retry appears as `passed (flaky)` and cannot produce a reusable verification record. Run `orch stats --checks` for counts by project and check.
+
+**Verification records**
+- Autopilot can skip repeated preparation and checks when a merge matches a Git tree verified on this machine within 24 hours with the same checks and preparation inputs. The last merge of each milestone always runs in full. `orch autopilot show` and the acceptance screen identify reused results and warn if the latest merge reused one.
+
+**Worktree dependencies**
+- Configure `prepare` commands and their inputs for tasks, integration verification and doctor. A worker's input changes require human approval with `orch approve <id> --dependencies` before installation.
+
 **Review packs**
 - Set `roles.reviewer.profile` to review with a read-only Codex or Claude Code profile. Reports flag reviews by the same worker and model. A reviewer that changes the worktree invalidates the checks and fails the task. Autopilot stops on reviewer quota exhaustion and retries the review on resume.
 - A passing review can leave up to 10 notes for later tasks with `orch review <id> --pass --open-issues FILE` or the planner's `open_issues` field. Each note has `text` and an optional `for` task id. After merge, notes reach the named task or, by default, direct dependents. The spec writer, worker and reviewer receive them. `orch progress` warns about unknown targets.

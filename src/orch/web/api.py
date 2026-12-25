@@ -21,6 +21,7 @@ from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.quota import WorkerBlock, worker_blocks
+from orch.runner import check_status
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive
 from orch.states import TERMINAL, State
 from orch.store import TaskRecord, TaskStore
@@ -98,7 +99,8 @@ def list_tasks(config: Config, store: TaskStore) -> list[dict[str, Any]]:
             alerts.append(f"failed:{failed.get('reason', 'unknown')}")
         if any(event.get("type") == "audit" and event.get("violations") for event in events):
             alerts.append("audit")
-        if meta.get("tokens_billable", 0) > config.limits.token_budget_per_task:
+        budget = meta.get("token_budget_per_task", config.limits.token_budget_per_task)
+        if budget is not None and meta.get("tokens_billable", 0) > budget:
             alerts.append("budget")
         if record.state not in TERMINAL and not alive and not waiting and not record.state.value.startswith("awaiting_"):
             alerts.append("stalled")
@@ -335,8 +337,7 @@ def _activity_summary(event: dict[str, Any]) -> str:
             text += f" ({reason})"
     elif event_type == "check":
         name = event.get("name") or event_type
-        result = "passed" if event.get("ok", event.get("exit") in (None, 0)) else "failed"
-        text = f"{name} {result}"
+        text = f"{name} {check_status(event)}"
         if event.get("timed_out"):
             text += " (timed out)"
     elif kind == "file_change":

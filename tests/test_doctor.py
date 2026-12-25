@@ -14,13 +14,13 @@ import yaml
 
 from orch import doctor
 from orch.cli import main
-from orch.config import BuildSpec, CheckSpec, PassIf, TestSpec as CommandTest
+from orch.config import BuildSpec, CheckSpec, PassIf, PrepareSpec, TestSpec as CommandTest
 from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capabilities, run_doctor
 from orch.pipeline import resolve_validation_mode
 from orch.proc import ProcResult
 from orch.workers.codex import CodexWorker
 from orch.worktree import ORCH_TMP, git, open_worktree, remove_worktree
-from test_pipeline import PipelineEnv, pipeline_env
+from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
 NAMES = ["sandbox", "worker_version", "repo", "worktree", "sandbox_write", "sandbox_build", "host_build",
@@ -228,6 +228,25 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     assert load_capabilities(env.config, "demo")["capabilities"] == {
         "sandbox_write": True, "sandbox_build": None, "sandbox_tests": None,
     }
+
+
+@pytest.mark.parametrize("only_requested", [False, True])
+def test_requested_checks_not_probed(env: PipelineEnv, only_requested: bool) -> None:
+    project = env.config.project("demo")
+    project.build = None
+    project.checks = [CheckSpec("balance", '{python} -c "raise SystemExit(1)"', run="requested")]
+    if not only_requested:
+        project.checks.append(CheckSpec("unit", '{python} -c "print(123)"'))
+    report = run_doctor(env.config, "demo")
+    sandbox, host = report.checks[5:7]
+    for entry in (sandbox, host):
+        assert "Requested checks not probed: balance" in entry.detail
+        assert "balance: fail" not in entry.detail
+    assert host.status == "skip"
+    if only_requested:
+        assert sandbox.status == "skip" and "sandbox_checks" not in report.capabilities
+    else:
+        assert sandbox.status == "ok" and "unit: ok" in sandbox.detail
 
 
 def test_configured_checks_enable_auto_validation(env: PipelineEnv) -> None:
@@ -563,4 +582,30 @@ def test_cli_sigint_cleans_up(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
     report = json.loads(capsys.readouterr().out)
     assert all(check["status"] == "skip" for check in report["checks"][1:])
     assert signal.getsignal(signal.SIGINT) == previous
+    assert_removed(env)
+
+
+@pytest.mark.parametrize("mode", ["ok", "fail", "legacy", "disabled"])
+def test_prepare_probe(env: PipelineEnv, mode: str) -> None:
+    project = env.config.project("demo")
+    configure_install(env)
+    if mode == "legacy":
+        project.checks = None
+    else:
+        project.build = None
+    if mode in ("fail", "legacy"):
+        project.prepare = [PrepareSpec('{python} -c "raise SystemExit(2)"')]
+    report = run_doctor(env.config, "demo", build=mode != "disabled")
+    checks = {entry.name: entry for entry in report.checks}
+    assert list(checks)[3:5] == ["worktree", "prepare"]
+    if mode == "ok":
+        assert checks["prepare"].status == checks["sandbox_checks"].status == "ok"
+    elif mode == "disabled":
+        assert checks["prepare"].status == "skip" and "--no-build" in checks["prepare"].detail
+    else:
+        assert checks["prepare"].status == "fail"
+        names = ["sandbox_build", "host_build", "sandbox_tests"] if mode == "legacy" else [
+            "sandbox_checks", "host_checks"]
+        for name in names:
+            assert checks[name].status == "skip" and checks[name].detail == "prepare failed"
     assert_removed(env)

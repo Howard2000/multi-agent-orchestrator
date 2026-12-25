@@ -26,12 +26,23 @@ def truncate(text: str, max_chars: int = 12000) -> str:
     return text[:max_chars - len(marker)] + marker
 
 
+def dependency_rule(project: Project) -> str:
+    if not project.prepare:
+        return ""
+    inputs = list(dict.fromkeys(name for entry in project.prepare for name in entry.inputs))
+    rule = "\n- Dependencies are already installed. Do not run package installs."
+    if inputs:
+        rule += f" Changing {', '.join(inputs)} stops the task until a person approves the change."
+    return rule
+
+
 def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                    mode: str = "orchestrator",
                    commands: list[tuple[str, str, str]] | None = None, exclusive: bool = False, *,
                    restart: bool = False, carried: list[open_issues.CarriedIssue] | None = None) -> str:
     forbidden = ", ".join(project.forbidden_paths) or "(none)"
     validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive)
+    validation_rule += dependency_rule(project)
     sections = [
         "You are the coding worker for this task.",
         "Rules:\n"
@@ -39,9 +50,10 @@ def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
         "- Do not run git commit/checkout/reset/stash.\n"
         f"- {_PROCESS_RULE}\n"
         f"- Do not modify paths matching: {forbidden}.\n"
-        f"- Change at most {project.max_changed_files} files.\n"
+        "- The files hint is a starting point, not a limit.\n"
         "- Keep each file's existing encoding and line endings (UTF-8; keep a UTF-8 BOM if the file has one).\n"
-        "- Finish with a short report of files changed and why.",
+        "- Finish with a short report of files changed and why. "
+        "Name any files changed outside the hint and explain why each was needed.",
     ]
     if restart:
         sections.insert(0, "The worktree may already contain partial changes from an interrupted attempt. "
@@ -86,7 +98,7 @@ def _validation_rule(mode: str, commands: list[tuple[str, str, str]] | None) -> 
 def review_prompt(comments: str, mode: str = "orchestrator",
                   commands: list[tuple[str, str, str]] | None = None,
                   exclusive: bool = False) -> str:
-    return ("The reviewer requested changes:\n" + truncate(comments) + "\n\n"
+    return ("The reviewer requested changes:\n" + comments + "\n\n"
             "Address every point, keep the original rules, and report the files changed and why.\n"
             f"{_PROCESS_RULE}\n"
             + _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive))

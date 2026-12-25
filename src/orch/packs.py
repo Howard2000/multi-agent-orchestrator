@@ -2,17 +2,19 @@
 
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path
+from io import BytesIO
+from pathlib import Path, PurePosixPath
 import re
 
 from orch import open_issues, rejections
-from orch.config import Config
+from orch.config import Config, Project
 from orch.pipeline import acceptance_statuses
 from orch.plan.model import PlanError, load_plan
+from orch.runner import check_status
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError
-from orch.worktree import Worktree, WorktreeError, diff, diff_files
+from orch.worktree import Worktree, WorktreeError, diff, diff_files, glob_match
 
 
 MAX_FIXED_BYTES = 200 * 1024
@@ -63,7 +65,7 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
         "As reviewer, you may only read files. The orchestrator reports validation results below. "
         "Judge whether the change is correct and complete against the task description.",
         f"Worktree: {wt.path}\n"
-        f"Review rounds used: {record.meta.get('review_rounds', 0)} / {config.limits.max_review_rounds}",
+        f"Review rounds used: {record.meta.get('review_rounds', 0)} / {config.limits.max_review_rounds} (headless limit)",
     ]
     if not include_author:
         parts.append("The author's summary exists and was withheld from this review.")
@@ -82,7 +84,7 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
     parts.append(
         "Use the optional `open_issues` list to leave notes for later tasks on pass. "
         "For changes_requested, omit it or use [] and put all requested fixes in comments. "
-        "Give at most 10 notes, each with nonempty `text` of at most 500 characters. "
+        f"Give at most {open_issues.MAX_ISSUES} notes, each with nonempty `text` of at most {open_issues.MAX_TEXT} characters. "
         "Set `for` to a task id to reach it even without a dependency. "
         "Omit `for` or use null to reach only direct dependents.\n"
         "Unfinished tasks in this milestone (possible `for` values):\n"
@@ -95,12 +97,57 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
     return "\n\n".join(parts)
 
 
-def _evidence(record: TaskRecord, events: list[dict]) -> str:
+def _line_endings_changed(raw: bytes) -> bool:
+    """Compare removed and added line endings within each replacement before normalizing the diff."""
+    lines = BytesIO(raw)
+    # Skip file headers, including --- and +++. Binary patches have no hunks.
+    for line in lines:
+        if line.startswith(b"@@ "):
+            break
+    removed = bytearray()
+    added = bytearray()
+
+    def changed() -> bool:
+        if not removed or not added:
+            return False
+        if len(removed) == len(added):
+            return removed != added
+        return set(removed) != set(added)
+
+    for line in lines:
+        if line.startswith(b"-"):
+            removed.append(line.endswith(b"\r\n"))
+        elif line.startswith(b"+"):
+            added.append(line.endswith(b"\r\n"))
+        elif line.startswith(b"\\"):
+            # Git writes a synthetic newline before its "No newline" marker.
+            if added:
+                added.pop()
+            elif removed:
+                removed.pop()
+        else:
+            if changed():
+                return True
+            removed.clear()
+            added.clear()
+    return changed()
+
+
+def _covered(path: str, hints: list[str]) -> bool:
+    file = PurePosixPath(path.casefold())
+    for hint in hints:
+        pattern = PurePosixPath(hint.replace("\\", "/"))
+        if file.is_relative_to(str(pattern).casefold()) or glob_match(path, pattern.as_posix()):
+            return True
+    return False
+
+
+def _evidence(project: Project, record: TaskRecord, events: list[dict], patches: list[bytes]) -> str:
     current = [event for event in events if event.get("round") == record.round]
     lines = []
     for event in current:
         if event["type"] == "check":
-            status = "passed" if event.get("ok") else "failed"
+            status = check_status(event)
             lines.append(
                 f"- Check {event.get('name', '?')}: {status}, exit={event.get('exit')}, "
                 f"timed_out={event.get('timed_out', False)}, "
@@ -116,8 +163,27 @@ def _evidence(record: TaskRecord, events: list[dict]) -> str:
         else:
             result = "; ".join(event["violations"]) or "no violations"
             lines.append(f"- Audit: {result}, ignored {len(event.get('ignored', []))} validation outputs")
-    for name, status in acceptance_statuses(record, current):
+    for event in events:
+        if event["type"] == "human" and event.get("action") == "accept_dependencies":
+            names = ", ".join(event["inputs"])
+            lines.append(f"- Changed dependency inputs {names} accepted by {event['by']} in round {event['round']}.")
+    acceptance = list(acceptance_statuses(record, current))
+    for name, status in acceptance:
         lines.append(f"- Acceptance check {name}: {status}")
+    named = {name for name, _ in acceptance}
+    for check in project.check_list():
+        if check.run == "requested" and check.name not in named:
+            lines.append(f"- Check {check.name}: not requested (add `check: {check.name}` to acceptance)")
+    for event in events:
+        if event["type"] != "check" or not (first := event.get("first_failure")):
+            continue
+        lines.append(f"- Round {event.get('round')}, {event.get('name')} {check_status(event)}. "
+                     f"First failure: exit={first.get('exit')}, log={first.get('log_path')}")
+        for issue in first.get("issues", [])[:5]:
+            location = issue.get("file", "")
+            if issue.get("line") is not None:
+                location += f":{issue['line']}"
+            lines.append(f"  - {location} {issue.get('code', '')}: {issue.get('msg', '')}")
     for event in reversed(current):
         if event["type"] == "state" and event.get("to") == "awaiting_review":
             lines.append(f"- awaiting_review: reason={event.get('reason') or '(none)'}, "
@@ -126,6 +192,23 @@ def _evidence(record: TaskRecord, events: list[dict]) -> str:
     failed = sorted({event.get("name", "?") for event in events if event["type"] == "check"
                      and 0 < event.get("round", 0) < record.round and event.get("ok") is False})
     lines.append(f"- Earlier rounds: {max(0, record.round - 1)}. Failed checks: {', '.join(failed) or 'none'}.")
+    hints = record.spec().files_hint
+    outside: list[str] = []
+    endings = []
+    for raw in patches:
+        name = _diff_name(raw.partition(b"\n")[0].decode("utf-8", errors="replace"))
+        if hints:
+            renamed = re.findall(rb"^rename (?:from|to) (.+)$", raw, re.MULTILINE)
+            paths = [p.decode("utf-8", errors="replace") for p in renamed] or [name]
+            outside.extend(path for path in paths if not _covered(path, hints))
+        if _line_endings_changed(raw):
+            endings.append(name)
+    if outside:
+        lines.extend(["", "### Outside the files hint", "", "Does the task need these changes?", ""])
+        lines.extend(f"- {path}" for path in sorted(outside))
+    if endings:
+        lines.extend(["", "### Line endings changed", ""])
+        lines.extend(f"- {name}" for name in endings)
     return "\n".join(lines)
 
 
@@ -136,11 +219,10 @@ def _diff_name(patch: str) -> str:
     return match[1] if match else header
 
 
-def _changes(wt: Worktree, exclude: set[str], artifacts: list[str], limit: int) -> tuple[str, list[str]]:
-    stat = diff(wt, stat=True, exclude=exclude, artifact_paths=artifacts).replace("\r\n", "\n")
+def _changes(stat: str, patches: list[bytes], limit: int) -> tuple[str, list[str]]:
     included = []
     omitted: list[tuple[str, int]] = []
-    for raw in diff_files(wt, exclude=exclude, artifact_paths=artifacts):
+    for raw in patches:
         patch = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
         size = len(patch.encode("utf-8"))
         if size <= limit:
@@ -216,7 +298,10 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
             if rule.strip():
                 rules.append(f"### {label}\n\n{rule}")
     add("rules", "\n\n".join(rules))
-    add("evidence", _evidence(record, events))
+    exclude = set(record.meta.get("validation_outputs", []))
+    artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+    patches = diff_files(wt, exclude=exclude, artifact_paths=artifacts)
+    add("evidence", _evidence(project, record, events, patches))
     if issues := open_issues.from_pack(events):
         add("carried issues", open_issues.render(issues)
             + "\n\nCheck whether each issue has been handled or no longer applies.")
@@ -231,9 +316,8 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
         sizes = ", ".join(f"{name}={size}" for name, size in sections.items())
         raise PackError(f"Fixed review sections exceed {MAX_FIXED_BYTES} bytes ({sizes}). Review manually.")
 
-    changes, omitted = _changes(wt, set(record.meta.get("validation_outputs", [])),
-                                record.meta.get("artifact_paths", project.artifact_paths),
-                                config.planner.max_diff_kb * 1024)
+    stat = diff(wt, stat=True, exclude=exclude, artifact_paths=artifacts).replace("\r\n", "\n")
+    changes, omitted = _changes(stat, patches, config.planner.max_diff_kb * 1024)
     add("diff", changes)
     return "".join(parts), sections, omitted
 
@@ -241,7 +325,7 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
 def review_pack(config: Config, record: TaskRecord, wt: Worktree, *, include_author: bool = False) -> Pack:
     """Prepare and record the exact review text, reusing an unchanged latest delivery."""
     try:
-        events = record.events.read({"check", "audit", "state", "pack"})
+        events = record.events.read({"check", "audit", "state", "pack", "human"})
         text, sections, omitted = _render(config, record, wt, events, include_author)
         author_included = "author" in sections
         path = _save(record, text, sections, omitted, author_included, events)

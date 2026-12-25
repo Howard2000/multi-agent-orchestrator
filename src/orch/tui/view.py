@@ -18,6 +18,7 @@ from textual.widgets import DataTable
 from orch.attention import light_group, needs_me
 from orch.config import Config
 from orch.locks import read_text_with_retry
+from orch.runner import check_status
 from orch.states import State
 from orch.tui.data import Row
 
@@ -273,6 +274,8 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
     base = meta.get("base_branch") or (f"{project.base_branch} (project default)" if project else "—")
     total = meta.get("tokens_billable", 0)
     budget = meta.get("token_budget_per_task", config.limits.token_budget_per_task)
+    if budget is None:
+        budget = "no limit"
     reviews = [e for e in events if e["type"] == "review"]
     verdict = reviews[-1].get("verdict", "—") if reviews else "—"
     states = {row["id"]: row["state"] for row in tasks}
@@ -293,8 +296,11 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
         for event in events:
             if event["type"] != kind or event.get("round") != meta["round"]:
                 continue
-            status = event.get("warning") or ", ".join(event.get("violations", []))
-            status = status or ("passed" if event.get("ok", True) else "failed")
+            if kind == "check":
+                status = check_status(event)
+            else:
+                status = event.get("warning") or ", ".join(event.get("violations", []))
+                status = status or ("passed" if event.get("ok", True) else "failed")
             outcomes.append(" ".join(filter(None, (event.get("name") or event.get("check"), status))))
         lines.append(f"{label}   {', '.join(outcomes) or '—'}")
     error: dict[str, Any] = next((e for e in reversed(events) if e["type"] == "error"), {})

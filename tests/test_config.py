@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
-from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, Project, TestSpec as Spec
+from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, PrepareSpec, Project, TestSpec as Spec
 from orch.workers import get_worker, merge_env
 
 
@@ -172,6 +172,9 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.ab_set == []
     assert config.limits == Limits()
     assert config.limits.auto_recover_driver == 1
+    assert config.limits.turn_timeout_min == 120
+    assert config.limits.task_timeout_min is None
+    assert config.limits.token_budget_per_task is None
     assert config.limits.unavailable_retries == 2
     assert config.limits.unavailable_backoff_s == [60, 300]
     assert config.limits.quota_default_wait_min == 30
@@ -184,6 +187,23 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.workers == {"codex": config.codex}
     assert config.codex.name == "codex" and config.profile("default").worker == "codex"
     assert config.codex.env == {}
+
+
+def test_optional_task_limits_and_explicit_old_values(project_data: dict, tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    project_data["limits"] = {"task_timeout_min": None, "token_budget_per_task": None}
+    assert parse_config(project_data, path).limits == Limits()
+    project_data["limits"].update(turn_timeout_min=30, task_timeout_min=180, token_budget_per_task=400000)
+    project_data["projects"]["demo"]["max_changed_files"] = 15
+    config = parse_config(project_data, path)
+    assert config.limits == Limits(turn_timeout_min=30, task_timeout_min=180, token_budget_per_task=400000)
+    assert config.project("demo").max_changed_files == 15
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "extreme", "v2_fast-high", "a"])
+def test_profile_effort(data: dict, tmp_path: Path, effort: str) -> None:
+    data["profiles"]["default"]["effort"] = effort
+    assert parse_config(data, tmp_path / "orch.yaml").profile("default").effort == effort
 
 
 def test_reviewer_role(data: dict, tmp_path: Path) -> None:
@@ -219,6 +239,10 @@ def test_planner_defaults(data: dict, tmp_path: Path) -> None:
     assert (planner.timeout_min, planner.max_turns, planner.max_diff_kb) == (20, 30, 200)
     assert planner.model is planner.instructions is None
     assert planner.common_args == [] and planner.env == {}
+    assert planner.quota_patterns == planner.unavailable_patterns == []
+    data["planner"] = {"quota_patterns": ["credits"], "unavailable_patterns": ["busy"]}
+    planner = parse_config(data, tmp_path / "orch.yaml").planner
+    assert planner.quota_patterns == ["credits"] and planner.unavailable_patterns == ["busy"]
 
 
 def test_planner_paths_and_env(data: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,6 +269,7 @@ def test_planner_forbidden_tools(data: dict, tmp_path: Path, tool: str) -> None:
     ("timeout_min", 0), ("timeout_min", True), ("max_turns", -1), ("max_diff_kb", 2.5),
     ("instructions", []), ("executable", 42), ("model", False), ("env", []),
     ("common_args", "verbose"), ("allowed_tools", [4]),
+    ("quota_patterns", ["("]), ("unavailable_patterns", "busy"),
 ])
 def test_planner_validation(data: dict, tmp_path: Path, field: str, value: Any) -> None:
     data["planner"] = {field: value}
@@ -491,6 +516,28 @@ def test_check_list_explicit_override(tmp_path: Path) -> None:
     assert project.check_list() is checks
 
 
+def test_requested_checks_and_retry(project_data: dict, tmp_path: Path) -> None:
+    project_data["projects"]["demo"]["checks"] = [
+        {"name": "lint", "cmd": "lint"},
+        {"name": "balance", "cmd": "balance", "run": "requested", "retry": 1},
+        {"name": "unit", "cmd": "unit", "run": "always", "retry": 0},
+    ]
+    project = parse_config(project_data, tmp_path / "orch.yaml").project("demo")
+    assert [(c.run, c.retry) for c in project.check_list()] == [("always", 0), ("requested", 1), ("always", 0)]
+    assert [c.name for c in project.checks_for()] == ["lint", "unit"]
+    assert project.checks_for(["unit", "balance", "balance"]) == project.check_list()
+
+
+@pytest.mark.parametrize("section", ["build", "tests"])
+@pytest.mark.parametrize(("field", "value"), [("run", "always"), ("retry", 1)])
+def test_check_options_rejected_on_legacy_entries(project_data: dict, tmp_path: Path, section: str,
+                                                  field: str, value: object) -> None:
+    item = {"cmd": "demo", field: value}
+    project_data["projects"]["demo"][section] = item if section == "build" else [{"name": "unit", **item}]
+    with pytest.raises(ConfigError, match=field):
+        parse_config(project_data, tmp_path / "orch.yaml")
+
+
 def test_checks(project_data: dict, tmp_path: Path) -> None:
     demo = project_data["projects"]["demo"]
     pattern = r"(?P<file>.+):(?P<line>\d+):(?P<col>\d+) (?P<severity>\w+) (?P<code>\w+): (?P<msg>.+)"
@@ -535,6 +582,8 @@ def test_checks_conflict(project_data: dict, tmp_path: Path, field: str, value: 
     ({"parser": "regex", "pattern": "(?P<msg>.*)"}, "pattern"),
     ({"parser": "regex", "pattern": "(?P<file>.*)(?P<msg>.*)(?P<column>.*)"}, "pattern"),
     ({"exclusive": "yes"}, "exclusive"),
+    *(({"run": value}, "run") for value in ("", "never", "Requested", "requested ", None, 0, True, [], {})),
+    *(({"retry": value}, "retry") for value in (-1, 2, 1.0, "1", True, False, None, [], {})),
     ({"timeout_sec": 0}, "timeout_sec"),
     ({"pass_if": {"log_forbid": [1]}}, "pass_if.log_forbid"),
     ({"pass_if": {"unknown": True}}, "pass_if.unknown"),
@@ -559,7 +608,7 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     assert p.repo == tmp_path / "repo"
     assert p.worktree_root == tmp_path / "wt"
     assert p.standing_rules == source.parent / "rules/demo.md"
-    assert (p.isolation, p.sandbox, p.max_changed_files) == ("worktree", "workspace-write", 15)
+    assert (p.isolation, p.sandbox, p.max_changed_files) == ("worktree", "workspace-write", 50)
     assert p.build is None and p.tests == [] and p.forbidden_paths == []
     assert p.worker_temp == "worktree"
     project_data["projects"]["demo"].update(
@@ -593,7 +642,9 @@ def test_invalid_branch_template(project_data: dict, tmp_path: Path, template: s
 @pytest.mark.parametrize(("field", "value"), [
     ("version", 2), ("version", True), ("version", "1"), ("version", None),
     ("typo", {}), ("codex", {}), ("profiles", {}),
-    ("profiles.default.effort", "extreme"),
+    *[("profiles.default.effort", value) for value in
+      ("high -c x=y", "high\n", "High", "-high", "_high", "2high", "high.foo", "é", "", 2)],
+    ("limits.turn_timeout_min", None),
     ("projects.demo.sandbox", "unsafe"), ("projects.demo.isolation", "copy"),
     ("projects.demo.merge_method", "fast"), ("projects.demo.delete_branch_after_merge", "yes"),
     ("projects.demo.integration_prefix", ""), ("projects.demo.integration_prefix", "dev"),
@@ -623,7 +674,7 @@ def test_validation(project_data: dict, tmp_path: Path, field: str, value: Any) 
 
 
 @pytest.mark.parametrize("field", [
-    field for field, default in vars(Limits()).items() if type(default) is int
+    field for field, default in vars(Limits()).items() if type(default) is int or default is None
 ])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
 def test_positive_integer_limits(data: dict, tmp_path: Path, field: str, value: Any) -> None:
@@ -863,14 +914,28 @@ def test_exclusive_tests_config(project_data: dict, tmp_path: Path) -> None:
         parse_config(project_data, tmp_path / "orch.yaml")
 
 
+def test_config_doc_can_disable_failure_limit(tmp_path: Path) -> None:
+    pytest.importorskip("ruamel.yaml")
+    from orch.config_doc import ConfigDoc
+
+    path = tmp_path / "orch.yaml"
+    doc = ConfigDoc(path, b"version: 1\n")
+    doc.set(("autopilot", "max_failures"), None)
+    saved = ConfigDoc(path, doc.render().encode("utf-8"))
+    assert saved.get(("autopilot", "max_failures"), 3) is None
+
+
 def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
     path = tmp_path / "orch.yaml"
     defaults = parse_config(data, path).autopilot
-    assert vars(defaults) == dict(max_tasks=20, worker_token_budget=3_000_000,
+    assert vars(defaults) == dict(max_tasks=None, worker_token_budget=3_000_000,
                                  planner_token_budget=2_000_000, planner_cost_budget_usd=None,
-                                 max_failures=1, poll_interval_s=10)
+                                 max_failures=3, poll_interval_s=10, auto_restart=1)
+    data["autopilot"] = dict(max_tasks=None, max_failures=None)
+    unlimited = parse_config(data, path).autopilot
+    assert unlimited.max_tasks is unlimited.max_failures is None
     data["autopilot"] = dict(max_tasks=2, worker_token_budget=500, planner_token_budget=200,
-                             planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1)
+                             planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1, auto_restart=0)
     assert vars(parse_config(data, path).autopilot) == data["autopilot"]
 
 
@@ -878,7 +943,7 @@ def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
     ("max_tasks", True), ("worker_token_budget", 0), ("planner_token_budget", 5.5),
     ("max_failures", -1), ("poll_interval_s", "2"), ("planner_cost_budget_usd", False),
     ("planner_cost_budget_usd", 0), ("planner_cost_budget_usd", float("nan")),
-    ("planner_cost_budget_usd", float("inf")),
+    ("planner_cost_budget_usd", float("inf")), ("auto_restart", -1), ("auto_restart", True),
 ])
 def test_autopilot_invalid(data: dict, tmp_path: Path, key: str, value: Any) -> None:
     data["autopilot"] = {key: value}
@@ -914,3 +979,25 @@ def test_antigravity_worker_validation(data: dict, tmp_path: Path, worker: dict,
     data["workers"] = {"test": worker}
     with pytest.raises(ConfigError, match=f"workers.test.{field}"):
         parse_config(data, tmp_path / "orch.yaml")
+
+
+def test_prepare(project_data: dict, tmp_path: Path) -> None:
+    source = tmp_path / "orch.yaml"
+    demo = project_data["projects"]["demo"]
+    assert parse_config(project_data, source).project("demo").prepare == []
+    demo["prepare"] = [{"cmd": "{python} demo.py"}, {"cmd": "{python} install.py", "cwd": "src",
+                                                       "timeout_sec": 42, "inputs": ["src/demo.lock"]}]
+    assert parse_config(project_data, source).project("demo").prepare == [
+        PrepareSpec("{python} demo.py"), PrepareSpec("{python} install.py", "src", 42, ["src/demo.lock"]),
+    ]
+    demo["isolation"] = "in-place"
+    with pytest.raises(ConfigError, match="projects.demo.prepare.*worktree"):
+        parse_config(project_data, source)
+
+
+@pytest.mark.parametrize("value", [None, 1, [1], [""], ["."], ["/demo"], ["C:/demo"], [r"..\demo"],
+                                   ["src/../demo"], ["*.txt"], ["demo?"], ["demo[0]"]])
+def test_prepare_inputs(project_data: dict, tmp_path: Path, value: object) -> None:
+    project_data["projects"]["demo"]["prepare"] = [{"cmd": "{python} demo.py", "inputs": value}]
+    with pytest.raises(ConfigError, match=r"projects.demo.prepare\[0\].inputs"):
+        parse_config(project_data, tmp_path / "orch.yaml")

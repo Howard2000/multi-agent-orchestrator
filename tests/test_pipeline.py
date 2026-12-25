@@ -13,8 +13,8 @@ import psutil
 import pytest
 import yaml
 
-from orch import packs, pipeline, planner
-from orch.config import BuildSpec, CheckSpec, Config, ConfigError, TestSpec as CommandTest, load_config
+from orch import packs, pipeline, planner, prepare, verified
+from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
 from orch.quota import block_worker, clear_worker, worker_block
@@ -22,7 +22,7 @@ from orch.runner import CheckResult
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task
-from orch.worktree import WorktreeError, git, open_worktree
+from orch.worktree import WorktreeError, commit_tree, git, open_worktree
 from orch.workers import WorkerTurn
 from orch.config import ClaudeCodeConfig
 
@@ -122,6 +122,7 @@ def test_happy_path(pipeline_env: PipelineEnv) -> None:
     env.config.project("demo").standing_rules = rules
     record = env.run()
     assert record.state == State.AWAITING_REVIEW
+    assert not (env.config.server.data_dir / "verified").exists()
     assert transitions(record) == ["draft", "queued", "preparing", "coding", "awaiting_review"]
     meta = env.store.load("T1").meta
     assert meta == record.meta
@@ -289,6 +290,111 @@ def test_build_fix_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert record.meta["tokens_billable"] == 206
 
 
+@pytest.mark.parametrize("requested", [False, True])
+def test_requested_check_selection(pipeline_env: PipelineEnv, requested: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.validation = "agent+verify"
+    project.checks = [
+        CheckSpec("lint", env.command),
+        CheckSpec("balance", env.command, run="requested", exclusive=True),
+        CheckSpec("unit", env.command),
+        CheckSpec("long", env.command, run="requested"),
+    ]
+    set_acceptance(env, ["check: unit", {"check": "balance"}, "check: balance"] if requested else ["check: lint"])
+    record = env.run()
+    expected = ["lint", "balance", "unit"] if requested else ["lint", "unit"]
+    assert record.state == State.AWAITING_REVIEW
+    assert [event["name"] for event in record.events.read({"check"})] == expected
+    prompt = env.history()[0]["stdin"]
+    assert ("must not run concurrently" in prompt) == requested
+    assert ("balance (from " in prompt) == requested and "long (from " not in prompt
+    positions = [prompt.index(f"{name} (from ") for name in expected]
+    assert positions == sorted(positions)
+
+
+def unstable_command(env: PipelineEnv, failures: int) -> str:
+    script = env.root / "unstable.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "counter = Path(__file__).with_suffix('.count')\n"
+        "n = int(counter.read_text(encoding='utf-8')) + 1 if counter.exists() else 1\n"
+        "counter.write_text(str(n), encoding='utf-8')\n"
+        f"if n <= {failures}:\n"
+        "    for i in range(1, 7):\n"
+        "        print(f'answer.txt({i},2): error C1234: failure number {n}')\n"
+        "    raise SystemExit(n)\n", encoding="utf-8",
+    )
+    return f'{{python}} "{script}"'
+
+
+def test_flaky_pass_keeps_lock_and_worker_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch.locks import test_lock_path
+
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", unstable_command(env, 1), parser="tsc", exclusive=True, retry=1)]
+    set_acceptance(env, ["check: unit"])
+    lock = test_lock_path(env.config.server.data_dir, project.name)
+    original = pipeline.run_check
+    locked = []
+
+    def run_check(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        locked.append(lock.exists())
+        return original(check, worktree, log_path, **kwargs)
+
+    monkeypatch.setattr(pipeline, "run_check", run_check)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and len(env.history()) == record.round == 1
+    assert locked == [True, True] and not lock.exists() and len(record.events.read({"lock"})) == 1
+    event, = record.events.read({"check"})
+    assert event["ok"] and event["flaky"] and event["attempts"] == 2 and event["issues"] == []
+    first = event["first_failure"]
+    assert first["exit"] == 1 and len(first["issues"]) == 5
+    assert Path(first["log_path"]).name == "r1.check.01.unit.log"
+    assert Path(event["log_path"]) == Path(first["log_path"]).with_suffix(".retry.log")
+    assert Path(first["log_path"]).exists() and Path(event["log_path"]).exists()
+    report = build_report(record)
+    assert "Check unit: passed (flaky)" in report and "Acceptance check unit: passed (flaky)" in report
+
+
+def test_failed_twice_uses_second_feedback(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("unit", unstable_command(env, 2), parser="tsc", retry=1)]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    failed, passed = record.events.read({"check"})
+    assert failed["attempts"] == 2 and not failed["ok"] and "flaky" not in failed
+    assert failed["exit"] == 2 and failed["first_failure"]["exit"] == 1
+    assert passed["ok"] and "attempts" not in passed and "first_failure" not in passed
+    feedback = env.history()[1]["stdin"]
+    assert "failed twice" in feedback and "failure number 2" in feedback and "failure number 1" not in feedback
+
+
+@pytest.mark.parametrize("reason", ["timeout", "abort", "disabled", "cancelled", "expired"])
+def test_no_check_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [CheckSpec("unit", env.command, retry=0 if reason == "disabled" else 1)]
+    env.config.limits.max_fix_rounds = 0
+    calls = []
+
+    def fail(check: CheckSpec, worktree: Path, log_path: Path, **kwargs: Any) -> CheckResult:
+        calls.append(log_path)
+        if reason == "cancelled":
+            kwargs["abort"].set()
+        if reason == "expired":
+            env.config.limits.task_timeout_min = 0
+        log_path.write_text("failure", encoding="utf-8")
+        return CheckResult(check.name, False, 1, reason == "timeout", reason == "abort", 1, False,
+                           [], [], [], [], False, log_path)
+
+    monkeypatch.setattr(pipeline, "run_check", fail)
+    record = env.run()
+    event, = record.events.read({"check"})
+    assert len(calls) == 1 and "attempts" not in event and "first_failure" not in event
+    assert record.state == (State.ABANDONED if reason in ("abort", "cancelled") else State.FAILED)
+
+
 def test_ordered_checks_retry(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     project = env.config.project("demo")
@@ -417,6 +523,30 @@ def test_worker_temp_environment(pipeline_env: PipelineEnv, monkeypatch: pytest.
     assert record.meta["validation_outputs"] == []
 
 
+def test_success_records_checked_tree(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("lint", env.command), CheckSpec("unit", env.command)]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"],
+                       record.meta["base_commit"])
+    tree = commit_tree(wt, exclude=set(), exclude_globs=[])
+    prior = verified.find(env.config.server.data_dir, project.name, tree, project.check_list(),
+                          prepare.digest(project.prepare, wt.path))
+    assert prior and (prior.task, prior.round, prior.source) == (record.id, record.round, "task")
+
+
+def test_check_edit_is_not_verified(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    env.config.project("demo").checks = [
+        CheckSpec("edit", '''{python} -c "from pathlib import Path; Path('answer.txt').write_bytes(b'edit')"''')
+    ]
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.meta["validation_outputs"] == ["answer.txt"]
+    assert not (env.config.server.data_dir / "verified").exists()
+
+
 @pytest.mark.parametrize("validation", ["build", "tests", "both"])
 def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
                                     monkeypatch: pytest.MonkeyPatch, validation: str) -> None:
@@ -448,7 +578,25 @@ def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
     assert audits[1]["forbidden"] == audits[1]["violations"] == []
     assert not audits[1]["too_many"]
     assert env.store.load("T1").meta["validation_outputs"] == ["out/artifact.bin"]
+    assert not (env.config.server.data_dir / "verified").exists()
     assert "ignored 1 validation outputs" in build_report(record)
+
+
+def test_unlimited_tokens_still_stops_at_fix_limit(pipeline_env: PipelineEnv,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command)
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        return WorkerTurn("session", 0, "", 500000, 0, 0, 0, 0.1, False, False, [], True)
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    record = env.run()
+    assert record.round == 1 + env.config.limits.max_fix_rounds
+    assert record.meta["tokens_billable"] == 500000 * record.round
+    assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert " / no limit)" in build_report(record)
 
 
 def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,6 +608,7 @@ def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -
     record = env.run()
     assert record.state == State.FAILED and record.round == 2
     assert record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert not (env.config.server.data_dir / "verified").exists()
     assert "- Acceptance check build: failed" in build_report(record)
     assert len(env.history()) == 2 and record.meta["pid"] is None
 
@@ -476,6 +625,46 @@ def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) 
     assert len(escalation) == 1
     assert escalation[0]["from"] == "quick" and escalation[0]["to"] == "deep"
     assert escalation[0]["round"] == 2
+
+
+@pytest.mark.parametrize("count", [30, 50, 51])
+def test_default_task_guards(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    env = pipeline_env
+    elapsed = 0
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        nonlocal elapsed
+        assert kwargs["timeout_s"] == 120 * 60
+        elapsed += 100 * 60
+        cwd = kwargs["cwd"]
+        for index in range(count - 1):
+            (cwd / f"demo-{index}.txt").write_bytes(b"demo\n")
+        (cwd / "answer.txt").write_bytes(b"broken\n" if elapsed == 6000 else b"fixed\n")
+        return WorkerTurn("session", 0, "", 500000, 0, 0, 0, 6000, False, False, [], True)
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    env.config.project("demo").build = BuildSpec(env.command)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    audit = record.events.read({"audit"})[-1]
+    assert len(audit["changed"]) == count
+    assert audit["too_many"] == (count > 50)
+    if count > 50:
+        assert record.events.tail(1)[0]["reason"] == "audit_violation"
+        assert audit["violations"] == ["Changed 51 files; maximum is 50"]
+    else:
+        assert not audit["violations"] and record.round == 2
+        assert record.meta["tokens_billable"] == 1000000
+        assert not record.events.tail(1)[0].get("over_budget")
+        if count == 30:
+            meta = record.meta
+            wt = open_worktree(env.config.project("demo").repo, Path(meta["worktree"]),
+                               meta["branch"], meta["base_commit"])
+            pack = packs.review_pack(env.config, record, wt)
+            outside = pack.text.split("### Outside the files hint", 1)[1].partition("\n##")[0]
+            assert outside.count("- demo-") == count - 1 and "answer.txt" not in outside
 
 
 def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -868,6 +1057,8 @@ def test_rework_budget_base(pipeline_env: PipelineEnv, monkeypatch: pytest.Monke
     record = env.run()
     comments = env.root / "comments.md"
     comments.write_text("Fix this.", encoding="utf-8")
+    # A task submitted with a numeric budget retains it under the new defaults.
+    env.config.limits.token_budget_per_task = None
     record.update(review_comments_path=str(comments), driver_recoveries=1)
     record.transition(State.CHANGES_REQUESTED)
     env.config.project("demo").build = BuildSpec(env.command)
@@ -1117,6 +1308,7 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert turn["validation_mode"] == "agent+verify" and turn["self_validation_runs"] == 2
     audit = record.events.read({"audit"})[-1]
     assert audit["changed"] == ["answer.txt"] and audit["ignored"] == ["build.obj"]
+    assert not (env.config.server.data_dir / "verified").exists()
     assert not audit["violations"]
     checks = record.events.read({"check"})
     assert [(event["name"], event["ok"]) for event in checks] == [("build", True), ("check", True)]
@@ -1126,13 +1318,16 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert "build.obj" not in build_report(record)
 
 
-@pytest.mark.parametrize("outcome", ["release", "abort", "timeout"])
+@pytest.mark.parametrize("outcome", ["release", "abort"])
 def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                               outcome: str) -> None:
     from orch.locks import FileLock, test_lock_path
 
     env = pipeline_env
     project = env.config.project("demo")
+    env.config.limits.task_timeout_min = 1
+    elapsed = 0
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
     project.exclusive_tests = True
     project.build = BuildSpec(env.command)
     project.tests = [CommandTest("smoke", env.command, timeout_sec=0.1)]
@@ -1165,16 +1360,16 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
     holder = FileLock(path, timeout=1)
     with holder:
         def control() -> None:
+            nonlocal elapsed
             if not waiting.wait(10):
                 abort.set()
                 return
             observed.append(env.store.load("T1").state == State.CHECKING)
-            # Waiting exceeds the test's timeout; its configured timeout stays intact.
+            # Wait through several lock attempts, past both the task and check timeouts.
+            elapsed += 120
             time.sleep(0.2)
             if outcome == "abort":
                 abort.set()
-            elif outcome == "timeout":
-                env.config.limits.task_timeout_min = 0.0001
             else:
                 release.set()
                 holder.__exit__(None, None, None)
@@ -1192,11 +1387,11 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
         assert record.state == State.AWAITING_REVIEW
         assert called == [0.1]
         locks = record.events.read({"lock"})
-        assert len(locks) == 1 and locks[0]["waited_s"] >= 0.2
+        assert len(locks) == 1 and locks[0]["waited_s"] == 120
     else:
         assert not called and not record.events.read({"lock"})
-        assert record.state == (State.ABANDONED if outcome == "abort" else State.FAILED)
-        assert record.events.tail(1)[0]["reason"] == ("aborted" if outcome == "abort" else "task_timeout")
+        assert record.state == State.ABANDONED
+        assert record.events.tail(1)[0]["reason"] == "aborted"
 
 
 
@@ -1215,3 +1410,102 @@ def test_inplace_prep_failure_keeps_worktree_diff_in_report(pipeline_env: Pipeli
     report = (pipeline_env.store.load("T1").dir / "report.md").read_text(encoding="utf-8")
     assert "(No worktree.)" not in report
     assert "README.md" in report
+
+
+def configure_install(env: PipelineEnv, name: str = "answer.txt") -> None:
+    project = env.config.project("demo")
+    with (project.repo / ".git/info/exclude").open("a", encoding="utf-8") as excludes:
+        excludes.write("\ninstalled.tmp\n")
+    installer = env.root / "install.py"
+    installer.write_text(
+        "from pathlib import Path\n"
+        f"Path('installed.tmp').write_bytes(Path('{name}').read_bytes())\n", encoding="utf-8",
+    )
+    project.prepare = [PrepareSpec(f'{{python}} "{installer}"', inputs=[name])]
+    check = env.root / "installed.py"
+    check.write_text(
+        "from pathlib import Path\n"
+        f"assert Path('installed.tmp').read_bytes() == Path('{name}').read_bytes()\n", encoding="utf-8",
+    )
+    project.checks = [CheckSpec("installed", f'{{python}} "{check}"')]
+
+
+def test_prepare_once_through_fix_and_rework(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    configure_install(env, "protected.txt")
+    project = env.config.project("demo")
+    assert project.checks
+    project.checks.append(CheckSpec("answer", env.command))
+    sequence(env, monkeypatch, "broken,fixed,fixed")
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.round == 2
+    comments = env.root / "comments.md"
+    comments.write_text("Check again.", encoding="utf-8")
+    record.update(review_comments_path=str(comments))
+    record.transition(State.CHANGES_REQUESTED)
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW
+    events = record.events.read({"prepare", "agent_turn"})
+    assert [event["type"] for event in events] == ["prepare", "agent_turn", "agent_turn", "agent_turn"]
+    assert events[0]["round"] == 1 and events[0]["ok"] and events[0]["changed_inputs"] == []
+    assert Path(events[0]["log_path"]).is_file()
+    assert all("Do not run package installs" in turn["stdin"] for turn in env.history())
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_prepare_failure(pipeline_env: PipelineEnv, timeout: bool) -> None:
+    env = pipeline_env
+    action = "import time; time.sleep(30)" if timeout else "raise SystemExit(5)"
+    env.config.project("demo").prepare = [
+        PrepareSpec(f'{{python}} -c "print(123, flush=True); {action}"', timeout_sec=1 if timeout else 30),
+    ]
+    record = env.run()
+    assert record.state == State.FAILED and not record.events.read({"agent_turn", "check"})
+    assert record.events.read({"state"})[-1]["reason"] == "prepare_failed"
+    event, = record.events.read({"prepare"})
+    assert not event["ok"] and event["timed_out"] == timeout
+    error, = record.events.read({"error"})
+    assert error["reason"] == "prepare_failed"
+    if not timeout:
+        assert "123" in error["log_tail"]
+
+
+def test_prepare_block_reopen_and_restore(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    configure_install(env)
+    record = env.run()
+    for attempt in range(2):
+        if attempt:
+            pipeline.drive_task(env.config, pipeline.reopen_task(record))
+        assert record.state == State.FAILED
+        assert record.events.read({"state"})[-1]["reason"] == "dependency_change"
+        error = record.events.read({"error"})[-1]
+        assert error["changed_inputs"] == ["answer.txt"] and len(error["digest"]) == 64
+        assert "orch approve T1 --dependencies" in error["hint"]
+        assert not record.events.read({"check"}) and "accepted_prepare" not in record.meta
+        assert len(record.events.read({"prepare"})) == len(env.history()) == 1
+    path = Path(record.meta["worktree"]) / "answer.txt"
+    path.write_bytes((env.config.project("demo").repo / path.name).read_bytes())
+    pipeline.drive_task(env.config, pipeline.reopen_task(record))
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    assert len(record.events.read({"prepare"})) == 1 and not record.meta.get("accepted_prepare")
+
+
+def test_worker_restores_prepare_input(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    configure_install(env)
+    run_turn = pipeline._TaskDriver._run_worker_turn
+
+    def restore(driver: pipeline._TaskDriver, prompt: str, cwd: Path) -> WorkerTurn:
+        path = cwd / "answer.txt"
+        original = path.read_bytes()
+        turn = run_turn(driver, prompt, cwd)
+        assert path.read_bytes() != original
+        path.write_bytes(original)
+        return turn
+
+    monkeypatch.setattr(pipeline._TaskDriver, "_run_worker_turn", restore)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
+    assert len(record.events.read({"prepare"})) == 1
+    assert not record.events.read({"human", "error"})

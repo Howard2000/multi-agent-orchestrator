@@ -15,11 +15,12 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.message import Message
+from textual.suggester import SuggestFromList
 from textual.widgets import Button, DataTable, Input, Label, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
 from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
-                         EFFORTS, Limits, SANDBOXES, load_config)
+                         EFFORTS, Limits, Project, SANDBOXES, load_config)
 from orch.doctor import DoctorReport, run_doctor
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
@@ -55,7 +56,7 @@ PROJECT_FIELDS = {
                              choice("validation", "auto", ("auto", "orchestrator", "agent+verify")),
                              choice("worker_temp", "worktree", ("worktree", "inherit")),
                              Field("exclusive_tests", False, "bool"), Field("max_parallel_tasks", None, "int")],
-    "Guards": [Field("forbidden_paths", [], "lines"), Field("max_changed_files", 15, "int"),
+    "Guards": [Field("forbidden_paths", [], "lines"), Field("max_changed_files", Project.max_changed_files, "int"),
                Field("artifact_paths", [], "lines"), Field("standing_rules")],
     "Build": [Field("cmd", None, "command"), Field("cwd", "."), Field("timeout_min", 20, "int"),
               choice("error_parser", "msbuild", ("msbuild", "none")), Field("warning_baseline")],
@@ -112,7 +113,11 @@ class FieldControl(Vertical):
             else:
                 content = ", ".join(map(str, value)) if f.kind == "csv" and isinstance(value, list) else value
                 self.display_value = "" if content is None else str(content)
-                yield Input(self.display_value, id=ident, compact=True)
+                placeholder = ", ".join(f.choices)
+                if f.key in {"task_timeout_min", "token_budget_per_task"}:
+                    placeholder = "no limit"
+                yield Input(self.display_value, id=ident, compact=True, placeholder=placeholder,
+                            suggester=SuggestFromList(f.choices) if f.choices else None)
         note = Static("", classes="field-note", markup=False)
         note.display = False
         yield note
@@ -129,7 +134,7 @@ class FieldControl(Vertical):
             return (raw.splitlines() if f.kind == "lines" else raw or None), ""
         raw = self.query_one(Input).value
         if f.kind in ("csv", "int"):
-            if raw == "" and f.key == "max_parallel_tasks":
+            if raw == "" and f.default is None:
                 return None, ""
             minimum = 0 if f.key in ("auto_recover_driver", "unavailable_retries", "unavailable_backoff_s") else 1
             try:
@@ -194,7 +199,7 @@ class EntryDialog(Dialog):
         result = {}
         for control in self.query(FieldControl):
             value, error = control.read()
-            if error or (control.field.key in ("name", "cmd", "model", "use") and not value):
+            if error or (control.field.key in ("name", "cmd", "model", "effort", "use") and not value):
                 self.query_one("#entry-error", Static).update(error or f"{control.field.key} is required")
                 return
             result[control.field.key] = value
@@ -543,7 +548,7 @@ class SettingsView(Vertical):
         if self.section == "Profiles":
             base = ("profiles",)
             key = row
-            specs = [Field("name"), Field("model"), choice("effort", "medium", EFFORTS),
+            specs = [Field("name"), Field("model"), Field("effort", "medium", choices=EFFORTS),
                      choice("worker", "codex", tuple(self.worker_paths()))]
         elif self.section == "Tests":
             base = ("projects", self.scope, "tests")

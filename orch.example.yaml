@@ -54,13 +54,15 @@ routing:
 limits:
   max_parallel_workers: 2
   max_fix_rounds: 4
-  max_review_rounds: 3
-  turn_timeout_min: 30
-  task_timeout_min: 180
-  token_budget_per_task: 400000
+  max_review_rounds: 3  # Headless reviewer only.
+  turn_timeout_min: 120
+  task_timeout_min: null  # No limit. Excludes quota waits and project test lock waits.
+  token_budget_per_task: null  # No limit. Set a positive integer to cap each cycle.
+  # unavailable_retries: 2  # Per worker, planner or reviewer call.
+  # unavailable_backoff_s: [60, 300]
   # quota_default_wait_min: 30  # Wait when the error does not give a reset time.
   # quota_margin_s: 60  # Extra time to wait after a reported reset.
-  # quota_max_wait_h: 24  # Maximum cumulative quota wait per task driver invocation.
+  # quota_max_wait_h: 24  # Maximum quota wait per driver invocation or Autopilot run.
 
 # Use a read-only worker profile for reviews. Omit roles to keep claude -p.
 # roles:
@@ -74,16 +76,19 @@ limits:
 #   timeout_min: 20
 #   max_turns: 30
 #   max_diff_kb: 200
+#   quota_patterns: []  # Extra case-insensitive regexes for failed Claude calls.
+#   unavailable_patterns: []
 #   instructions: null
 #   env: {}
 
 # autopilot:
-#   max_tasks: 20
+#   max_tasks: null  # No submission cap within the milestone.
 #   worker_token_budget: 3000000
 #   planner_token_budget: 2000000
 #   planner_cost_budget_usd: null  # Optional cost limit.
-#   max_failures: 1  # Stop at the first failed task.
+#   max_failures: 3  # Stop after three parked tasks, excluding abandoned ones. null disables the cap.
 #   poll_interval_s: 10
+#   auto_restart: 1  # Server attempts after process death. A merge or manual resume resets the count. 0 disables.
 
 projects:
   cpp-app:
@@ -97,8 +102,11 @@ projects:
     isolation: worktree
     sandbox: workspace-write
     forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
-    max_changed_files: 15
+    max_changed_files: 50  # Audit guard against runaway changes.
     standing_rules: rules/example.md
+    # Install dependencies outside the sandbox in each worktree. List all files that affect installation.
+    # prepare:
+    #   - { cmd: npm.cmd ci, timeout_sec: 600, inputs: [package.json, package-lock.json] }
     # This ordered checks list replaces build and tests.
     # checks:
     #   - name: build
@@ -111,8 +119,13 @@ projects:
     #     cmd: ../Build/x64/Debug/App.exe --headless
     #     timeout_sec: 120
     #     timeout_is_pass: true
+    #     retry: 1  # Retry one failure unless aborted or timed out. Defaults to 0.
     #     exclusive: true
     #     pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
+    #   - name: balance
+    #     cmd: npm.cmd run balance
+    #     timeout_sec: 1200
+    #     run: requested  # Only for tasks with 'check: balance' in acceptance. Defaults to always.
     build:
       cmd: >-
         "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe"

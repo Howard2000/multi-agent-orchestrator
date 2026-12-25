@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from orch.config import Config
+from orch.config import CheckSpec, Config
 from orch.packs import MAX_FIXED_BYTES, PackError, review_pack
 from orch.pipeline import build_report
 from orch.states import State
@@ -35,6 +35,51 @@ def review(pipeline_env: PipelineEnv, tmp_path: Path, monkeypatch: pytest.Monkey
     record.update(state=State.AWAITING_REVIEW.value, round=1, worktree=str(wt.path),
                   base_commit=wt.base_commit, branch=wt.branch)
     return config, record, wt
+
+
+def test_files_hint_evidence(review: Review) -> None:
+    config, record, wt = review
+    paths = ["first.txt", "src/sub/demo.py", "tests/unit/demo.py", "src-extra/demo.py"]
+    for name in paths:
+        path = wt.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"changed\n")
+    assert "Outside the files hint" not in review_pack(config, record, wt).text
+    task = record.dir / "task.md"
+    text = task.read_text(encoding="utf-8")
+    task.write_text(text.replace("title: Example", "title: Example\nfiles_hint: [first.txt, src, 'tests/**/*.py']"),
+                    encoding="utf-8")
+    config.planner = replace(config.planner, max_diff_kb=0)
+    evidence = review_pack(config, record, wt).text.split("## Evidence")[1].split("## Diff")[0]
+    assert "Outside the files hint" in evidence and "Does the task need" in evidence
+    assert "- src-extra/demo.py" in evidence
+    assert all(name not in evidence for name in paths[:-1])
+
+
+def test_raw_line_endings_in_evidence(review: Review) -> None:
+    config, record, wt = review
+    (wt.path / "first.txt").write_bytes(b"original\r\n")
+    (wt.path / "delete.txt").write_bytes(b"different\n")
+    (wt.path / "new.txt").write_bytes(b"added\r\n")
+    pack = review_pack(config, record, wt)
+    evidence, patch = pack.text.split("## Evidence")[1].split("## Diff")
+    assert "Line endings changed" in evidence and "- first.txt" in evidence
+    assert "delete.txt" not in evidence and "new.txt" not in evidence
+    assert "-original\n+original\n" in patch and "\r\n" not in patch
+
+
+def test_flaky_and_unrequested_evidence(review: Review) -> None:
+    config, record, wt = review
+    config.project("demo").checks = [CheckSpec("lint", "lint"), CheckSpec("unit", "unit", run="requested"),
+                                     CheckSpec("balance", "balance", run="requested")]
+    record.events.append("check", round=1, name="unit", ok=True, exit=0, flaky=True, attempts=2,
+                         first_failure={"exit": 3, "log_path": "first.log", "issues": [
+                             {"file": "demo.py", "code": "E1", "msg": "unstable assertion"}]})
+    text = review_pack(config, record, wt).text
+    assert "Check unit: passed (flaky)" in text and "Acceptance check unit: passed (flaky)" in text
+    assert "First failure: exit=3" in text and "first.log" in text and "unstable assertion" in text
+    assert "Check balance: not requested" in text and "check: balance" in text
+    assert "Check unit: not requested" not in text and "Check lint: not requested" not in text
 
 
 def test_first_review_and_author_opt_in(review: Review) -> None:
@@ -204,3 +249,16 @@ def test_fixed_sections_never_truncated(review: Review) -> None:
         review_pack(config, record, wt)
     assert not (record.dir / "packs").exists()
     assert record.events.read() == before and record.state == State.AWAITING_REVIEW
+
+
+def test_dependency_evidence(review: Review) -> None:
+    config, record, wt = review
+    record.update(round=2)
+    original = review_pack(config, record, wt).text
+    record.events.append("human", round=1, action="reopen", by="cli")
+    assert review_pack(config, record, wt).text == original
+    record.events.append("human", round=1, action="accept_dependencies", by="demo",
+                         inputs=["demo.lock"], digest="abc")
+    text = review_pack(config, record, wt).text
+    evidence = text.split("## Evidence")[1].split("## Diff")[0]
+    assert "demo.lock accepted by demo" in evidence
