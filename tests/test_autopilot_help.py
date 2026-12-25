@@ -22,6 +22,8 @@ CASES = {
     "baseline_failed:unit": "starting tree failed unit",
     "budget:worker_token_budget": "autopilot.worker_token_budget (101 used, 100 allowed)",
     "blocked:A,B": "A, B",
+    "parked:A,B": "parked tasks",
+    "max_failures:A,B": "autopilot.max_failures",
     "audit_violation:T-7": "protected.txt",
     "task_over_budget:T-7": "limits.token_budget_per_task",
     "review_rounds:T-7": "limits.max_review_rounds",
@@ -69,6 +71,11 @@ def test_every_produced_reason_has_a_case() -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "_Stop":
             collect(node.args[0])
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self.park":
+            if any(kw.arg == "failed" for kw in node.keywords):
+                reasons.add("task_failed")
+            else:
+                collect(node.args[1])
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "stop_reason"
                                                 for t in ast.walk(node.targets[0])):
             if not isinstance(node.value, ast.Name) and not (isinstance(node.value, ast.Constant)
@@ -84,7 +91,8 @@ def test_every_produced_reason_has_a_case() -> None:
             for statement in ast.walk(node):
                 if isinstance(statement, ast.Assign) and ast.unparse(statement.targets[0]) == "reason":
                     collect(statement.value)
-    assert reasons == {reason.partition(":")[0] for reason in CASES}
+    # Old state files can still contain a task_over_budget stop.
+    assert reasons | {"task_over_budget"} == {reason.partition(":")[0] for reason in CASES}
 
 
 def run_data(reason: str) -> dict[str, Any]:
@@ -142,11 +150,10 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
             Command("orch autopilot resume demo --goal M1", human_only=True),
         ]
         assert "Pass only if the changes are acceptable" in result.summary
+        assert "orch review T-7 --request-changes <file>" in result.summary
         if reason == "review_rounds:T-7":
-            assert "blocks --request-changes" in result.summary
+            assert "headless reviewer" in result.summary
             assert "raise limits.max_review_rounds and resume to apply the pending review" in result.summary
-        else:
-            assert "orch review T-7 --request-changes <file>" in result.summary
     if reason.startswith("integration_verify_failed"):
         assert result.log == "verify.unit.log"
         assert [c.command for c in result.commands] == ["orch reopen T-7", "orch autopilot resume demo --goal M1"]
@@ -160,6 +167,21 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
         assert "--profile quick" in result.commands[0].command
         assert "Sandbox setup failed" in result.summary and "Repair the demo sandbox" in result.summary
         assert "Additional diagnostics" not in result.summary
+
+
+@pytest.mark.parametrize("status,reason", [
+    ("running", ""), ("stopped", "parked:A,B,C"), ("stopped", "max_failures:A,B,C"),
+])
+def test_parked_commands(tmp_path: Path, status: str, reason: str) -> None:
+    run = run_data(reason) | dict(status=status, parked={"A": "audit_violation", "B": "dependency_change",
+                                                      "C": "integration_verify_failed"})
+    result = explain(run, TaskStore(tmp_path))
+    assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]
+    assert list(result.parked) == ["A", "B", "C"]
+    assert result.parked["A"].commands[-1] == Command("orch review A --pass", human_only=True)
+    assert result.parked["B"].commands[-1] == Command("orch approve B --dependencies", human_only=True)
+    assert result.parked["C"].commands == [Command("orch reopen C")]
+    assert "undone" in result.parked["C"].summary
 
 
 def test_missing_files_unknown_and_dead(tmp_path: Path) -> None:
@@ -212,6 +234,11 @@ def test_review_failure_and_failed_rollback(tmp_path: Path) -> None:
     task.append("error", reason="integration_verify_failed", step="lint", message="could not roll back demo")
     result = explain(run_data("integration_verify_failed:T-7"), store)
     assert "Rollback failed" in result.summary and "undone" not in result.summary
+    task.append("state", to="failed", reason="integration_conflict", rollback_failed=True)
+    result = explain(run_data("integration_conflict:T-7"), store)
+    assert "Rollback failed" in result.summary
+    assert "inspect and clean the integration checkout before reopening" in result.summary.lower()
+    assert "task worktree" not in result.summary
 
 
 @pytest.mark.parametrize(("status", "phrase", "resume"), [

@@ -130,6 +130,10 @@ When a worker runs out of quota, affected tasks pause until the window resets an
 
 Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and, by default, review changes. It then merges and verifies reviewed tasks on the milestone's integration branch.
 
+If a task needs attention, Autopilot parks it and continues with independent tasks. Its dependents wait until it merges. Run `orch autopilot status` to see the parked tasks, reasons and suggested commands. After addressing them, use `orch autopilot resume cpp-app --goal demo` when the run has stopped. Manual resume rechecks each task. An automatic restart keeps the parked list.
+
+New runs stop after three parked tasks by default, excluding abandoned tasks. Set `autopilot.max_failures` to `null` to disable this limit. `autopilot.max_tasks` defaults to `null` for the entire milestone. Tasks that pass checks over their own token budget still get reviewed. Run budgets still apply and stay unchanged on resume.
+
 Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
 
 If the planner or reviewer is temporarily unavailable, Autopilot retries twice by default, after 60 and 300 seconds. For quota errors it waits until the reset plus a minute, or 30 minutes if the reset is unknown. Quota waits total at most 24 hours per run by default. Failed calls count toward the budget. Check `orch autopilot status` for the reason and retry time. Direct `orch planner spec` and `orch planner review` commands report the error immediately.

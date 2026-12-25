@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 import pytest
 import yaml
 
-from orch import autopilot, integration, planner, prepare, verified
+from orch import autopilot, integration, ops, planner, prepare, verified, worktree
 from orch.config import (
     AntigravityConfig, CheckSpec, ClaudeCodeConfig, Config, PrepareSpec, Profile, ReviewerConfig, RoutingRule,
 )
@@ -27,7 +27,7 @@ from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
 from orch.workers import WorkerTurn
 from orch.workers.claude_code import ClaudeCodeWorker
-from orch.worktree import git
+from orch.worktree import WorktreeError, create_worktree, git
 from test_pipeline import PipelineEnv, pipeline_env, unstable_command
 
 
@@ -79,9 +79,11 @@ class Scenario:
             record.update(state="merged", base_branch="main")
         elif state in {"failed", "abandoned"}:
             record.transition(State(state), reason="worker_error")
-        elif state == "audit_violation":
+        elif state == "dependency_change":
+            record.transition(State.FAILED, reason=state)
+        elif state in {"audit_violation", "over_budget"}:
             record.update(state="coding")
-            record.transition(State.AWAITING_REVIEW, reason=state)
+            record.transition(State.AWAITING_REVIEW, reason=state, over_budget=state == "over_budget")
         else:
             record.update(state=state)
         return 10
@@ -169,13 +171,11 @@ def test_override(scenario: Scenario) -> None:
 
 @pytest.mark.parametrize("state,reason", [
     ("approved", "foreign_state:A"), ("foreign_merge", "foreign_state:A"),
-    ("abandoned", "abandoned:A"), ("failed", "task_failed:A:worker_error"),
-    ("audit_violation", "audit_violation:A"),
 ])
 def test_task_stops(scenario: Scenario, state: str, reason: str) -> None:
     scenario.states["A"] = state
     result = scenario.stopped(reason)
-    assert result.counters["failures"] == (state == "failed")
+    assert not result.parked and result.counters["failures"] == 0
     stopped = scenario.env.store.load("A").events.read({"autopilot"})[-1]
     assert stopped["step"] == "stopped" and stopped["reason"] == reason
     scenario.planner.review_task.assert_not_called()
@@ -188,43 +188,260 @@ def test_existing_over_budget_task(scenario: Scenario) -> None:
     plan(s.env, {"id": record.id})
     record.update(state="coding", base_branch="dev/m1")
     record.transition(State.AWAITING_REVIEW, over_budget=True)
-    result = s.stopped(f"task_over_budget:{record.id}")
-    assert result.counters["planner_calls"] == 0
+    result = s.run()
+    assert result.status == "completed" and not result.parked
+    assert result.counters["planner_calls"] == result.counters["tasks_merged"] == 1
     s.planner.write_spec.assert_not_called()
-    s.planner.review_task.assert_not_called()
-    assert record.events.read({"autopilot"})[-1]["reason"] == result.stop_reason
+    reviewed, = [e for e in record.events.read({"autopilot"}) if e["step"] == "reviewed"]
+    assert reviewed["over_budget"] is True
 
 
-def test_failure_skips_dependent(scenario: Scenario) -> None:
+def independent_plan(s: Scenario) -> None:
+    plan(s.env, {"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C"},
+         {"id": "D", "depends_on": ["B"]})
+
+
+@pytest.mark.parametrize("reason", [
+    "abandoned", "audit_violation", "worker_error", "dependency_change", "review_rounds",
+    "integration_verify_failed", "integration_conflict",
+])
+def test_park_one_task(scenario: Scenario, reason: str) -> None:
     s = scenario
-    plan(s.env, {"id": "A"}, {"id": "B", "depends_on": ["A"]}, {"id": "C"})
+    independent_plan(s)
+    if reason == "review_rounds":
+        s.env.config.limits.max_review_rounds = 1
+        s.verdicts = ["changes_requested", "changes_requested"]
+    elif reason.startswith("integration_"):
+        def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+            if task_id == "A":
+                store.load(task_id).transition(State.FAILED, reason=reason)
+                return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False, reason, [])
+            return s.merge(config, store, task_id, **kwargs)
+
+        s.integration.merge_task.side_effect = merge
+    else:
+        s.states["A"] = "failed" if reason == "worker_error" else reason
+    state = s.stopped("parked:A")
+    assert state.parked == {"A": reason}
+    assert state.counters["failures"] == int(reason != "abandoned")
+    assert state.submitted_ids == ["A", "C"] and state.counters["tasks_merged"] == 1
+    assert s.env.store.load("C").state == State.MERGED
+    assert not s.env.store.exists("B") and not s.env.store.exists("D")
+    parked, = [e for e in s.events.read() if e["step"] == "parked"]
+    assert parked["task_id"] == "A" and parked["reason"] == reason
+    if reason == "audit_violation":
+        assert not s.env.store.load("A").events.read({"review"})
+        assert [c.args[2] for c in s.planner.review_task.call_args_list] == ["C"]
+    calls = state.counters["planner_calls"]
+    launches = s.launches.copy()
+    unchanged = s.run(mode="resume")
+    assert unchanged.stop_reason == "parked:A" and unchanged.parked == state.parked
+    assert unchanged.counters["planner_calls"] == calls and s.launches == launches
+    assert unchanged.counters["failures"] == state.counters["failures"]
+    if reason == "review_rounds":
+        s.env.config.limits.max_review_rounds = 2
+        assert s.run(mode="resume").status == "completed"
+        assert s.env.store.load("A").meta["review_rounds"] == 2
+
+
+@pytest.mark.parametrize("action", ["pass", "coding", "awaiting_review"])
+def test_resume_after_human_action(scenario: Scenario, action: str) -> None:
+    s = scenario
+    independent_plan(s)
+    s.states["A"] = "audit_violation" if action == "pass" else "failed"
+    s.stopped("parked:A")
+    if action == "pass":
+        ops.review(s.env.config, s.env.store, "A", verdict="pass", by="cli")
+    else:
+        s.env.store.load("A").update(worktree=str(s.env.root))
+        s.states["A"] = action
+        ops.reopen(s.env.config, s.env.store, "A", by="cli", launch=s.launch)
+
+    def finish(seconds: float) -> None:
+        assert action == "coding"
+        s.env.store.load("A").transition(State.AWAITING_REVIEW)
+
+    resumed = s.run(mode="resume", sleep=finish)
+    assert resumed.status == "completed" and resumed.parked == {}
+    assert resumed.counters["failures"] == 0 and resumed.submitted_ids == ["A", "C", "B", "D"]
+    assert [c.args[2] for c in s.integration.merge_task.call_args_list] == ["C", "A", "B", "D"]
+
+
+@pytest.mark.parametrize("limit,reason", [
+    ("default", "max_failures:B,C,D"), (2, "max_failures:B,C"), (None, "parked:A,B,C,D"),
+])
+def test_failure_limit(scenario: Scenario, limit: int | str | None, reason: str) -> None:
+    s = scenario
+    plan(s.env, *({"id": i} for i in "ABCDE"))
+    if limit != "default":
+        s.env.config.autopilot.max_failures = limit
+    s.states.update(A="abandoned", B="audit_violation", C="failed", D="dependency_change")
+    result = s.stopped(reason)
+    assert result.counters["failures"] == len(result.parked) - 1
+    assert s.launches == list("ABCDE" if limit is None else "ABC" if limit == 2 else "ABCD")
+
+
+def test_human_merge_releases_dependents_before_failure_limit(scenario: Scenario) -> None:
+    s = scenario
+    independent_plan(s)
     s.env.config.autopilot.max_failures = 2
     s.states["A"] = "failed"
-    state = s.stopped("task_failed:A:worker_error")
+
+    def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+        if task_id == "C":
+            # A person finished A while C was being integrated. Both are on
+            # the parked list when the loop next checks the failure cap.
+            store.load("A").update(state="merged", integration_branch="dev/m1")
+            store.load("C").transition(State.FAILED, reason="integration_conflict")
+            return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False,
+                                                 "integration_conflict", [])
+        return s.merge(config, store, task_id, **kwargs)
+
+    s.integration.merge_task.side_effect = merge
+    result = s.stopped("parked:C")
+    assert result.parked == result.failed_ids == {"C": "integration_conflict"}
+    assert result.counters["failures"] == 1
+    assert s.launches == ["A", "C", "B", "D"]
+    assert s.env.store.load("B").state == s.env.store.load("D").state == State.MERGED
+
+
+def test_parked_summary_in_plan_order(scenario: Scenario) -> None:
+    s = scenario
+    plan(s.env, {"id": "C"}, {"id": "A", "start": "2026-01-01", "days": 1})
+    s.states.update(A="failed", C="abandoned")
+    s.stopped("parked:C,A")
     assert s.launches == ["A", "C"]
-    assert state.counters["failures"] == state.counters["tasks_merged"] == 1
 
 
-@pytest.mark.parametrize("rounds,reason", [(2, "completed"), (1, "review_rounds:A")])
-def test_review_cycles(scenario: Scenario, rounds: int, reason: str) -> None:
-    scenario.env.config.limits.max_review_rounds = rounds
-    scenario.verdicts = ["changes_requested", "changes_requested", "pass"]
+def test_unlimited_default_milestone(scenario: Scenario) -> None:
+    plan(scenario.env, *({"id": f"T{i}"} for i in range(21)))
     state = scenario.run()
-    assert state.stop_reason == reason
-    assert state.status == ("completed" if rounds == 2 else "stopped")
-    assert scenario.env.store.load("A").meta["review_rounds"] == rounds
+    assert state.status == "completed" and state.counters["tasks_merged"] == 21
 
 
-@pytest.mark.parametrize("failure", ["integration_verify_failed", "integration_conflict", "integration_error"])
-def test_integration_stops(scenario: Scenario, failure: str) -> None:
-    merge = scenario.integration.merge_task
-    if failure == "integration_error":
-        merge.side_effect = integration.IntegrationError("unregistered branch")
+def test_park_and_external_block(scenario: Scenario) -> None:
+    s = scenario
+    plan(s.env, {"id": "A", "depends_on": ["outside"]}, {"id": "B"}, {"id": "C"})
+    s.states["B"] = "failed"
+    state = s.stopped("blocked:outside")
+    assert state.parked == {"B": "worker_error"} and s.launches == ["B", "C"]
+
+
+def test_review_cycles(scenario: Scenario) -> None:
+    scenario.env.config.limits.max_review_rounds = 2
+    scenario.verdicts = ["changes_requested", "changes_requested", "pass"]
+    assert scenario.run().status == "completed"
+    assert scenario.env.store.load("A").meta["review_rounds"] == 2
+
+
+def test_dependency_change_at_approval(scenario: Scenario) -> None:
+    s = scenario
+    independent_plan(s)
+
+    def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
+        if task_id == "A":
+            store.load("A").transition(State.FAILED, reason="dependency_change")
+            raise ops.OpsError("dependency_change", 409)
+        return s.merge(config, store, task_id, **kwargs)
+
+    s.integration.merge_task.side_effect = merge
+    assert s.stopped("parked:A").parked == {"A": "dependency_change"}
+    assert s.launches == ["A", "C"] and s.env.store.load("C").state == State.MERGED
+
+
+def test_integration_stops(scenario: Scenario) -> None:
+    independent_plan(scenario)
+    scenario.integration.merge_task.side_effect = integration.IntegrationError("unregistered branch")
+    scenario.stopped("integration_error:A")
+    assert scenario.events.tail(2)[0]["step"] == "error" and scenario.launches == ["A"]
+
+
+@pytest.mark.parametrize("failure,problem", [
+    ("integration_verify_failed", None), ("integration_verify_failed", "reset"),
+    ("integration_conflict", None), ("integration_conflict", "reset"), ("integration_conflict", "status"),
+])
+def test_real_merge_rollback(scenario: Scenario, failure: str, problem: str | None) -> None:
+    s = scenario
+    independent_plan(s)
+    project = s.env.config.project("demo")
+    entry = integration.create(s.env.config, "demo", "M1", by="autopilot")
+    target = Path(entry.worktree)
+    conflict = failure == "integration_conflict"
+    for task_id in ("A", "C"):
+        record = s.env.store.create(replace(parse_task(s.env.spec), id=task_id), "quick")
+        wt = create_worktree(project.repo, project.worktree_root, task_id, entry.branch)
+        record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
+                      base_commit=wt.base_commit, base_branch=entry.branch)
+        (wt.path / f"{task_id}.txt").write_text(task_id, encoding="utf-8")
+        if conflict and task_id == "A":
+            (wt.path / "answer.txt").write_bytes(b"task change\n")
+        record.events.append("review", verdict="pass")
+    s.integration.merge_task.side_effect = integration.merge_task
+    if conflict:
+        (target / "answer.txt").write_bytes(b"integration change\n")
+        git(["commit", "-am", "other integration work"], target)
     else:
-        merge.side_effect = None
-        merge.return_value = integration.IntegrationResult("A", "dev/m1", "c", None, False, False, failure, [])
-    scenario.stopped(f"{failure}:A")
-    assert scenario.events.tail(2)[0]["step"] == ("error" if failure == "integration_error" else "merge_failed")
+        command = '{python} -c "from pathlib import Path; assert not Path(\'A.txt\').exists()"'
+        project.checks = [CheckSpec("unit", command)]
+    pre = git(["rev-parse", "HEAD"], target).strip()
+    reset_attempted = False
+
+    def checked_git(args: list[str], cwd: Path, *, check: bool = True) -> str:
+        nonlocal reset_attempted
+        if cwd == target:
+            if problem == "reset" and args == ["merge", "--abort"]:
+                # Simulate a failed unchecked abort so the index stays conflicted.
+                assert not check
+                return ""
+            if args[:2] == ["reset", "--merge" if conflict else "--hard"]:
+                reset_attempted = True
+                if problem == "reset":
+                    raise WorktreeError("demo rollback failure")
+            if problem == "status" and reset_attempted and args[0] == "status":
+                raise WorktreeError("demo status failure")
+        return git(args, cwd, check=check)
+
+    with patch.object(worktree, "git", checked_git), patch.object(integration, "git", checked_git):
+        result = s.stopped(f"{failure}:A" if problem else "parked:A")
+    a = s.env.store.load("A")
+    assert reset_attempted and a.state == State.FAILED and Path(a.meta["worktree"]).is_dir()
+    assert a.events.read({"state"})[-1]["rollback_failed"] is bool(problem)
+    if problem:
+        assert not result.parked and s.env.store.load("C").state == State.AWAITING_HUMAN
+        message = a.events.read({"error"})[-1]["message"]
+        assert f"could not roll back {target} to {pre}" in message
+        if problem == "status":
+            assert "demo status failure" in message
+        elif conflict:
+            assert git(["ls-files", "--unmerged"], target)
+    else:
+        assert result.parked == {"A": failure}
+        assert (target / "C.txt").is_file() and not (target / "A.txt").exists()
+        assert not ops._ancestor(project.repo, a.meta["commit"], f"refs/heads/{entry.branch}")
+        assert s.env.store.load("C").state == State.MERGED
+
+
+@pytest.mark.parametrize("pending,legacy", [(False, False), (True, False), (False, True)])
+def test_saved_rollback_failure(scenario: Scenario, pending: bool, legacy: bool) -> None:
+    s = scenario
+    independent_plan(s)
+    state = dead_run(s)
+    record = s.env.store.create(replace(parse_task(s.env.spec), id="A"), "quick")
+    record.update(state="failed", base_branch=state.branch)
+    if legacy:
+        failure = "integration_verify_failed"
+        record.events.append("state", to="failed", reason=failure)
+        record.events.append("error", reason=failure, message="could not roll back demo")
+    else:
+        failure = "integration_conflict"
+        record.events.append("state", to="failed", reason=failure, rollback_failed=True)
+    if pending:
+        state.pending_action = "merged"
+        state.current_task = "A"
+        autopilot._write(s.directory, state)
+    result = s.stopped(f"{failure}:A")
+    assert not result.parked and not s.launches and not result.pending_action
+    assert any(e.get("recovered") for e in s.events.read() if e["step"] == "merge_failed") == pending
 
 
 @pytest.mark.parametrize("job", ["spec", "review"])
@@ -247,6 +464,8 @@ def test_planner_error_usage(scenario: Scenario, job: str) -> None:
 def test_budgets(scenario: Scenario, name: str, limit: float, submitted: int, merged: int) -> None:
     s = scenario
     setattr(s.env.config.autopilot, name, limit)
+    if name == "worker_token_budget":
+        s.states["A"] = "over_budget"
     plan(s.env, {"id": "A"}, {"id": "B"})
     state = s.stopped("budget:" + name)
     assert state.counters["tasks_submitted"] == submitted
@@ -827,12 +1046,56 @@ def dead_run(s: Scenario) -> autopilot.RunState:
     return state
 
 
+@pytest.mark.parametrize("pending", [False, True])
+def test_restart_with_parked_task(scenario: Scenario, pending: bool) -> None:
+    s = scenario
+    s.states["A"] = "failed"
+    stopped = s.stopped("parked:A")
+    independent_plan(s)
+    if pending:
+        # The process died after the integration transaction but before parking.
+        s.env.store.load("A").events.append("state", to="failed", reason="integration_conflict")
+        stopped.pending_action = "merged"
+        stopped.current_task = "A"
+        stopped.parked.clear()
+        stopped.failed_ids.clear()
+        stopped.counters["failures"] = 0
+        stopped.waiting = dict(reason="unavailable", attempt=1, until="2099-01-01T00:00:00Z")
+        stopped.unavailable_attempts = 1
+        s.events.append("autopilot", step="resumed")
+    autopilot._write(s.directory, replace(stopped, status="running", pid=0, stop_reason=None))
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(s.env.config)
+        processes.Popen.assert_called_once()
+    result = s.run(mode="handoff")
+    assert result.stop_reason == "parked:A" and s.launches == ["A", "C"]
+    assert result.parked == {"A": "integration_conflict" if pending else "worker_error"}
+    assert result.counters["failures"] == 1 and result.counters["tasks_merged"] == 1
+    assert not result.waiting and not result.unavailable_attempts
+    steps = [e["step"] for e in s.events.read()]
+    assert steps[steps.index("auto_restarted"):].count("parked") == int(pending)
+
+
+def test_restart_parking_does_not_reset_restart_limit(scenario: Scenario) -> None:
+    s = scenario
+    dead_run(s)
+    s.states["A"] = "failed"
+    with patch.object(autopilot, "subprocess") as processes:
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(s.env.config)
+    result = s.run(mode="handoff")
+    assert result.stop_reason == "parked:A" and result.restarts == 1
+
+
 def test_restart_once_and_manual_resume_legacy(scenario: Scenario) -> None:
     s = scenario
     config = s.env.config
     state = dead_run(s)
     data = asdict(state)
-    for key in ("waiting", "restarts", "quota_wait_s", "unavailable_attempts"):
+    state.budgets.update(max_tasks=20, max_failures=1)
+    data["budgets"] = state.budgets
+    for key in ("waiting", "restarts", "quota_wait_s", "unavailable_attempts", "parked", "parked_reviews"):
         del data[key]
     (s.directory / "state.json").write_text(json.dumps(data), encoding="utf-8")
     config.autopilot.planner_token_budget = 100
@@ -848,7 +1111,7 @@ def test_restart_once_and_manual_resume_legacy(scenario: Scenario) -> None:
         assert run["started"] == state.started and run["milestone"] == "M1"
         assert s.events.tail(1)[0]["step"] == "auto_restarted"
         _, resumed = autopilot.launch_background(config, "demo", "M1", resume=True)
-        assert resumed.restarts == 0
+        assert resumed.restarts == 0 and resumed.parked == {} and resumed.budgets == state.budgets
 
 
 def test_restart_again_after_merge(scenario: Scenario) -> None:

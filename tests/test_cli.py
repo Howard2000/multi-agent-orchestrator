@@ -20,7 +20,7 @@ from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import git
-from test_autopilot import Scenario
+from test_autopilot import Scenario, plan
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
 from test_planner import history, make_plan, planner_env
 
@@ -694,6 +694,36 @@ def test_autopilot_foreground_completed(autopilot_env: PipelineEnv, monkeypatch:
     assert invoke(s.env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 0
     assert "completed" in capsys.readouterr().out
     assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED
+
+
+def test_parked_status_and_show(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = autopilot_env
+    env.config.planner = replace(env.config.planner, executable=sys.executable)
+    s = Scenario(env)
+    plan(env, {"id": "A"}, {"id": "B"}, {"id": "C"})
+    s.states.update(A="audit_violation", B="dependency_change")
+    state = s.stopped("parked:A,B")
+    for status in ("stopped", "running"):
+        state.status = status
+        if status == "running":
+            state.stop_reason = None
+        autopilot._write(s.directory, state)
+        assert invoke(env, "autopilot", "status") == 0
+        output = capsys.readouterr().out
+        assert "Parked: A, B" in output.splitlines()[0]
+        assert "orch review A --pass" in output and "orch approve B --dependencies" in output
+        assert output.count("orch autopilot resume demo --goal M1") == 1
+        assert invoke(env, "autopilot", "status", "--json") == 0
+        run, = json.loads(capsys.readouterr().out)
+        assert run["status"] == status and run["parked"] == state.parked
+        assert list(run["explanation"]["parked"]) == ["A", "B"]
+        args = ("autopilot", "show", "demo", "--goal", "M1")
+        assert invoke(env, *args) == 0
+        output = capsys.readouterr().out
+        assert "Parked: A (audit_violation)" in output and "Parked: B (dependency_change)" in output
+        assert invoke(env, *args, "--json") == 0
+        view = json.loads(capsys.readouterr().out)
+        assert view["run"]["parked"] == state.parked and not view["ready"]
 
 
 def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:

@@ -384,7 +384,9 @@ class ConfigDoc:
             raise ConfigError(f"{self.path}: a field path is required")
         if default is _MISSING:
             default = self._default(path)
-        if (value is None or value == default) and _lookup(self._original_data, path, _MISSING) is _MISSING:
+        # Explicit null disables the failure cap. Omitting it restores the default.
+        omit_null = value is None and path != ("autopilot", "max_failures")
+        if (omit_null or value == default) and _lookup(self._original_data, path, _MISSING) is _MISSING:
             if _lookup(self.data, path, _MISSING) is not _MISSING:
                 self.remove(path)
             return

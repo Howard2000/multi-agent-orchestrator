@@ -221,6 +221,8 @@ def _print_acceptance(view: dict[str, Any]) -> None:
     run = view["run"]
     if run:
         print(f"Run: {run['status']}  {run.get('stop_reason') or ''}" + (" (dead)" if run["dead"] else ""))
+        for task_id, reason in run.get("parked", {}).items():
+            print(f"Parked: {task_id} ({reason})")
         print(f"Usage: {run.get('usage', {})}  Budgets: {run.get('budgets', {})}")
     else:
         print("Run: none")
@@ -242,6 +244,15 @@ def _print_acceptance(view: dict[str, Any]) -> None:
         print(f"Blocked: {reason}")
     if view["incomplete"]:
         print("Incomplete: " + ", ".join(view["incomplete"]))
+
+
+def _print_explanation(entry: dict[str, Any]) -> None:
+    print(f"  {entry['summary']}")
+    if entry["log"]:
+        print(f"  Log: {entry['log']}")
+    for suggestion in entry["commands"]:
+        prefix = "[human only] " if suggestion["human_only"] else ""
+        print(f"  {prefix}{suggestion['command']}")
 
 
 def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
@@ -289,17 +300,17 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             print("No autopilot runs.")
         else:
             for run in runs:
-                print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}")
+                parked = run.get("parked", {})
+                attention = "  Parked: " + ", ".join(parked) if parked else ""
+                print(f"{run['project']}/{run['milestone']}  {run['status']}  {run['branch']}{attention}")
                 print(f"  current task: {run['current_task'] or '-'}  stop reason: {run['stop_reason'] or '-'}")
                 if waiting := run.get("waiting"):
                     print(f"  waiting for {waiting['reason']} until {waiting['until']} (retry {waiting['attempt']})")
                 if explanation := run.get("explanation"):
-                    print(f"  {explanation['summary']}")
-                    if explanation["log"]:
-                        print(f"  Log: {explanation['log']}")
-                    for suggestion in explanation["commands"]:
-                        prefix = "[human only] " if suggestion["human_only"] else ""
-                        print(f"  {prefix}{suggestion['command']}")
+                    for task_id, entry in explanation["parked"].items():
+                        print(f"  {task_id} ({parked[task_id]})")
+                        _print_explanation(entry)
+                    _print_explanation(explanation)
                 for group in ("counters", "usage", "budgets"):
                     print(f"  {group}: " + ", ".join(f"{k}={v}" for k, v in run[group].items()))
                 for command in run.get("review_commands", []):

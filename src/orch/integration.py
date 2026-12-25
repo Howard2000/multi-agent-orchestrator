@@ -378,8 +378,8 @@ def verify_baseline(config: Config, project_name: str, branch: str, out: Path, *
                               logs[-1] if logs else None, flaky=flaky)
 
 
-def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
-    record.transition(State.FAILED, reason=reason)
+def _fail(record: TaskRecord, branch: str, reason: str, *, rollback_failed: bool = False, **details: str) -> None:
+    record.transition(State.FAILED, reason=reason, rollback_failed=rollback_failed)
     record.events.append("error", None, branch=branch, reason=reason, **details)
     (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
 
@@ -425,10 +425,19 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                                              method="ff-only" if method == "rebase" else method,
                                              message=f"{task_id}: {record.meta['title']}")
         except WorktreeError as exc:
-            # merge_into_base and rebase_task abort their own in-progress operations.
+            # A failed abort can leave conflicts in the index without moving HEAD.
             _check_target(config, project, branch, target, pre)
+            message = str(exc)
+            rollback_problem = ""
+            try:
+                if git(["status", "--porcelain", "--untracked-files=no"], target):
+                    rollback_problem = "integration checkout is still dirty"
+            except WorktreeError as status_error:
+                rollback_problem = f"could not check integration checkout status: {status_error}"
+            if rollback_problem:
+                message += f"; could not roll back {target} to {pre}: {rollback_problem}"
             reason = "integration_conflict"
-            _fail(record, branch, reason, message=str(exc))
+            _fail(record, branch, reason, rollback_failed=bool(rollback_problem), message=message)
             return IntegrationResult(task_id, branch, commit, None, False, False, reason, logs)
 
         reused_from = _reuse(config, project, target, merged, record) if verify and reuse else None
@@ -445,13 +454,15 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             failure = _verify(config, project, target, record.dir / "integration", logs, on_result=record_check)
         if failure:
             step, log, message = failure
+            rollback_failed = False
             try:
                 _check_target(config, project, branch, target, merged)
                 git(["reset", "--hard", pre], target)
             except (IntegrationError, WorktreeError, LockError) as exc:
+                rollback_failed = True
                 message += f"; could not roll back {target} to {pre}: {exc}"
             reason = "integration_verify_failed"
-            _fail(record, branch, reason, step=step, log=log, message=message)
+            _fail(record, branch, reason, rollback_failed=rollback_failed, step=step, log=log, message=message)
             return IntegrationResult(task_id, branch, commit, merged, False, False, reason, logs)
 
         _check_target(config, project, branch, target, merged)

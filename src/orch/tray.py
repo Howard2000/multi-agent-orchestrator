@@ -101,6 +101,10 @@ class Notification:
     key: str
 
 
+def _parked_prefix(run: dict[str, Any]) -> str:
+    return f"autopilot:{run['project']}:{run['milestone']}:parked:{run.get('started', '')}:"
+
+
 class NotificationTracker:
     def __init__(self, path: Path, kinds: Iterable[str]) -> None:
         self.path = path
@@ -145,12 +149,22 @@ class NotificationTracker:
             self._muted = muted
 
     def _current(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]],
-                 autopilot_runs: Iterable[dict[str, Any]]) -> Iterable[tuple[Notification, str]]:
+                 runs: list[dict[str, Any]]) -> Iterable[tuple[Notification, str]]:
+        parked = {task_id for run in runs for task_id in run.get("parked", {})}
+        # Resume clears the parked list until selection has revisited each task.
+        for run in runs:
+            if run["status"] == "running":
+                prefix = _parked_prefix(run)
+                parked.update(key.removeprefix(prefix) for key in self._seen if key.startswith(prefix))
+        # The task view may see the failure one poll before the loop parks it.
+        active = {run.get("current_task") for run in runs
+                  if run["status"] == "running" and not run.get("dead")}
         for task in tasks:
             kind = task["state"]
             task_id = task["id"]
             message = f"{task.get('project') or ''}: {task.get('title') or ''}"
-            if kind in self.kinds and kind in {"awaiting_review", "awaiting_human", "failed"}:
+            if (task_id not in parked and task_id not in active and kind in self.kinds
+                    and kind in {"awaiting_review", "awaiting_human", "failed"}):
                 key = f"{task_id}:{kind}"
                 title = f"{task_id} {kind.replace('_', ' ')}"
                 if kind in {"awaiting_review", "failed"}:
@@ -162,18 +176,20 @@ class NotificationTracker:
                 yield Notification(title, message, key), task_id
             if "driver_dead" in self.kinds and task.get("driver_dead"):
                 yield Notification(f"{task_id} driver died", message, f"{task_id}:driver_dead"), task_id
-        if "autopilot" in self.kinds:
-            for run in autopilot_runs:
-                status = run["status"]
-                if run.get("dead") and run.get("restart_status") not in {"pending", "restarting"}:
-                    status = "dead"
-                if status in {"completed", "stopped", "dead"}:
-                    milestone = run["milestone"]
-                    title = f"Autopilot {milestone} {status}"
-                    if status == "stopped":
-                        title += f" ({run['stop_reason']})"
-                    key = f"autopilot:{run['project']}:{milestone}:{status}:{run['updated']}"
-                    yield Notification(title, run["project"], key), milestone
+        for run in runs:
+            milestone = run["milestone"]
+            for task_id, reason in run.get("parked", {}).items():
+                title = f"Autopilot {milestone} parked {task_id} ({reason})"
+                yield Notification(title, run["project"], _parked_prefix(run) + task_id), task_id
+            status = run["status"]
+            if run.get("dead") and run.get("restart_status") not in {"pending", "restarting"}:
+                status = "dead"
+            if status in {"completed", "stopped", "dead"}:
+                title = f"Autopilot {milestone} {status}"
+                if status == "stopped":
+                    title += f" ({run['stop_reason']})"
+                key = f"autopilot:{run['project']}:{milestone}:{status}:{run['updated']}"
+                yield Notification(title, run["project"], key), milestone
         if "quota" in self.kinds:
             for block in quota_blocks:
                 worker, until = block["worker"], block["until"]
@@ -183,10 +199,15 @@ class NotificationTracker:
 
     def update(self, tasks: list[dict[str, Any]], quota_blocks: list[dict[str, Any]],
                autopilot_runs: Iterable[dict[str, Any]] = ()) -> list[Notification]:
-        current = {notice.key: (notice, label) for notice, label in self._current(tasks, quota_blocks, autopilot_runs)}
+        runs = list(autopilot_runs) if "autopilot" in self.kinds else []
         with self._lock:
+            current = {notice.key: (notice, label) for notice, label in self._current(tasks, quota_blocks, runs)}
             now = datetime.now(timezone.utc).isoformat()
             seen = {key: self._seen.get(key, now) for key in current}
+            # A manual resume briefly clears the list. Remember notices until
+            # the run is replaced, including across tray and process restarts.
+            prefixes = tuple(_parked_prefix(run) for run in runs)
+            seen.update((key, ts) for key, ts in self._seen.items() if key.startswith(prefixes))
             new = [entry for key, entry in current.items() if key not in self._seen]
             silent = self._first_update or self._muted
             if self._first_update or seen != self._seen:
@@ -195,9 +216,13 @@ class NotificationTracker:
                 self._first_update = False
         if silent:
             return []
-        if len(new) > 3:
-            labels = list(dict.fromkeys(label for _, label in new))
-            return [Notification(f"orch: {len(new)} tasks need you", ", ".join(labels[:5]), "summary")]
+        # Preserve the usual batching for task alerts. A batch must not
+        # swallow individual parking notices or the run's final notification.
+        other = [(notice, label) for notice, label in new if not notice.key.startswith("autopilot:")]
+        if len(other) > 3:
+            labels = list(dict.fromkeys(label for _, label in other))
+            summary = Notification(f"orch: {len(other)} tasks need you", ", ".join(labels[:5]), "summary")
+            return [summary, *(notice for notice, _ in new if notice.key.startswith("autopilot:"))]
         return [notice for notice, _ in new]
 
 
