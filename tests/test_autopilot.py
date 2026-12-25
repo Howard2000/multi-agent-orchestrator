@@ -93,6 +93,7 @@ class Scenario:
         record = store.load(task_id)
         assert by == "autopilot" and record.meta["base_branch"] == "dev/m1"
         assert record.events.read({"review"})[-1]["verdict"] == "pass"
+        record.update(merge_commit=git(["rev-parse", "refs/heads/dev/m1"], config.project("demo").repo).strip())
         record.transition(State.MERGED)
         record.events.append("merge", by=by, base="dev/m1")
         return integration.IntegrationResult(task_id, "dev/m1", "c", "m", True, True, None, [])
@@ -291,7 +292,8 @@ def test_human_merge_releases_dependents_before_failure_limit(scenario: Scenario
         if task_id == "C":
             # A person finished A while C was being integrated. Both are on
             # the parked list when the loop next checks the failure cap.
-            store.load("A").update(state="merged", integration_branch="dev/m1")
+            commit = git(["rev-parse", "refs/heads/dev/m1"], config.project("demo").repo).strip()
+            store.load("A").update(state="merged", integration_branch="dev/m1", merge_commit=commit)
             store.load("C").transition(State.FAILED, reason="integration_conflict")
             return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False,
                                                  "integration_conflict", [])
@@ -473,19 +475,32 @@ def test_budgets(scenario: Scenario, name: str, limit: float, submitted: int, me
     assert s.events.tail(2)[0]["step"] == "budget"
 
 
+def test_raise_budget_on_resume(scenario: Scenario) -> None:
+    s = scenario
+    plan(s.env, {"id": "A"}, {"id": "B", "depends_on": ["A"]})
+    s.env.config.autopilot.max_tasks = 1
+    stopped = s.stopped("budget:max_tasks")
+    s.env.config.autopilot.max_tasks = 2
+    resumed = s.run(mode="resume")
+    assert resumed.status == "completed" and s.launches == ["A", "B"]
+    assert resumed.counters["tasks_submitted"] == resumed.counters["tasks_merged"] == 2
+    assert resumed.usage["planner_tokens"] == 2 * stopped.usage["planner_tokens"]
+    change, = [event for event in s.events.read() if event["step"] == "budgets"]
+    assert change["old"] == stopped.budgets and change["new"] == resumed.budgets
+    assert resumed.budgets["max_tasks"] == 2
+
+
 @pytest.mark.parametrize("mode", ["start", "resume"])
 @pytest.mark.parametrize("worker,reason", [("agy", "read-only"), ("codex", "planner_cost_budget_usd")])
 def test_reviewer_preflight(scenario: Scenario, mode: str, worker: str, reason: str) -> None:
     s = scenario
     config = s.env.config
-    if worker == "codex":
-        config.autopilot.planner_cost_budget_usd = 1.0
     if mode == "resume":
         stop = threading.Event()
         stop.set()
         assert s.run(stop_event=stop).stop_reason == "stop_requested"
-        # The saved limit still applies after a config edit.
-        config.autopilot.planner_cost_budget_usd = None
+    if worker == "codex":
+        config.autopilot.planner_cost_budget_usd = 1.0
     config.workers["agy"] = AntigravityConfig("agy", sys.executable)
     config.profiles["review"] = Profile("review", "demo", "high", worker)
     config.roles.reviewer = ReviewerConfig("review")
@@ -730,14 +745,29 @@ def test_reused_pid_lock(scenario: Scenario) -> None:
     assert not path.exists()
 
 
+def test_mark_merged_after_base_advanced(scenario: Scenario) -> None:
+    env = scenario.env
+    repo = env.config.project("demo").repo
+    task = env.store.create(parse_task(env.spec), "quick")
+    plan(env, {"id": task.id}, {"id": "A", "depends_on": [task.id]})
+    git(["commit", "--allow-empty", "-m", "finished task"], repo)
+    entry = integration.create(env.config, "demo", "M1", by="autopilot")
+    git(["commit", "--allow-empty", "-m", "later work"], repo)
+    task.update(state="merged", manual=True, base_branch="main", commit=entry.base_commit,
+                merge_commit=git(["rev-parse", "HEAD"], repo).strip())
+    assert scenario.run().status == "completed" and scenario.launches == ["A"]
+
+
 @pytest.mark.parametrize("cut_before_merge", [False, True])
 @pytest.mark.parametrize("use_merge_commit", [False, True])
-def test_external_dependency_in_branch(scenario: Scenario, cut_before_merge: bool,
-                                       use_merge_commit: bool) -> None:
+@pytest.mark.parametrize("in_milestone", [False, True])
+def test_dependency_in_branch(scenario: Scenario, cut_before_merge: bool,
+                              use_merge_commit: bool, in_milestone: bool) -> None:
     s = scenario
     repo = s.env.config.project("demo").repo
     dependency = s.env.store.create(parse_task(s.env.spec), "quick")
-    plan(s.env, {"id": "A", "depends_on": [dependency.id]})
+    items = [{"id": dependency.id}] if in_milestone else []
+    plan(s.env, *items, {"id": "A", "depends_on": [dependency.id]})
     base = git(["rev-parse", "HEAD"], repo).strip()
     if cut_before_merge:
         integration.create(s.env.config, "demo", "M1", by="autopilot")
@@ -749,13 +779,19 @@ def test_external_dependency_in_branch(scenario: Scenario, cut_before_merge: boo
                           merge_commit=git(["rev-parse", "HEAD"], repo).strip())
     else:
         dependency.update(state="merged", base_branch="main", commit=task_commit)
-    if cut_before_merge:
+    if cut_before_merge and in_milestone:
+        s.stopped(f"foreign_state:{dependency.id}")
+        commit = dependency.meta.get("merge_commit") or task_commit
+        assert f"dev/m1 does not contain commit {commit}" in s.events.tail(1)[0]["message"]
+        s.planner.write_spec.assert_not_called()
+    elif cut_before_merge:
         s.stopped(f"blocked:{dependency.id}")
         blocked = s.events.tail(2)[0]
         assert blocked["dependencies"] == [dependency.id] and "not in dev/m1" in blocked["message"]
         s.planner.write_spec.assert_not_called()
     else:
         assert s.run().status == "completed" and s.launches == ["A"]
+        assert not s.integration.merge_task.call_args.kwargs["reuse"]
 
 
 @pytest.mark.parametrize("job,signal", [("spec", "file"), ("review", "event")])
@@ -1111,7 +1147,12 @@ def test_restart_once_and_manual_resume_legacy(scenario: Scenario) -> None:
         assert run["started"] == state.started and run["milestone"] == "M1"
         assert s.events.tail(1)[0]["step"] == "auto_restarted"
         _, resumed = autopilot.launch_background(config, "demo", "M1", resume=True)
-        assert resumed.restarts == 0 and resumed.parked == {} and resumed.budgets == state.budgets
+        assert resumed.restarts == 0 and resumed.parked == {}
+        assert resumed.usage == state.usage and resumed.counters == state.counters
+        assert resumed.budgets["planner_token_budget"] == 100
+        assert resumed.budgets["max_tasks"] is None and resumed.budgets["max_failures"] == 3
+        change, = [event for event in s.events.read() if event["step"] == "budgets"]
+        assert change["old"] == state.budgets and change["new"] == resumed.budgets
 
 
 def test_restart_again_after_merge(scenario: Scenario) -> None:

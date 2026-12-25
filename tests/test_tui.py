@@ -1251,10 +1251,21 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     path = directory / "state.json"
     path.write_text(json.dumps(run), encoding="utf-8")
     EventLog(directory / "events.jsonl", "M1").append("autopilot", step="stopped", reason=run["stop_reason"])
-    accept = Mock(return_value={"merge_commit": "abcd", "merge_dir": str(settings.repo)})
+    accept = Mock(return_value={"merge_commit": "abcd", "merge_dir": str(settings.repo),
+                                "deleted_branches": ["orch/T1"], "warnings": ["kept dev/m1"]})
     monkeypatch.setattr(integration, "accept", accept)
     launch = Mock(return_value=(directory, Mock(pid=7)))
     monkeypatch.setattr(autopilot, "launch_background", launch)
+
+    def save_config(limit: int, data_dir: str = "data") -> None:
+        config.path.write_text(json.dumps({
+            "version": 1, "server": {"data_dir": data_dir}, "codex": {"wrapper": "codex"},
+            "profiles": {"quick": {"model": "model", "effort": "high"}},
+            "autopilot": {"max_tasks": limit},
+            "projects": {name: {"repo": str(p.repo), "base_branch": "main", "worktree_root": str(p.worktree_root)}
+                         for name, p in config.projects.items()},
+        }), encoding="utf-8")
+
     writes = []
     request = data.ServerBackend._request
 
@@ -1284,9 +1295,23 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
                                              "▓▓▓▓░░░░░░", "budget:worker_token_budget", "planned"))
             bar = app.query_one("#actions", Static)
             assert "r Resume" in str(bar.content) and "a Accept" in str(bar.content) and "Stop" not in str(bar.content)
+            config.path.write_text("version: [", encoding="utf-8")
+            await pilot.press("r", "a")
+            await pilot.pause()
+            assert "orch.yaml" in str(app.query_one("#status", Static).content)
+            assert app.screen is app.main_screen and app.config is config
+            save_config(1, "different-data")
+            await pilot.press("r", "a")
+            await pilot.pause()
+            assert "server.data_dir" in str(app.query_one("#status", Static).content)
+            assert app.screen is app.main_screen and app.config is config
+            assert not launch.called and not preview.called and not accept.called
+
+            save_config(2)
             await pilot.press("a")
             await until(lambda: app.screen is not app.main_screen)
             preview.assert_called_once()
+            assert preview.call_args.args[0].autopilot.max_tasks == 2
             assert preview.call_args.args[2:] == ("demo", entry.branch)
             preview_text = " ".join(str(widget.content) for widget in app.screen.query(Static))
             assert "Parked: A (audit_violation)" in preview_text and "Parked: B (dependency_change)" in preview_text
@@ -1304,11 +1329,26 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             check.value = True
             await pilot.pause()
             assert not button.disabled
+            save_config(3)
             await pilot.click("#confirm")
             await pilot.pause()
             await until(lambda: accept.called and not app.writing)
-            accept.assert_called_once_with(config, app.store, "demo", entry.branch, by="tui", partial=True)
-            assert "abcd" in str(app.query_one("#status", Static).content) and not writes
+            accept.assert_called_once_with(app.config, app.store, "demo", entry.branch, by="tui", partial=True)
+            assert app.config.autopilot.max_tasks == 3 and app.backend.config is app.config
+            message = str(app.query_one("#status", Static).content)
+            assert all(text in message for text in ("abcd", "orch/T1", "kept dev/m1")) and not writes
+
+            save_config(4)
+            table.focus()
+            await pilot.press("r")
+            app.screen.query_one(Input).value = "M1"
+            await pilot.pause()
+            await pilot.click("#confirm")
+            await until(lambda: launch.called and not app.writing)
+            launch.assert_called_once_with(app.config, "demo", "M1", resume=True)
+            assert app.config.autopilot.max_tasks == 4
+            launch.reset_mock()
+            save_config(5)
 
             table.focus()
             await pilot.press("down")
@@ -1319,7 +1359,9 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.pause()
             await pilot.click("#confirm")
             await pilot.pause()
-            launch.assert_called_once_with(config, "demo", "M2", resume=False)
+            await until(lambda: launch.called and not app.writing)
+            launch.assert_called_once_with(app.config, "demo", "M2", resume=False)
+            assert app.config.autopilot.max_tasks == 5 and app.backend.config is app.config
 
             run.update(status="running", pid=os.getpid(), pid_created=autopilot.process_created(os.getpid()))
             path.write_text(json.dumps(run), encoding="utf-8")
@@ -1352,7 +1394,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             monkeypatch.setattr(autopilot, "stop", stop)
             await pilot.press("s")
             await pilot.pause()
-            stop.assert_called_once_with(config, "demo", milestone="M1")
+            stop.assert_called_once_with(app.config, "demo", milestone="M1")
             assert not writes
 
             await pilot.press("3")

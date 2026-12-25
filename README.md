@@ -132,7 +132,7 @@ Autopilot works through a planned milestone one task at a time. It uses headless
 
 If a task needs attention, Autopilot parks it and continues with independent tasks. Its dependents wait until it merges. Run `orch autopilot status` to see the parked tasks, reasons and suggested commands. After addressing them, use `orch autopilot resume cpp-app --goal demo` when the run has stopped. Manual resume rechecks each task. An automatic restart keeps the parked list.
 
-New runs stop after three parked tasks by default, excluding abandoned tasks. Set `autopilot.max_failures` to `null` to disable this limit. `autopilot.max_tasks` defaults to `null` for the entire milestone. Tasks that pass checks over their own token budget still get reviewed. Run budgets still apply and stay unchanged on resume.
+New runs stop after three parked tasks by default, excluding abandoned tasks. Set `autopilot.max_failures` to `null` to disable this limit. `autopilot.max_tasks` defaults to `null` for the entire milestone. Tasks that pass checks over their own token budget still get reviewed. Manual resume uses the current budgets from the configuration file and preserves usage and counters. Automatic restart keeps the saved budgets. The TUI reloads the file before start, resume and acceptance. Reopen the TUI if you change `server.data_dir`.
 
 Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
 
@@ -161,6 +161,8 @@ Keep `orch server` running with scheduling enabled to recover from a process exi
    uv run orch --config my-orch.yaml autopilot accept cpp-app --goal demo
    ```
 
+By default, orch deletes a standalone task's local branch after merging it into the task's recorded base, even if that differs from the project default. When the base is a registered integration branch, orch keeps the task branch until milestone acceptance. This applies to both manual and Autopilot merges. Acceptance reports deleted branches and warnings, and keeps the integration branch if an unfinished task still needs it. Set `delete_branch_after_merge: false` in the project to keep all branches. You can still use `orch autopilot show` after cleanup.
+
 Automatic merges go only into the registered integration branch (`dev/demo` by default). Only a human can start, resume, or accept a run. [DESIGN.md §13](DESIGN.md)
 
 ## Safety model
@@ -176,6 +178,8 @@ Automatic merges go only into the registered integration branch (`dev/demo` by d
 - Data: `~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}` — files are the database.
 
 ### Task limits
+
+A timeout fails a test by default in both `tests` and `checks`. For a program that never exits on its own, set `timeout_is_pass: true` on that entry.
 
 By default, each worker turn can run for 120 minutes. Set `limits.task_timeout_min` and `limits.token_budget_per_task` to positive integers to limit a task cycle, or leave either at `null` for no limit. Quota waits and time waiting for the project's test lock are excluded from the task timeout. Fix rounds and milestone budgets still apply.
 

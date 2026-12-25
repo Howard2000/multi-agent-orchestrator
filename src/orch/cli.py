@@ -277,8 +277,10 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
                 raise integration.IntegrationError("not accepted: milestone id did not match")
         result = integration.accept(config, store, args.project, branch, by="cli", partial=args.partial)
         print(f"Merged {result['merge_commit']} in {result['merge_dir']}")
-        if warning := result.get("cleanup_warning"):
-            print(warning, file=sys.stderr)
+        for deleted in result["deleted_branches"]:
+            print(f"Deleted branch {deleted}")
+        for warning in result["warnings"]:
+            print(f"Warning: {warning}", file=sys.stderr)
         return 0
     if action == "stop":
         directory = autopilot.stop(config, args.project)

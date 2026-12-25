@@ -194,7 +194,8 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert (target / "answer.txt").read_text(encoding="utf-8") == "fixed\n"
     assert tip(wt.repo, "refs/heads/main") == registered.base_commit
     assert record.meta["worktree_removed"] and not wt.path.exists()
-    assert record.meta["branch_deleted"] and not git(["branch", "--list", wt.branch], wt.repo)
+    assert not record.meta["branch_deleted"] and not record.meta["branch_delete_pending"]
+    assert tip(wt.repo, wt.branch) == result.commit
     assert not record.events.read({"human"})
     merged, = record.events.read({"merge"})
     assert (merged["by"], merged["source"], merged["base"], merged["method"]) == (
@@ -209,6 +210,11 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     prior = verified.find(env.config.server.data_dir, project.name, tip(target, "HEAD^{tree}"),
                           project.check_list(), prepare.digest(project.prepare, target))
     assert prior and prior.source == "integration" and prior.task == record.id
+    plan(env, {"id": record.id})
+    accepted = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert accepted["deleted_branches"] == [wt.branch, registered.branch] and not accepted["warnings"]
+    assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
+    assert env.store.load(record.id).meta["branch_deleted"]
 
 
 @pytest.mark.parametrize("method", ["merge-commit", "squash", "rebase"])
@@ -711,9 +717,14 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
                                   tokens_billable=137)]
     result = integration.accept(*args, by="tui")
     sha = tip(target)
-    assert result == dict(merge_commit=sha, merge_dir=str(target))
+    assert result == dict(merge_commit=sha, merge_dir=str(target),
+                          deleted_branches=[record.meta["branch"], registered.branch], warnings=[])
     assert git(["log", "-1", "--format=%s"], target).strip() == "Accept M1: merge dev/m1"
-    assert tip(repo, "main^2") == tip(repo, registered.branch)
+    assert tip(repo, "main^2") == view["commits"][0]["sha"]
+    assert not git(["branch", "--list", registered.branch], repo)
+    accepted = integration.acceptance(*args)
+    assert accepted["commits"] == view["commits"] and accepted["diffstat"] == view["diffstat"]
+    assert accepted["files_changed"] == 1 and not accepted["ready"]
     assert tip(repo) == registered.base_commit and not Path(registered.worktree).exists()
     closed = integration.get(env.config, "demo", registered.branch)
     assert closed and closed.state == "closed" and closed.accepted
@@ -761,6 +772,101 @@ def test_acceptance_blockers(pipeline_env: PipelineEnv, registered: IntegrationB
     assert tip(repo) == registered.base_commit
 
 
+def test_missing_unaccepted_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch) -> None:
+    env = pipeline_env
+    repo = env.config.project("demo").repo
+    git(["worktree", "remove", registered.worktree], repo)
+    git(["branch", "-D", registered.branch], repo)
+    with pytest.raises(integration.UnknownIntegration, match="missing integration branch"):
+        integration.acceptance(env.config, env.store, "demo", registered.branch)
+
+
+@pytest.mark.parametrize("action", ["approve", "merge", "mark-merged", "squash"])
+def test_accept_human_merge(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                            ready: tuple[TaskRecord, Worktree], action: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    args = env.config, env.store, record.id
+    if action in ("approve", "squash"):
+        if action == "squash":
+            git(["commit", "--allow-empty", "-m", "advance integration"], Path(registered.worktree))
+            env.config.project("demo").merge_method = "squash"
+        ops.approve(*args, by="cli", merge=True)
+    else:
+        ops.approve(*args, by="cli")
+        if action == "merge":
+            ops.merge(*args, by="cli")
+        else:
+            git(["merge", "--no-ff", "--no-edit", wt.branch], Path(registered.worktree))
+            ops.approve(*args, by="cli", mark_merged=True)
+
+    merged = env.store.load(record.id)
+    assert tip(wt.repo, wt.branch) == merged.meta["commit"]
+    assert not merged.meta["branch_deleted"] and not merged.meta["branch_delete_pending"]
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert result["deleted_branches"] == [wt.branch, registered.branch] and not result["warnings"]
+    assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
+    assert env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_keep_unverified_human_squash(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                       ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    git(["commit", "--allow-empty", "-m", "advance integration"], Path(registered.worktree))
+    env.config.project("demo").merge_method = "squash"
+    ops.approve(env.config, env.store, record.id, by="cli", merge=True)
+    # The source matches the branch tip, but the recorded merge is outside the accepted history.
+    source = tip(wt.repo, wt.branch)
+    record.update(merge_commit=source)
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert result["deleted_branches"] == [registered.branch] and wt.branch in result["warnings"][0]
+    assert tip(wt.repo, wt.branch) == source and not env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_keep_accepted_branches(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").delete_branch_after_merge = False
+    plan(env, {"id": record.id})
+    merged = integration.merge_task(env.config, env.store, record.id)
+    args = env.config, env.store, "demo", registered.branch
+    result = integration.accept(*args, by="cli")
+    assert result["deleted_branches"] == result["warnings"] == []
+    assert tip(wt.repo, wt.branch) == merged.commit and tip(wt.repo, registered.branch) == merged.merge_commit
+    assert not env.store.load(record.id).meta["branch_deleted"]
+    before = integration.acceptance(*args)
+    assert before["commits"][0]["sha"] == merged.merge_commit
+    git(["branch", "-D", registered.branch], wt.repo)
+    after = integration.acceptance(*args)
+    for key in ("commits", "diffstat", "files_changed"):
+        assert before[key] == after[key]
+
+
+@pytest.mark.parametrize("problem", ["extra", "checkout", "protected"])
+def test_keep_unsafe_task_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                 milestone_merge: TaskRecord, problem: str) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    branch = milestone_merge.meta["branch"]
+    if problem == "protected":
+        project.protected_branches.append(branch)
+    else:
+        path = env.root / "extra-checkout"
+        git(["worktree", "add", str(path), branch], project.repo)
+        if problem == "extra":
+            git(["commit", "--allow-empty", "-m", "unmerged work"], path)
+            git(["worktree", "remove", str(path)], project.repo)
+    original = tip(project.repo, branch)
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert result["deleted_branches"] == [registered.branch]
+    assert branch in result["warnings"][0] and tip(project.repo, branch) == original
+    assert not env.store.load(milestone_merge.id).meta["branch_deleted"]
+
+
 def test_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                             milestone_merge: TaskRecord) -> None:
     env = pipeline_env
@@ -772,7 +878,12 @@ def test_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBr
     with pytest.raises(IntegrationError, match="Later"):
         integration.accept(*args, by="cli")
     assert tip(env.config.project("demo").repo) == registered.base_commit
-    integration.accept(*args, by="cli", partial=True)
+    unfinished = env.store.create(replace(parse_task(env.spec), id="Later"), "quick")
+    unfinished.update(state="queued", base_branch=registered.branch)
+    result = integration.accept(*args, by="cli", partial=True)
+    assert result["deleted_branches"] == [milestone_merge.meta["branch"]]
+    assert "Later" in result["warnings"][0] and registered.branch in result["warnings"][0]
+    assert tip(env.config.project("demo").repo, registered.branch) == milestone_merge.meta["merge_commit"]
     assert integration.get(env.config, "demo", registered.branch).accepted["partial"]
 
 

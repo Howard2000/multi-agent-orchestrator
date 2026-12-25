@@ -42,6 +42,10 @@ class AutopilotError(Exception):
 class _Stop(Exception):
     """A durable stop condition reached between actions."""
 
+    def __init__(self, reason: str, *, message: str | None = None) -> None:
+        super().__init__(reason)
+        self.message = message
+
 
 class _RunLock(FileLock):
     def _remove_stale(self) -> None:
@@ -339,7 +343,7 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
             state.restarts = 0
             state.parked.clear()
             state.failed_ids.clear()
-            state.counters["failures"] = 0
+            state.budgets = asdict(config.autopilot)
     else:
         now = _now()
         state = RunState(project, milestone, branch, "running", os.getpid(), None, now, now, None, None,
@@ -349,6 +353,10 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
     state.budgets.pop("auto_restart", None)
     _preflight(config, state, items)
     directory.mkdir(parents=True, exist_ok=True)
+    if resume and mode != "restart" and previous and previous["budgets"] != state.budgets:
+        EventLog(directory / "events.jsonl", milestone).append(
+            "autopilot", step="budgets", old=previous["budgets"], new=state.budgets,
+        )
     return directory, state, "resumed" if resume else "started"
 
 
@@ -431,6 +439,13 @@ def restart_dead_runs(config: Config) -> None:
             # A competing owner can win the race. After reservation the
             # launcher records failures in this run's log. Keep scanning.
             continue
+
+
+def _merged_commit(record: TaskRecord) -> str | None:
+    # --mark-merged records the base tip at approval time, which may have advanced since the merge.
+    if record.meta.get("manual"):
+        return record.meta.get("commit")
+    return record.meta.get("merge_commit") or record.meta.get("commit")
 
 
 def _latest(record: TaskRecord, kind: str) -> dict:
@@ -654,29 +669,34 @@ class _Loop:
         return [task for task, reason in self.state.parked.items()
                 if reason != "abandoned" or task in self.state.failed_ids]
 
+    def merged_in_branch(self, record: TaskRecord) -> bool:
+        if record.state != State.MERGED or record.meta["project"] != self.state.project:
+            return False
+        commit = _merged_commit(record)
+        if not commit:
+            return False
+        repo = self.config.project(self.state.project).repo
+        return ops._ancestor(repo, commit, f"refs/heads/{self.state.branch}")
+
     def select(self) -> PlanItem | None:
         state = self.state
         self.goal, items = _milestone_plan(self.config, state.project, state.milestone)
         ids = {i.id for i in items}
         relevant = ids | {d for i in items for d in i.depends_on}
         records = {i: self.store.load(i) for i in sorted(relevant) if self.store.exists(i)}
-        merged = set()
+        merged = {task_id for task_id, record in records.items() if self.merged_in_branch(record)}
         for task_id, record in records.items():
-            if task_id in ids:
-                target = record.meta.get("integration_branch") or record.meta.get("base_branch")
-                if record.state == State.MERGED and not target:
-                    target = _latest(record, "merge").get("base")
-                if (record.meta["project"] != state.project or record.state == State.APPROVED
-                        or (record.state == State.MERGED and target != state.branch)):
-                    state.current_task = task_id
-                    raise _Stop(f"foreign_state:{task_id}")
-            if record.state == State.MERGED and record.meta["project"] == state.project:
-                if task_id not in ids:
-                    commit = record.meta.get("merge_commit") or record.meta.get("commit")
-                    repo = self.config.project(state.project).repo
-                    if not commit or not ops._ancestor(repo, commit, f"refs/heads/{state.branch}"):
-                        continue
-                merged.add(task_id)
+            if task_id not in ids or task_id in merged:
+                continue
+            if record.meta["project"] != state.project or record.state == State.APPROVED:
+                state.current_task = task_id
+                raise _Stop(f"foreign_state:{task_id}")
+            if record.state == State.MERGED:
+                state.current_task = task_id
+                commit = _merged_commit(record)
+                raise _Stop(f"foreign_state:{task_id}", message=(
+                    f"{state.branch} does not contain commit {commit} for {task_id}" if commit
+                    else f"{task_id} has no recorded commit to check against {state.branch}"))
         # A person may have resolved and merged a parked task during other work.
         for task_id in merged:
             state.parked.pop(task_id, None)
@@ -941,6 +961,7 @@ class _Loop:
     def execute(self) -> RunState:
         state = self.state
         reason = "interrupted"
+        details: dict[str, str] = {}
         finished = threading.Event()
         watcher = threading.Thread(target=self.watch_stop, args=(finished,), name="autopilot-stop")
         watcher.start()
@@ -971,6 +992,8 @@ class _Loop:
                 self.step(item)
         except _Stop as exc:
             reason = str(exc)
+            if exc.message:
+                details["message"] = exc.message
         except planner.PlannerError as exc:
             kind = "reviewer_quota" if isinstance(exc, planner.ReviewerQuotaError) else "planner_error"
             reason = f"{kind}:{state.current_task}"
@@ -996,7 +1019,7 @@ class _Loop:
             state.stop_reason = reason
             state.status = "completed" if reason == "completed" else "stopped"
             self.save()
-            self.event(state.status, reason=reason, task_left_running=self.task_left_running())
+            self.event(state.status, reason=reason, task_left_running=self.task_left_running(), **details)
         return state
 
     def task_left_running(self) -> bool | None:

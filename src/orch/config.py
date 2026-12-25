@@ -222,7 +222,7 @@ class TestSpec:
     cmd: str
     cwd: str = "."
     timeout_sec: int = 120
-    timeout_is_pass: bool = True
+    timeout_is_pass: bool = False
     pass_if: PassIf = field(default_factory=PassIf)
 
 
@@ -296,7 +296,7 @@ class Project:
     exclusive_tests: bool = False
     branch_name: str = DEFAULT_BRANCH_NAME
     merge_method: str = "merge-commit"
-    delete_branch_after_merge: bool = False
+    delete_branch_after_merge: bool = True
     protected_branches: list[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_BRANCHES))
     integration_prefix: str = "dev/"
     checks: list[CheckSpec] | None = None
@@ -804,7 +804,7 @@ def parse_config(data: dict, source: Path) -> Config:
             t = _Reader(value, source, f"projects.{name}.tests[{index}]")
             t.reject_unknown({"name", "cmd", "cwd", "timeout_sec", "timeout_is_pass", "pass_if"})
             tests.append(TestSpec(t.string("name"), t.string("cmd"), t.string("cwd", "."),
-                                  t.integer("timeout_sec", 120), t.boolean("timeout_is_pass", True),
+                                  t.integer("timeout_sec", 120), t.boolean("timeout_is_pass", TestSpec.timeout_is_pass),
                                   _pass_if(t)))
         projects[name] = Project(
             name, item.path("repo"), item.string("base_branch"), item.path("worktree_root"),
@@ -820,7 +820,7 @@ def parse_config(data: dict, source: Path) -> Config:
             item.boolean("exclusive_tests", False),
             item.string("branch_name", DEFAULT_BRANCH_NAME),
             item.choice("merge_method", MERGE_METHODS, "merge-commit"),
-            item.boolean("delete_branch_after_merge", False),
+            item.boolean("delete_branch_after_merge", Project.delete_branch_after_merge),
             protected, prefix, checks=checks, prepare=_prepare(item),
         )
         project = projects[name]

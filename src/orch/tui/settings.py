@@ -20,7 +20,7 @@ from textual.widgets import Button, DataTable, Input, Label, OptionList, Select,
 from textual.widgets.option_list import Option
 
 from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
-                         EFFORTS, Limits, Project, SANDBOXES, load_config)
+                         EFFORTS, Limits, Project, SANDBOXES, TestSpec, load_config)
 from orch.doctor import DoctorReport, run_doctor
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
@@ -50,7 +50,7 @@ def choice(key: str, default: str, options: tuple[str, ...]) -> Field:
 PROJECT_FIELDS = {
     "Repository": [Field("repo"), Field("base_branch"), Field("worktree_root"),
                    Field("branch_name", DEFAULT_BRANCH_NAME), choice("merge_method", "merge-commit", MERGE_METHODS),
-                   Field("delete_branch_after_merge", False, "bool"),
+                   Field("delete_branch_after_merge", Project.delete_branch_after_merge, "bool"),
                    choice("isolation", "worktree", ("worktree", "in-place")), Field("planning_dir", ".")],
     "Sandbox & validation": [choice("sandbox", "workspace-write", SANDBOXES),
                              choice("validation", "auto", ("auto", "orchestrator", "agent+verify")),
@@ -62,7 +62,7 @@ PROJECT_FIELDS = {
               choice("error_parser", "msbuild", ("msbuild", "none")), Field("warning_baseline")],
 }
 TEST_FIELDS = [Field("name"), Field("cmd", None, "command"), Field("cwd", "."),
-               Field("timeout_sec", 120, "int"), Field("timeout_is_pass", True, "bool"),
+               Field("timeout_sec", 120, "int"), Field("timeout_is_pass", TestSpec.timeout_is_pass, "bool"),
                Field("pass_if.no_crash", True, "bool"), Field("pass_if.log_forbid", [], "lines")]
 LIMIT_FIELDS = [Field(key, value, "csv" if isinstance(value, list) else "int")
                 for key, value in vars(Limits()).items()]

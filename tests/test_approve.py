@@ -76,8 +76,12 @@ def test_confirmation_and_state(ready: tuple, monkeypatch: pytest.MonkeyPatch,
     assert "cannot approve state approved" in capsys.readouterr().err
 
 
-def test_merge_success(ready: tuple) -> None:
+@pytest.mark.parametrize("keep", [False, True])
+def test_merge_success(ready: tuple, keep: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     env, record, wt = ready
+    if keep:
+        env.config.project("demo").delete_branch_after_merge = False
+        monkeypatch.setattr(cli, "load_config", lambda path: env.config)
     (wt.repo / "untracked.txt").write_bytes(b"keep me")
     assert invoke(env, "approve", "T1", "--yes", "--merge") == 0
     meta = env.store.load("T1").meta
@@ -87,6 +91,8 @@ def test_merge_success(ready: tuple) -> None:
     assert (event["commit"], event["base"], Path(event["merge_dir"])) == (meta["merge_commit"], "main", wt.repo)
     assert git(["rev-parse", "HEAD^2"], wt.repo).strip() == meta["commit"]
     assert (wt.repo / "untracked.txt").read_bytes() == b"keep me"
+    assert meta["branch_deleted"] is not keep
+    assert bool(git(["branch", "--list", wt.branch], wt.repo)) == keep
     assert invoke(env, "clean", "T1", "--delete-branch") == 0
     assert not git(["branch", "--list", wt.branch], wt.repo)
 
@@ -300,10 +306,13 @@ def test_clean_missing_worktree_clears_pending(ready: tuple) -> None:
     assert env.store.load("T1").meta["cleanup_pending"] is False
 
 
+@pytest.mark.parametrize("keep", [False, True])
 def test_recorded_branches_through_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
-                                            capsys: pytest.CaptureFixture[str]) -> None:
+                                            capsys: pytest.CaptureFixture[str], keep: bool) -> None:
     env = pipeline_env
     project = env.config.project("demo")
+    if keep:
+        project.delete_branch_after_merge = False
     git(["switch", "-c", "topic/alpha"], project.repo)
     git(["commit", "--allow-empty", "-m", "Topic start"], project.repo)
     start = git(["rev-parse", "HEAD"], project.repo).strip()
@@ -326,6 +335,8 @@ def test_recorded_branches_through_approval(pipeline_env: PipelineEnv, monkeypat
     assert invoke(env, "approve", "T1", "--yes", "--merge") == 0
     assert git(["rev-parse", "main"], project.repo) == main
     assert git(["rev-parse", "HEAD^1"], project.repo).strip() == start
+    assert bool(git(["branch", "--list", record.meta["branch"]], project.repo)) == keep
+    assert env.store.load(record.id).meta["branch_deleted"] is not keep
     assert invoke(env, "clean", "T1", "--delete-branch") == 0
     assert "topic/alpha" in (project.notes_dir / "T1.md").read_text(encoding="utf-8")
 
