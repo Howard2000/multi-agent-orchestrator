@@ -19,6 +19,7 @@ CASES = {
     "stop_requested": "left running",
     "interrupted": "interrupted",
     "launch_error": "could not start",
+    "final_check_failed:unit": "final check unit failed",
     "baseline_failed:unit": "starting tree failed unit",
     "budget:worker_token_budget": "autopilot.worker_token_budget (101 used, 100 allowed)",
     "blocked:A,B": "A, B",
@@ -35,7 +36,7 @@ CASES = {
     "task_failed:T-7:sandbox_unavailable": "sandbox was unavailable",
     "task_failed:T-7:reviewer_changed_worktree": "invalidating the checks",
     "integration_conflict:T-7": "conflicted",
-    "integration_verify_failed:T-7": "failed unit. The merge was undone",
+    "integration_verify_failed:T-7": "failed unit. The merge was not published",
     "integration_error:T-7": "integration branch",
     "reviewer_quota:T-7": "quota",
     "planner_error:T-7": "review failed",
@@ -134,6 +135,7 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
     history.append("autopilot", step="budget", name="worker_token_budget", used=101, limit=100)
     history.append("autopilot", step="blocked", dependencies=["A", "B"])
+    history.append("autopilot", step="final_check", check="unit", ok=False, log="final.log")
     history.append("autopilot", step="baseline", check="unit", ok=False, log="baseline.log")
     history.append("autopilot", step="error", message="plan.yaml could not be read")
     history.append("autopilot", step="stopped", task_left_running=True, reason=reason)
@@ -157,6 +159,8 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     if reason.startswith("integration_verify_failed"):
         assert result.log == "verify.unit.log"
         assert [c.command for c in result.commands] == ["orch reopen T-7", "orch autopilot resume demo --goal M1"]
+    if reason.startswith("final_check_failed"):
+        assert result.log == "final.log" and "Repair or undo" in result.summary and "environment" in result.summary
     if reason.startswith("baseline_failed"):
         assert result.log == "baseline.log"
     if reason.endswith("dependency_change"):
@@ -181,7 +185,7 @@ def test_parked_commands(tmp_path: Path, status: str, reason: str) -> None:
     assert result.parked["A"].commands[-1] == Command("orch review A --pass", human_only=True)
     assert result.parked["B"].commands[-1] == Command("orch approve B --dependencies", human_only=True)
     assert result.parked["C"].commands == [Command("orch reopen C")]
-    assert "undone" in result.parked["C"].summary
+    assert "not published" in result.parked["C"].summary
 
 
 def test_missing_files_unknown_and_dead(tmp_path: Path) -> None:

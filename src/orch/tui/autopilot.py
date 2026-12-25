@@ -252,11 +252,12 @@ class MilestoneDialog(Dialog):
     def on_mount(self) -> None:
         if self.preview and self.preview["tasks"]:
             table = self.query_one("#accepted-tasks", DataTable)
-            table.add_columns("Task", "Title", "Verdict", "Reviews", "Verified", "Tokens", "Commit", "Merge commit")
+            table.add_columns("Task", "Title", "Verdict", "Reviews", "Verified", "Tokens", "Commit", "Merge commit",
+                              "Method", "By")
             for task in self.preview["tasks"]:
                 cols = ("task", "title", "last_review_verdict", "review_rounds", "verified", "tokens_billable",
-                        "commit", "merge_commit")
-                row = dict(task)
+                        "commit", "merge_commit", "method", "by")
+                row = dict(task, method=task.get("method") or "-", by=task.get("by") or "-")
                 if origin := task.get("reused_from"):
                     row["verified"] = f"True (reused from {origin['task']}, round {origin['round']})"
                 table.add_row(*(Content(str(row[k])) for k in cols), key=task["task"])

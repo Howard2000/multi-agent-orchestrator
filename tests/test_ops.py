@@ -197,3 +197,12 @@ def test_submit_rejects_branch_before_creation(config: Config, store: TaskStore,
     with pytest.raises(ops.OpsError, match="branch") as error:
         ops.submit(config, store, spec, base_branch=branch, ignore_deps=True, launch=launch, by="cli")
     assert error.value.status == 400 and not (store.tasks_dir / "T-1").exists()
+
+
+def test_abort_and_reopen_refuse_integrating(config: Config, store: TaskStore, failed: TaskRecord) -> None:
+    failed.update(integrating={"branch": "dev/demo"})
+    with pytest.raises(ops.OpsError, match="resume the run"):
+        ops.abort(config, store, failed.id, by="cli")
+    with pytest.raises(ops.OpsError, match="resume the run"):
+        ops.reopen(config, store, failed.id, launch=launch, by="cli")
+    assert store.load(failed.id).meta == failed.meta

@@ -364,3 +364,26 @@ def test_reconcile_orphaned_rework_prepare(config: Config, store: TaskStore, dea
     assert recovered.state == State.CHANGES_REQUESTED
     assert recovered.meta["pid"] is None and not recovered.meta["children"]
     assert reconcile(config, store) == []
+
+
+def test_ignore_integrating(ready: tuple) -> None:
+    env, record, wt = ready
+    ops.approve(env.config, env.store, record.id, by="cli")
+    record.update(integrating={"branch": "main"})
+    git(["merge", "--ff-only", wt.branch], wt.repo)
+    recovery.detect_manual_merges(env.config, env.store)
+    assert env.store.load(record.id).state == State.APPROVED
+    assert not record.events.read({"merge"})
+
+
+@pytest.mark.parametrize("survivor", ["child", "parent"])
+def test_kill_tree_reports_survivors(monkeypatch: pytest.MonkeyPatch, survivor: str) -> None:
+    child = Mock()
+    parent = Mock()
+    parent.children.return_value = [child]
+    parent.create_time.return_value = 42
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=parent))
+    wait = Mock(return_value=([], [parent if survivor == "parent" else child]))
+    monkeypatch.setattr(psutil, "wait_procs", wait)
+    assert not proc.kill_tree(123, created=42)
+    wait.assert_called_once_with([child, parent], timeout=1)

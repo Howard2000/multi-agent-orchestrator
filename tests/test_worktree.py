@@ -6,7 +6,7 @@ import pytest
 from orch.worktree import (
     ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, changed_files, create_worktree,
     diff, diff_bytes, diff_files, export_patch, git, glob_match, in_place, open_worktree, remove_worktree,
-    snapshot, commit_all, commit_tree,
+    snapshot, commit_all, commit_tree, merge_detached,
 )
 
 
@@ -382,3 +382,29 @@ def test_commit_empty_and_chunks(wt: Worktree) -> None:
         (wt.path / f"new {i}.txt").write_bytes(b"new\n")
     sha = commit_all(wt, "many", exclude=set(), exclude_globs=[])
     assert len(git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha], wt.path).splitlines()) == 205
+
+
+@pytest.mark.parametrize("method", ["merge-commit", "squash", "ff-only", "rebase"])
+def test_detached_result(wt: Worktree, method: str) -> None:
+    (wt.path / "first.txt").write_bytes(b"demo")
+    commit = commit_all(wt, "demo", exclude=set(), exclude_globs=[])
+    if method == "rebase":
+        git(["commit", "--allow-empty", "-m", "advance"], wt.repo)
+    pre = git(["rev-parse", "main"], wt.repo).strip()
+    result = merge_detached(wt.repo, pre, commit, method=method, message="task")
+    assert not git(["branch", "--show-current"], wt.repo)
+    assert git(["rev-parse", "main"], wt.repo).strip() == pre
+    assert git(["rev-parse", wt.branch], wt.repo).strip() == commit
+    assert git(["rev-parse", "HEAD"], wt.repo).strip() == result
+    assert git(["show", "HEAD:first.txt"], wt.repo) == "demo"
+    git(["merge-base", "--is-ancestor", pre, result], wt.repo)
+
+
+def test_detached_ff_refuses_divergence(wt: Worktree) -> None:
+    (wt.path / "first.txt").write_bytes(b"demo")
+    commit = commit_all(wt, "demo", exclude=set(), exclude_globs=[])
+    git(["commit", "--allow-empty", "-m", "advance"], wt.repo)
+    pre = git(["rev-parse", "main"], wt.repo).strip()
+    with pytest.raises(WorktreeError, match="new commits"):
+        merge_detached(wt.repo, pre, commit, method="ff-only", message="task")
+    assert git(["rev-parse", "main"], wt.repo).strip() == pre

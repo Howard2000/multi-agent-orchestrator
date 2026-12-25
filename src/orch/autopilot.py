@@ -509,13 +509,6 @@ def restart_dead_runs(config: Config, *, abort: threading.Event | None = None) -
             continue
 
 
-def _merged_commit(record: TaskRecord) -> str | None:
-    # --mark-merged records the base tip at approval time, which may have advanced since the merge.
-    if record.meta.get("manual"):
-        return record.meta.get("commit")
-    return record.meta.get("merge_commit") or record.meta.get("commit")
-
-
 def _latest(record: TaskRecord, kind: str) -> dict:
     events = record.events.read({kind})
     return events[-1] if events else {}
@@ -740,22 +733,15 @@ class _Loop:
         return [task for task, reason in self.state.parked.items()
                 if reason != "abandoned" or task in self.state.failed_ids]
 
-    def merged_in_branch(self, record: TaskRecord) -> bool:
-        if record.state != State.MERGED or record.meta["project"] != self.state.project:
-            return False
-        commit = _merged_commit(record)
-        if not commit:
-            return False
-        repo = self.config.project(self.state.project).repo
-        return ops._ancestor(repo, commit, f"refs/heads/{self.state.branch}")
-
     def select(self) -> PlanItem | None:
         state = self.state
         self.goal, items = _milestone_plan(self.config, state.project, state.milestone)
         ids = {i.id for i in items}
         relevant = ids | {d for i in items for d in i.depends_on}
         records = {i: self.store.load(i) for i in sorted(relevant) if self.store.exists(i)}
-        merged = {task_id for task_id, record in records.items() if self.merged_in_branch(record)}
+        project = self.config.project(state.project)
+        merged = {task_id for task_id, record in records.items()
+                  if integration.contained(project, record, f"refs/heads/{state.branch}")}
         for task_id, record in records.items():
             if task_id not in ids or task_id in merged:
                 continue
@@ -764,7 +750,7 @@ class _Loop:
                 raise _Stop(f"foreign_state:{task_id}")
             if record.state == State.MERGED:
                 state.current_task = task_id
-                commit = _merged_commit(record)
+                commit = integration.merged_commit(project, record)
                 raise _Stop(f"foreign_state:{task_id}", message=(
                     f"{state.branch} does not contain commit {commit} for {task_id}" if commit
                     else f"{task_id} has no recorded commit to check against {state.branch}"))
@@ -840,10 +826,17 @@ class _Loop:
         elif action == "merged" and not fields.get("recovered"):
             # A transaction recovered at startup predates this restart.
             state.restarts = 0
+        if action == "merged":
+            # pending_action and the old counter survive a crash during either
+            # append. recover_events replays any missing mirror first.
+            if not any(e.get("step") == action and e.get("task_id") == task_id
+                       and e.get("commit") == fields["commit"] for e in self.events.read({"autopilot"})):
+                self.event(action, **fields)
         state.counters["tasks_" + action] += 1
         state.pending_action = None
         self.save()
-        self.event(action, **fields)
+        if action != "merged":
+            self.event(action, **fields)
 
     def recover_action(self) -> None:
         state = self.state
@@ -859,7 +852,7 @@ class _Loop:
                 if record.state == State.FAILED:
                     entry = _latest(record, "state")
                     if entry.get("to") != State.FAILED.value:
-                        raise integration.IntegrationError(f"{task_id}: cannot confirm merge rollback")
+                        raise integration.IntegrationError(f"{task_id}: cannot confirm merge failure")
                     failure = entry.get("reason")
                     if failure in _MERGE_FAILURES:
                         self.merge_failed(record, failure, recovered=True)
@@ -868,7 +861,11 @@ class _Loop:
                         and (record.meta.get("integration_branch") == state.branch
                              or _latest(record, "merge").get("by") == "autopilot"))
             if done:
-                self.finish_action(action, task_id, recovered=True)
+                if action == "merged":
+                    self.finish_action(action, task_id, recovered=True, branch=state.branch,
+                                       commit=record.meta["merge_commit"])
+                else:
+                    self.finish_action(action, task_id, recovered=True)
                 return
         state.pending_action = None
         self.save()
@@ -1029,6 +1026,26 @@ class _Loop:
             if current.state in WAITING_STATES and not driver_alive(current):
                 schedule(self.config, self.store, self.launch)
 
+    def complete(self) -> None:
+        state = self.state
+        state.current_task = None
+        with integration.final_check(self.config, state.project, state.branch, self.directory / "final",
+                                     abort=self.abort) as (tip, result):
+            if result is not None:
+                self.event("final_check", **asdict(result))
+            self.checkpoint()
+            if result and not result.ok:
+                raise _Stop(f"final_check_failed:{result.check}")
+            state.pending_planner.clear()
+            state.parked_reviews.clear()
+            state.waiting_state = None
+            state.waiting = None
+            state.unavailable_attempts = 0
+            state.stop_reason = "completed"
+            state.status = "completed"
+            integration.assert_checked(self.config, state.project, state.branch, tip)
+            self.save()
+
     def execute(self) -> RunState:
         state = self.state
         reason = "interrupted"
@@ -1038,11 +1055,13 @@ class _Loop:
         watcher.start()
         try:
             self.recover_events()
-            self.recover_action()
-            self.checkpoint()
+            if self.stop_requested():
+                raise _Stop("stop_requested")
             branch = self.integration.create(self.config, state.project, state.milestone, by="autopilot")
             if branch.branch != state.branch or branch.milestone != state.milestone:
                 raise integration.IntegrationError(f"{state.branch}: milestone registration mismatch")
+            integration.recover(self.config, self.store, state.project, state.branch)
+            self.recover_action()
             self.event("branch_ready", branch=branch.branch)
             self.checkpoint()
             baseline = self.integration.verify_baseline(
@@ -1057,7 +1076,7 @@ class _Loop:
                 self.checkpoint()
                 item = self.select()
                 if item is None:
-                    state.current_task = None
+                    self.complete()
                     reason = "completed"
                     break
                 self.step(item)
@@ -1080,16 +1099,12 @@ class _Loop:
         finally:
             finished.set()
             watcher.join()
-            if reason == "completed":
-                state.pending_planner.clear()
-                state.parked_reviews.clear()
-                state.waiting_state = None
-                state.waiting = None
-            if state.waiting is None:
-                state.unavailable_attempts = 0
-            state.stop_reason = reason
-            state.status = "completed" if reason == "completed" else "stopped"
-            self.save()
+            if reason != "completed":
+                if state.waiting is None:
+                    state.unavailable_attempts = 0
+                state.stop_reason = reason
+                state.status = "stopped"
+                self.save()
             self.event(state.status, reason=reason, task_left_running=self.task_left_running(), **details)
         return state
 

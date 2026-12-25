@@ -1,4 +1,5 @@
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
+import hashlib
 from datetime import UTC, datetime, timedelta
 import json
 import logging
@@ -15,23 +16,24 @@ from test_pipeline import PipelineEnv, pipeline_env, set_acceptance, unstable_co
 
 
 @pytest.mark.parametrize("flaky", [False, True])
-def test_requested_check_verification(pipeline_env: PipelineEnv, flaky: bool) -> None:
+@pytest.mark.parametrize("first", [False, True])
+def test_requested_check_verification(pipeline_env: PipelineEnv, flaky: bool, first: bool) -> None:
     env = pipeline_env
     project = env.config.project("demo")
     unit = CheckSpec("unit", env.command)
     balance = CheckSpec("balance", unstable_command(env, int(flaky)), run="requested", retry=1)
-    project.checks = [balance, unit]
+    project.checks = [balance, unit] if first else [unit, balance]
     set_acceptance(env, ["check: balance"])
     record = env.run()
     assert record.state == State.AWAITING_REVIEW
-    extra, required = record.events.read({"check"})
+    extra, required = record.events.read({"check"})[::1 if first else -1]
     assert extra.get("flaky", False) == flaky and required["ok"]
     wt = open_worktree(project.repo, Path(record.meta["worktree"]), record.meta["branch"],
                        record.meta["base_commit"])
     tree = commit_tree(wt, exclude=set(), exclude_globs=[])
     digest = prepare.digest(project.prepare, wt.path)
     prior = verified.find(env.config.server.data_dir, project.name, tree, [unit], digest)
-    if flaky:
+    if flaky or first:
         assert prior is None and not (env.config.server.data_dir / "verified").exists()
     else:
         assert prior and prior.task == record.id
@@ -93,3 +95,13 @@ def test_write_error_only_warns(tmp_path: Path, caplog: pytest.LogCaptureFixture
         verified.write(tmp_path, "demo", "a" * 40, [CheckSpec("lint", "demo")], "digest",
                        task="A", round=1, source="task")
     assert "verification record" in caplog.text
+
+
+def test_old_verification_not_found(tmp_path: Path) -> None:
+    args = tmp_path, "demo", "tree", [CheckSpec("unit", "demo")], "digest"
+    verified.write(*args, task="A", round=1, source="task")
+    path, = (tmp_path / "verified/demo").glob("*.json")
+    old = ["tree", [asdict(args[3][0])], "digest", verified.platform.node()]
+    digest = hashlib.sha256(json.dumps(old, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    path.rename(path.with_name(f"{digest}.json"))
+    assert verified.find(*args) is None

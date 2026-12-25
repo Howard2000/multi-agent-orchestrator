@@ -129,6 +129,8 @@ def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **sta
 def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
                 profile: str | None = None) -> TaskRecord:
     """Queue a failed task for verification or a fresh session in its preserved checkout."""
+    if record.meta.get("integrating") is not None:
+        raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state != State.FAILED:
         raise StoreError(f"{record.id}: cannot reopen state {record.state.value}; expected failed")
     worktree = record.meta.get("worktree")
@@ -223,6 +225,7 @@ class _TaskDriver:
         self.spec: TaskSpec
         self.project: Project
         self.checks: list[CheckSpec]
+        self.verification: tuple[Path, str, str, list[CheckSpec], str] | None = None
         self.flaky = False
         self.exclusive: bool
         self.profile: Profile
@@ -550,9 +553,16 @@ class _TaskDriver:
             with self._track_child(check.name) as on_spawn:
                 return run_check(check, worktree, path, abort=self.abort, on_spawn=on_spawn)
 
-        result = run_with_retry(check, log, attempt, stopped=lambda: (
-            self.abort.is_set() or self.abort_file.exists() or self._task_time_remaining() <= 0
-        ))
+        try:
+            result = run_with_retry(check, log, attempt, stopped=lambda: (
+                self.abort.is_set() or self.abort_file.exists() or self._task_time_remaining() <= 0
+            ))
+        except Exception:
+            if self.verification:
+                verified.invalidate(*self.verification)
+            raise
+        if (not result.ok or result.flaky) and self.verification:
+            verified.invalidate(*self.verification)
         self.record.events.append("check", round=self.round, **result.event_fields())
         if result.aborted:
             self.abort.set()
@@ -588,8 +598,12 @@ class _TaskDriver:
             return False
         return True
 
-    def _validate_checks(self, worktree: Path) -> CheckResult | None:
+    def _validate_checks(self, wt: Worktree) -> CheckResult | None:
         self._transition(State.CHECKING)
+        tree = commit_tree(wt, exclude=self.validation_outputs, exclude_globs=self.project.artifact_paths)
+        self.verification = (self.config.server.data_dir, self.project.name, tree, self.checks,
+                             prepare.digest(self.project.prepare, wt.path))
+        verified.invalidate(*self.verification)
         self.flaky = False
         index = 0
         for group in check_groups(self.checks):
@@ -600,7 +614,7 @@ class _TaskDriver:
                     if self._cancelled() or self._expired():
                         return None
                     index += 1
-                    result = self._run_check(check, index, worktree)
+                    result = self._run_check(check, index, wt.path)
                     self.flaky |= result.flaky
                     if self._cancelled() or self._expired():
                         return None
@@ -608,14 +622,21 @@ class _TaskDriver:
                         return result
         return None
 
-    def _record_verification(self, wt: Worktree, checked: Snapshot) -> None:
+    def _record_verification(self, checked: Snapshot) -> None:
+        # A requested check can change inputs used by a subsequent required check.
+        if not self.verification:
+            return
+        requested = False
+        for check in self.checks:
+            if check.run == "requested":
+                requested = True
+            elif requested:
+                return
         if self.validation_outputs or any(glob_match(path, pattern) for path in checked.files
                                           for pattern in self.project.artifact_paths):
             return
         try:
-            tree = commit_tree(wt, exclude=set(), exclude_globs=self.project.artifact_paths)
-            digest = prepare.digest(self.project.prepare, wt.path)
-            verified.write(self.config.server.data_dir, self.project.name, tree, self.checks, digest,
+            verified.write(*self.verification,
                            task=self.record.id, round=self.round, source="task")
         except Exception as exc:
             logging.warning("Could not record verification for %s: %s", self.record.id, exc)
@@ -639,7 +660,7 @@ class _TaskDriver:
 
         validation_before = snapshot(wt)
         try:
-            failure = self._validate_checks(wt.path)
+            failure = self._validate_checks(wt)
         finally:
             validation_after = snapshot(wt)
             missing = object()
@@ -654,7 +675,7 @@ class _TaskDriver:
             return True, "", ""
         if failure is None:
             if not self.flaky and validation_before == validation_after:
-                self._record_verification(wt, validation_after)
+                self._record_verification(validation_after)
             self._review_ready()
             return True, "", ""
         return False, failure.name, _check_feedback(failure)

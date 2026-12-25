@@ -158,21 +158,24 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         return Explanation(f"Autopilot reached autopilot.{argument} ({used} used, {limit} allowed). "
                            "Resume keeps the saved limits, so review progress and budgets before starting a new run.",
                            log, commands)
+    branch = data.get("branch", "the integration branch")
     if kind == "blocked":
         blocked = _latest(events, step="blocked")
         missing = ", ".join(blocked.get("dependencies", [])) or argument
-        branch = data.get("branch", "the integration branch")
         return Explanation(f"Unmerged dependencies block {goal} ({missing}). "
                            f"Check the plan and ensure those changes are in {branch} before resuming.",
                            log, [progress, resume])
-    if kind == "baseline_failed":
-        baseline = _latest(events, step="baseline")
-        check = baseline.get("check") or argument
-        message = _detail(baseline.get("message", ""))
+    if kind in {"baseline_failed", "final_check_failed"}:
+        baseline = kind == "baseline_failed"
+        result = _latest(events, step="baseline" if baseline else "final_check")
+        check = result.get("check") or argument
+        message = _detail(result.get("message", ""))
         diagnostic = f" ({message})" if message else ""
-        return Explanation(f"The starting tree failed {check} before task selection{diagnostic}. "
-                           "Fix the integration checkout or check environment before resuming.",
-                           _check_log(baseline.get("log"), log), [resume])
+        failure = (f"The starting tree failed {check} before task selection" if baseline
+                   else f"The final check {check} failed on {branch}")
+        return Explanation(f"{failure}{diagnostic}. Repair or undo the changes on the integration branch "
+                           "or fix the check environment, then resume the run.",
+                           _check_log(result.get("log"), log), [resume])
     if kind in {"launch_error", "integration_error", "error"}:
         summary = {
             "launch_error": "The background Autopilot process could not start",
@@ -266,7 +269,7 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
         step = problem.get("step") if problem.get("type") == "error" else problem.get("check")
         check = step or failed.get("name") or "verification"
         rollback = ("Rollback failed, so inspect the integration branch before reopening."
-                    if rollback_failed else "The merge was undone.")
+                    if rollback_failed else "The merge was not published.")
         return TaskExplanation(f"The merge of {subject} failed {check}. {rollback}",
                                _check_log(problem.get("log") or failed.get("log_path"), task_log), [reopen])
     failure = failure or _latest(events, step="task_failed", task_id=subject).get("reason", "unknown")

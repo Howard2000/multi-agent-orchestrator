@@ -15,6 +15,8 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Autopilot checks each merge before advancing the integration branch. Resume finishes interrupted publications and restores the checkout. A milestone completes only after its current tip passes the current checks in that checkout.
+- Acceptance includes manual merges, omits merges no longer in the branch, and warns about unchecked tips. Resume interrupted integrations before accepting even a partial milestone.
 - The TUI reloads configuration before start, resume and acceptance. Manual resume applies current budgets and records changes while preserving usage. Automatic restart keeps saved budgets.
 - Autopilot recognizes tasks already merged into the integration branch's history. Accepted milestones remain available in `orch autopilot show` after branch cleanup.
 - Drafted tasks leave the full test suite and project checks to the orchestrator.

@@ -64,8 +64,8 @@ def kill_tree(pid: int, *, created: float | None = None) -> bool:
         process.kill()
     except psutil.NoSuchProcess:
         pass
-    psutil.wait_procs(descendants if created is None else [*descendants, process], timeout=1)
-    return True
+    _, alive = psutil.wait_procs([*descendants, process], timeout=1)
+    return not alive
 
 
 def run_streaming(
