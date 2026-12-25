@@ -82,6 +82,8 @@ tasks:
   - { id: O-046, milestone: MS-postponed, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
   # Codex goes on with paid credits at the end of its usage window, without an error (found 2026-12-25).
   - { id: O-049, milestone: MS-fixes, title: "Wait for the usage window instead of spending paid credits", depends_on: [O-042] }
+  # Every round waits for the full suite, which grew from 12 to 22 minutes (2026-12-25). The start date puts it first.
+  - { id: O-050, milestone: MS-fixes, title: "Run the test suite in parallel", start: 2026-12-25, days: 1 }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
   - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for" }
   - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }
