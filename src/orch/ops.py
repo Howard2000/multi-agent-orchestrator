@@ -19,7 +19,7 @@ from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task
 from orch.worktree import (
-    ORCH_TMP, SandboxDelete, Worktree, WorktreeError, changed_files, commit_all, diff,
+    ORCH_TMP, SandboxDelete, Worktree, WorktreeError, changed_files, commit_all, commit_tree, diff,
     check_merge_target, export_commit_patch, git, glob_match, merge_dir, merge_into_base, open_worktree,
     rebase_task, remove_worktree,
 )
@@ -129,7 +129,10 @@ def _load(store: TaskStore, task_id: str) -> TaskRecord:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task_id):
         raise OpsError(f"Invalid task id: {task_id!r}", 400)
     try:
-        return store.load(task_id)
+        record = store.load(task_id)
+        if record.meta.get("integrating") is not None:
+            raise OpsError(f"{task_id}: integration in progress, resume the run first", 409)
+        return record
     except StoreError as exc:
         if isinstance(exc.__cause__, FileNotFoundError):
             raise OpsError(str(exc), 404) from exc
@@ -404,6 +407,8 @@ def _ancestor(repo: Path, commit: str, branch: str) -> bool:
 
 def check_branch_deletion(project: Project, record: TaskRecord) -> bool:
     """Return whether the branch exists, raising if its current tip cannot be deleted."""
+    if record.meta.get("integrating") is not None:
+        raise WorktreeError(f"{record.id}: integration in progress, resume the run first")
     branch = record.meta["branch"]
     if record.state == State.APPROVED:
         raise WorktreeError(f"{branch}: approved task still needs its branch for merging")
@@ -412,9 +417,12 @@ def check_branch_deletion(project: Project, record: TaskRecord) -> bool:
         raise WorktreeError(f"refusing to delete base branch {base!r}")
     tip = git(["branch", "--list", "--format=%(objectname)", "--", branch], project.repo).strip()
     if tip and record.state == State.MERGED:
-        squash = (record.meta.get("merged") and record.meta.get("merged_via") == "squash"
-                  and record.meta.get("commit") == tip)
-        if not squash and not _ancestor(project.repo, tip, f"refs/heads/{base}"):
+        from orch.integration import contained
+
+        ref = f"refs/heads/{base}"
+        rewritten = record.meta.get("merged_via") in {"squash", "rebase"}
+        safe_tip = (record.meta.get("commit") == tip if rewritten else _ancestor(project.repo, tip, ref))
+        if not safe_tip or not contained(project, record, ref):
             raise WorktreeError(f"{branch}: not merged into {base}; refusing deletion")
     return bool(tip)
 
@@ -643,10 +651,97 @@ def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = Fal
                                keep_worktree=keep_worktree, message=message, by=by, services=services)
 
 
+def _approval_note(config: Config, record: TaskRecord, diffstat: str, note: Callable = write_task_note) -> None:
+    try:
+        note(config, record, diffstat=diffstat)
+    except Exception as exc:
+        message = f"{record.id}: handoff note failed: {exc}"
+        print(f"Warning: {message}", file=sys.stderr)
+        try:
+            record.events.append("error", message=message)
+        except Exception as event_exc:
+            print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+
+
+def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_message: str,
+                     patch: Path, export_patch: Callable, skipped: list[str], *,
+                     rebase: bool = False, integrating: bool = False) -> str:
+    """Commit and validate the reviewed files without changing the approval state."""
+    has_checkout = (wt.path / ".git").exists()
+    sha = record.meta.get("commit")
+    exclude = set(record.meta.get("validation_outputs", []))
+    artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+    # A checkout can reach review on an audit violation before validation,
+    # or change after review. Never publish an unaccepted dependency change.
+    accepted = record.meta.get("accepted_prepare")
+    accepted_blobs = record.meta.get("accepted_prepare_blobs") if accepted else None
+    if project.prepare and has_checkout:
+        decision = prepare.inspect_task(project.prepare, wt)
+        if decision.blocked(accepted):
+            fail_dependency_change(record, decision)
+            (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
+            raise OpsError(f"{record.id}: dependency_change, review with orch approve {record.id} --dependencies", 409)
+        if decision.digest != accepted:
+            accepted_blobs = None
+        elif accepted_blobs is None:
+            # Older acceptances recorded only the raw working-file digest.
+            accepted_blobs = prepare.normalized_inputs(project.prepare, wt, decision.digest)
+    if rebase and not has_checkout:
+        raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
+    branch_ref = f"refs/heads/{wt.branch}"
+    if has_checkout and git(["branch", "--show-current"], wt.path).strip() != wt.branch:
+        raise WorktreeError(f"{wt.path}: expected task branch {wt.branch!r} checked out")
+    pending = record.meta.get("committing")
+    if pending or (integrating and sha):
+        tip = git(["rev-parse", "--verify", branch_ref], wt.repo).strip()
+        if pending and tip != pending["parent"]:
+            if git(["show", "-s", "--format=%P %T", tip], wt.repo).strip() != (
+                    f"{pending['parent']} {pending['tree']}"):
+                raise WorktreeError(f"{wt.branch}: unexpected task tip {tip} after interrupted commit")
+            sha = tip
+            record.update(commit=sha, committing=None)
+        elif sha and tip != sha:
+            raise WorktreeError(f"{wt.branch}: tip differs from recorded commit {sha}")
+    if sha and _ancestor(wt.repo, sha, branch_ref):
+        tip = git(["rev-parse", branch_ref], wt.repo).strip()
+        if tip != sha:
+            raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+        if has_checkout:
+            paths = set(changed_files(replace(wt, base_commit=sha)))
+            paths.update(p for p in git(
+                ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
+            ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
+            extra = [p for p in paths
+                     if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
+            if extra:
+                raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+        skipped.append("commit")
+    else:
+        wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
+        if integrating or pending:
+            parent = git(["rev-parse", "HEAD"], wt.path).strip()
+            if pending and parent != pending["parent"]:
+                raise WorktreeError(f"{wt.branch}: unexpected task tip {parent} after interrupted commit")
+            # A failed hook can edit the worktree without creating a commit.
+            tree = commit_tree(wt, exclude=exclude, exclude_globs=artifacts)
+            record.update(committing=dict(parent=parent, tree=tree))
+        sha = commit_all(wt, commit_message, exclude=exclude, exclude_globs=artifacts)
+        record.update(commit=sha, **({"committing": None} if integrating or pending else {}))
+    if project.prepare:
+        # The published tree can differ from the working files, e.g. a
+        # worker commit masked by an unstaged restore or an excluded path.
+        prepare.verify_commit(project.prepare, wt, sha, accepted_blobs, accepted)
+    if patch.exists():
+        skipped.append("patch")
+    else:
+        export_patch(wt, sha, patch)
+    record.update(patch=str(patch))
+    return sha
+
+
 def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                     mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
-                    message: str | None = None, by: str, services: ApprovalServices = ApprovalServices(),
-                    human: bool = True) -> Approved:
+                    message: str | None = None, by: str, services: ApprovalServices = ApprovalServices()) -> Approved:
     """Apply approval while the caller holds the queue lock."""
     project = config.project(record.meta["project"])
     base = record.meta.get("base_branch", project.base_branch)
@@ -656,30 +751,10 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
     wt = _approval_worktree(project, record)
     ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
     diffstat = _diffstat(record, project, wt, ref)
-    exclude = set(record.meta.get("validation_outputs", []))
-    artifacts = record.meta.get("artifact_paths", project.artifact_paths)
-    has_checkout = (wt.path / ".git").exists()
     sha = record.meta.get("commit")
     skipped: list[str] = []
     patch = record.dir / "approved.patch"
     try:
-        # A checkout can reach review on an audit violation before validation,
-        # or change after review. Never publish an unaccepted dependency change.
-        accepted = record.meta.get("accepted_prepare")
-        accepted_blobs = record.meta.get("accepted_prepare_blobs") if accepted else None
-        if project.prepare and has_checkout and not mark_merged:
-            decision = prepare.inspect_task(project.prepare, wt)
-            if decision.blocked(accepted):
-                fail_dependency_change(record, decision)
-                (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
-                raise OpsError(f"{record.id}: dependency_change, review with orch approve {record.id} --dependencies", 409)
-            if decision.digest != accepted:
-                accepted_blobs = None
-            elif accepted_blobs is None:
-                # Older acceptances recorded only the raw working-file digest.
-                accepted_blobs = prepare.normalized_inputs(project.prepare, wt, decision.digest)
-        if merge and method == "rebase" and not has_checkout:
-            raise WorktreeError(f"{wt.path}: task worktree is missing; cannot rebase {wt.branch}")
         if mark_merged:
             sha = git(["rev-parse", "--verify", "--end-of-options",
                        f"{commit or sha or wt.branch}^{{commit}}"], wt.repo).strip()
@@ -694,37 +769,8 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                           merge_commit=result, merge_dir=target, base_branch=base)
             record.transition(State.MERGED, commit=sha, merged=True, manual=True)
         else:
-            branch_ref = f"refs/heads/{wt.branch}"
-            if has_checkout and git(["branch", "--show-current"], wt.path).strip() != wt.branch:
-                raise WorktreeError(f"{wt.path}: expected task branch {wt.branch!r} checked out")
-            if sha and _ancestor(wt.repo, sha, branch_ref):
-                tip = git(["rev-parse", branch_ref], wt.repo).strip()
-                if tip != sha:
-                    raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
-                if has_checkout:
-                    paths = set(changed_files(replace(wt, base_commit=sha)))
-                    paths.update(p for p in git(
-                        ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
-                    ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
-                    extra = [p for p in paths
-                             if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
-                    if extra:
-                        raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
-                skipped.append("commit")
-            else:
-                wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
-                sha = commit_all(wt, commit_message,
-                                 exclude=exclude, exclude_globs=artifacts)
-                record.update(commit=sha)
-            if project.prepare:
-                # The published tree can differ from the working files, e.g. a
-                # worker commit masked by an unstaged restore or an excluded path.
-                prepare.verify_commit(project.prepare, wt, sha, accepted_blobs, accepted)
-            if patch.exists():
-                skipped.append("patch")
-            else:
-                services.export_patch(wt, sha, patch)
-            record.update(patch=str(patch))
+            sha = _commit_reviewed(project, record, wt, commit_message, patch, services.export_patch,
+                                   skipped, rebase=merge and method == "rebase")
             if merge:
                 sha = _merge_approval(record, wt, base, method, commit_message, sha, patch,
                                       services.export_patch, skipped)
@@ -749,21 +795,13 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
     if mark_merged:
         record.events.append("human", action="mark_merged", by=by, commit=sha,
                              merge_method=method, branch_deleted=deleted)
-    elif human:
+    else:
         record.events.append("human", action="approve", by=by, commit=sha, merged=merge,
                              merge_method=method, branch_deleted=deleted,
                              merge_dir=record.meta.get("merge_dir") if merge else None,
                              patch=str(patch), skipped=skipped,
                              cleanup_pending=record.meta.get("cleanup_pending", False))
-    try:
-        services.note(config, record, diffstat=diffstat)
-    except Exception as exc:
-        message = f"{record.id}: handoff note failed: {exc}"
-        print(f"Warning: {message}", file=sys.stderr)
-        try:
-            record.events.append("error", message=message)
-        except Exception as event_exc:
-            print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+    _approval_note(config, record, diffstat, services.note)
     try:
         (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
     except OSError as exc:

@@ -141,3 +141,11 @@ def test_merge_cli_confirmation(ready: tuple, monkeypatch: pytest.MonkeyPatch,
     assert invoke(env, "merge", record.id, "--method", "squash") == 0
     assert str(wt.repo) in capsys.readouterr().out
     assert env.store.load(record.id).meta["merged_via"] == "squash"
+
+
+def test_merge_refuses_integrating(ready: tuple) -> None:
+    env, record, wt = ready
+    record.update(state="approved", integrating={"branch": "dev/demo"})
+    with pytest.raises(ops.OpsError, match="resume the run"):
+        ops.merge(env.config, env.store, record.id, by="cli")
+    assert wt.path.exists() and env.store.load(record.id).meta == record.meta

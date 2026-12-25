@@ -1531,3 +1531,32 @@ def test_worker_restores_prepare_input(pipeline_env: PipelineEnv, monkeypatch: p
     assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
     assert len(record.events.read({"prepare"})) == 1
     assert not record.events.read({"human", "error"})
+
+
+def test_failure_invalidates_concurrent_success(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", '{python} -c "raise SystemExit(1)"')]
+    env.config.limits.max_fix_rounds = 0
+    tree_for = pipeline.commit_tree
+    run = pipeline.run_check
+    keys = []
+
+    def seed(*args: Any, **kwargs: Any) -> str:
+        tree = tree_for(*args, **kwargs)
+        key = env.config.server.data_dir, project.name, tree, project.check_list(), prepare.digest([], project.repo)
+        verified.write(*key, task="A", round=1, source="task")
+        keys.append(key)
+        return tree
+
+    def concurrent(*args: Any, **kwargs: Any) -> CheckResult:
+        assert verified.find(*keys[-1]) is None
+        verified.write(*keys[-1], task="B", round=1, source="task")
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "commit_tree", seed)
+    monkeypatch.setattr(pipeline, "run_check", concurrent)
+    record = env.run()
+    assert record.state == State.FAILED
+    failure, = record.events.read({"check"})
+    assert not failure["ok"] and verified.find(*keys[-1]) is None

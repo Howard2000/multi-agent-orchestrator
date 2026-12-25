@@ -744,13 +744,15 @@ def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.Capt
     assert invoke(env, *args) == 0
     output = capsys.readouterr().out
     assert "True (reused from A, round 2)" in output and "Ready: yes" in output
-    assert "Warning: the latest merge reused verification" in output
+    assert "Warning: the current tip of dev/m1" in output
     second = env.store.create(replace(parse_task(env.spec), id="T2"), "quick")
     second.update(state="merged")
     with integration._registry(env.config, project) as (path, branches):
         branches[entry.branch].merges.append(dict(
             task=second.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
             reused_from=None))
+        branches[entry.branch].checked = dict(commit=commit, key=integration._key(project, target, commit),
+                                              ts=entry.created)
         integration._save(path, branches)
     assert invoke(env, *args) == 0
     output = capsys.readouterr().out
@@ -818,3 +820,17 @@ def test_planner_cli_prints_kind_and_reset(planner_env: PipelineEnv, job: str,
     error = capsys.readouterr().err
     assert "kind=quota" in error and "reset_at=2099-01-01T00:00:00+00:00" in error
     assert len(history(env)) == 1
+
+
+def test_show_manual_merge(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    target = Path(entry.worktree)
+    git(["commit", "--allow-empty", "-m", "release"], target)
+    commit = git(["rev-parse", "HEAD"], target).strip()
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged", base_branch=entry.branch, commit=commit, merge_commit=commit, merged_via="manual")
+    record.events.append("merge", by="planner", method="manual")
+    assert invoke(env, "autopilot", "show", "demo", "--goal", "M1") == 0
+    output = capsys.readouterr().out
+    assert "False" in output and "manual\tplanner" in output and "Warning:" in output

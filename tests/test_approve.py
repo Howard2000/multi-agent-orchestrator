@@ -142,7 +142,7 @@ def test_approval_failure_retains_commit(ready: tuple, problem: str,
 @pytest.mark.parametrize("state", ["awaiting_human", "merged", "failed", "abandoned"])
 def test_clean(ready: tuple, state: str) -> None:
     env, record, wt = ready
-    record.update(state=state)
+    record.update(state=state, commit=wt.base_commit)
     assert invoke(env, "clean", "T1") == (2 if state == "awaiting_human" else 0)
     assert wt.path.exists() == (state == "awaiting_human")
     assert git(["branch", "--list", wt.branch], wt.repo)
@@ -591,3 +591,16 @@ def test_approval_rejects_different_committed_input(stopped: PipelineEnv, monkey
     with pytest.raises(StoreError, match="unaccepted dependency inputs in commit: answer.txt"):
         ops.approve(env.config, env.store, record.id, by="cli")
     assert env.store.load("T1").state == State.AWAITING_HUMAN
+
+
+@pytest.mark.parametrize("action", ["approve", "mark", "clean"])
+def test_integrating_refused(ready: tuple, action: str, capsys: pytest.CaptureFixture[str]) -> None:
+    env, record, wt = ready
+    record.update(integrating={"branch": "dev/demo"}, state="merged" if action == "clean" else "awaiting_human")
+    if action == "clean":
+        assert invoke(env, "clean", record.id) == 2
+        assert "resume the run" in capsys.readouterr().err
+    else:
+        with pytest.raises(ops.OpsError, match="resume the run"):
+            ops.approve(env.config, env.store, record.id, mark_merged=action == "mark", by="cli")
+    assert wt.path.exists() and env.store.load(record.id).meta == record.meta

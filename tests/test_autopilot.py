@@ -97,7 +97,7 @@ class Scenario:
         record.update(merge_commit=git(["rev-parse", "refs/heads/dev/m1"], config.project("demo").repo).strip())
         record.transition(State.MERGED)
         record.events.append("merge", by=by, base="dev/m1")
-        return integration.IntegrationResult(task_id, "dev/m1", "c", "m", True, True, None, [])
+        return integration.IntegrationResult(task_id, "dev/m1", "c", record.meta["merge_commit"], True, True, None, [])
 
     def run(self, **kwargs: Any) -> autopilot.RunState:
         kwargs.setdefault("sleep", self.unexpected_wait)
@@ -359,11 +359,9 @@ def test_integration_stops(scenario: Scenario) -> None:
     assert scenario.events.tail(2)[0]["step"] == "error" and scenario.launches == ["A"]
 
 
-@pytest.mark.parametrize("failure,problem", [
-    ("integration_verify_failed", None), ("integration_verify_failed", "reset"),
-    ("integration_conflict", None), ("integration_conflict", "reset"), ("integration_conflict", "status"),
-])
-def test_real_merge_rollback(scenario: Scenario, failure: str, problem: str | None) -> None:
+@pytest.mark.parametrize("failure", ["integration_verify_failed", "integration_conflict"])
+@pytest.mark.parametrize("problem", [False, True])
+def test_real_merge_restore(scenario: Scenario, failure: str, problem: bool) -> None:
     s = scenario
     independent_plan(s)
     project = s.env.config.project("demo")
@@ -387,36 +385,20 @@ def test_real_merge_rollback(scenario: Scenario, failure: str, problem: str | No
         command = '{python} -c "from pathlib import Path; assert not Path(\'A.txt\').exists()"'
         project.checks = [CheckSpec("unit", command)]
     pre = git(["rev-parse", "HEAD"], target).strip()
-    reset_attempted = False
+    def checked_git(args: list[str], cwd: Path, **kwargs: Any) -> str:
+        if problem and cwd == target and args[:2] == ["switch", "--discard-changes"]:
+            raise WorktreeError("demo attach failure")
+        return git(args, cwd, **kwargs)
 
-    def checked_git(args: list[str], cwd: Path, *, check: bool = True) -> str:
-        nonlocal reset_attempted
-        if cwd == target:
-            if problem == "reset" and args == ["merge", "--abort"]:
-                # Simulate a failed unchecked abort so the index stays conflicted.
-                assert not check
-                return ""
-            if args[:2] == ["reset", "--merge" if conflict else "--hard"]:
-                reset_attempted = True
-                if problem == "reset":
-                    raise WorktreeError("demo rollback failure")
-            if problem == "status" and reset_attempted and args[0] == "status":
-                raise WorktreeError("demo status failure")
-        return git(args, cwd, check=check)
-
-    with patch.object(worktree, "git", checked_git), patch.object(integration, "git", checked_git):
-        result = s.stopped(f"{failure}:A" if problem else "parked:A")
+    with patch.object(integration, "git", checked_git):
+        result = s.stopped("integration_error:A" if problem else "parked:A")
     a = s.env.store.load("A")
-    assert reset_attempted and a.state == State.FAILED and Path(a.meta["worktree"]).is_dir()
-    assert a.events.read({"state"})[-1]["rollback_failed"] is bool(problem)
+    assert a.state == State.FAILED and Path(a.meta["worktree"]).is_dir()
+    assert "rollback_failed" not in a.events.read({"state"})[-1]
     if problem:
         assert not result.parked and s.env.store.load("C").state == State.AWAITING_HUMAN
-        message = a.events.read({"error"})[-1]["message"]
-        assert f"could not roll back {target} to {pre}" in message
-        if problem == "status":
-            assert "demo status failure" in message
-        elif conflict:
-            assert git(["ls-files", "--unmerged"], target)
+        assert git(["rev-parse", entry.branch], project.repo).strip() == pre
+        assert integration.get(s.env.config, project, entry.branch).busy
     else:
         assert result.parked == {"A": failure}
         assert (target / "C.txt").is_file() and not (target / "A.txt").exists()
@@ -654,6 +636,9 @@ def test_dead_run_resumes_after_merge(scenario: Scenario) -> None:
     assert result.counters == dict(tasks_submitted=2, tasks_merged=2, failures=0, planner_calls=4)
     assert result.usage["worker_tokens"] == 66 and result.usage["planner_tokens"] == 48
     assert [e["step"] for e in s.events.read()].count("resumed") == 1
+    merged = [e for e in s.events.read() if e["step"] == "merged"]
+    assert [(e["task_id"], e["commit"]) for e in merged] == [
+        (i, s.env.store.load(i).meta["merge_commit"]) for i in ("A", "B")]
     assert s.launches == ["A", "B"]
 
 
@@ -746,7 +731,11 @@ def test_reused_pid_lock(scenario: Scenario) -> None:
     assert not path.exists()
 
 
-def test_mark_merged_after_base_advanced(scenario: Scenario) -> None:
+@pytest.mark.parametrize("fields", [
+    dict(manual=True), dict(merged_via="detected"), dict(merge_skipped="already merged"),
+    dict(merge_skipped="already merged", merged_via="squash"),
+])
+def test_mark_merged_after_base_advanced(scenario: Scenario, fields: dict) -> None:
     env = scenario.env
     repo = env.config.project("demo").repo
     task = env.store.create(parse_task(env.spec), "quick")
@@ -754,7 +743,7 @@ def test_mark_merged_after_base_advanced(scenario: Scenario) -> None:
     git(["commit", "--allow-empty", "-m", "finished task"], repo)
     entry = integration.create(env.config, "demo", "M1", by="autopilot")
     git(["commit", "--allow-empty", "-m", "later work"], repo)
-    task.update(state="merged", manual=True, base_branch="main", commit=entry.base_commit,
+    task.update(state="merged", **fields, base_branch="main", commit=entry.base_commit,
                 merge_commit=git(["rev-parse", "HEAD"], repo).strip())
     assert scenario.run().status == "completed" and scenario.launches == ["A"]
 
@@ -937,9 +926,10 @@ def test_baseline_reuses_existing_task(scenario: Scenario) -> None:
     tree = git(["rev-parse", "HEAD^{tree}"], project.repo).strip()
     verified.write(config.server.data_dir, "demo", tree, project.check_list(), prepare.digest([], project.repo),
                    task="T1", round=2, source="task")
-    with patch.object(integration.runner, "run_check") as run_check:
-        assert s.run().status == "completed"
-        run_check.assert_not_called()
+    with patch.object(integration.runner, "run_check", wraps=integration.runner.run_check) as run_check:
+        s.stopped("final_check_failed:unit")
+        run_check.assert_called_once()
+    assert not integration.list_branches(config)[0].checked
     event, = [e for e in s.events.read() if e["step"] == "baseline"]
     assert event["ok"] and event["reused_from"]["task"] == "T1"
 
@@ -979,7 +969,7 @@ def test_stop_during_baseline(scenario: Scenario) -> None:
     project.checks = [CheckSpec("unit", s.env.command, retry=1, exclusive=True)]
     observed = []
 
-    def interrupt(spec: CheckSpec, target: Path, log: Path, *, abort: threading.Event) -> None:
+    def interrupt(spec: CheckSpec, target: Path, log: Path, *, abort: threading.Event, **kwargs: Any) -> None:
         assert (config.server.data_dir / "integration" / "demo.dev-m1.lock").exists()
         assert autopilot.stop(config, "demo") == s.directory
         observed.append(abort.wait(5))
@@ -1344,3 +1334,130 @@ def test_resume_does_not_reset_backoff_attempts(scenario: Scenario) -> None:
     assert result.counters["planner_calls"] == 2 and result.usage["planner_tokens"] == 24
     assert sleep.call_count == 1 and 0 < sleep.call_args.args[0] <= 300
     assert [e["step"] for e in s.events.read()].count("waiting") == 1
+
+
+def real_task(s: Scenario) -> tuple[TaskRecord, integration.IntegrationBranch]:
+    config = s.env.config
+    project = config.project("demo")
+    entry = integration.create(config, "demo", "M1", by="autopilot")
+    record = s.env.store.create(replace(parse_task(s.env.spec), id="A"), "quick")
+    wt = create_worktree(project.repo, project.worktree_root, record.id, entry.branch)
+    record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
+                  base_commit=wt.base_commit, base_branch=entry.branch)
+    (wt.path / "answer.txt").write_bytes(b"fixed")
+    record.events.append("review", verdict="pass")
+    s.integration.merge_task.side_effect = integration.merge_task
+    return record, entry
+
+
+def test_restart_after_failed_last_check(scenario: Scenario) -> None:
+    s = scenario
+    record, entry = real_task(s)
+    project = s.env.config.project("demo")
+    project.checks = [CheckSpec("unit", '{python} -c "from pathlib import Path; '
+                                "assert Path('answer.txt').read_bytes() != b'fixed'\"")]
+    with patch.object(integration, "_fail", side_effect=KeyboardInterrupt), patch.object(
+            integration._Checkout, "restore"):
+        with pytest.raises(KeyboardInterrupt):
+            s.run()
+    failed, = record.events.read({"check"})
+    assert not failed["ok"] and failed["source"] == "integration"
+    assert git(["rev-parse", entry.branch], project.repo).strip() == entry.base_commit
+    autopilot.schedule(s.env.config, s.env.store, s.launch)
+    assert s.env.store.load("A").state == State.AWAITING_HUMAN
+    project.checks = [CheckSpec("unit", '{python} -c "print(1)"')]
+    state = s.stopped("parked:A")
+    assert state.parked == {"A": "integration_verify_failed"} and state.counters["tasks_merged"] == 0
+    assert s.env.store.load("A").state == State.FAILED
+    assert record.events.read({"check"}) == [failed]
+    assert not record.events.read({"merge"}) and Path(failed["log_path"]).exists()
+    assert git(["rev-parse", "HEAD"], Path(entry.worktree)).strip() == entry.base_commit
+
+
+@pytest.mark.parametrize("point", ["branch", "task", "event", "counter"])
+def test_restart_merge_accounting(scenario: Scenario, point: str) -> None:
+    s = scenario
+    record, entry = real_task(s)
+    append = EventLog.append
+    save = autopilot._Loop.save
+
+    def log(self: EventLog, kind: str, *args: Any, **kwargs: Any) -> dict:
+        result = append(self, kind, *args, **kwargs)
+        if kind == "autopilot" and kwargs.get("step") == "merged":
+            raise KeyboardInterrupt
+        return result
+
+    def persist(loop: autopilot._Loop) -> None:
+        save(loop)
+        if loop.state.counters["tasks_merged"] == 1:
+            raise KeyboardInterrupt
+
+    with pytest.MonkeyPatch.context() as mp:
+        if point == "branch":
+            mp.setattr(integration, "_finish_merge", Mock(side_effect=KeyboardInterrupt))
+        elif point == "task":
+            mp.setattr(autopilot._Loop, "finish_action", Mock(side_effect=KeyboardInterrupt))
+        elif point == "event":
+            mp.setattr(EventLog, "append", log)
+        else:
+            mp.setattr(autopilot._Loop, "save", persist)
+        with pytest.raises(KeyboardInterrupt):
+            s.run()
+    state = s.run(mode="resume")
+    assert state.status == "completed" and state.counters["tasks_merged"] == 1
+    assert not state.pending_action
+    for events in (s.events, record.events):
+        merged, = [e for e in events.read({"autopilot"}) if e["step"] == "merged"]
+        assert merged["task_id"] == "A"
+        assert merged["commit"] == git(["rev-parse", "HEAD"], Path(entry.worktree)).strip()
+
+
+@pytest.mark.parametrize("change", ["manual", "command"])
+def test_final_check_after_baseline(scenario: Scenario, change: str) -> None:
+    s = scenario
+    config = s.env.config
+    record, entry = real_task(s)
+    project = config.project("demo")
+    target = Path(entry.worktree)
+    project.checks = [CheckSpec("unit", '{python} -c "from pathlib import Path; '
+                                "assert Path('answer.txt').read_bytes() != b'fixed'\"")]
+    if change == "command":
+        ops.approve(config, s.env.store, "A", by="cli", merge=True)
+        project.checks = [CheckSpec("unit", s.env.command)]
+
+    def baseline(*args: Any, **kwargs: Any) -> integration.BaselineResult:
+        result = integration.verify_baseline(*args, **kwargs)
+        if change == "command":
+            project.checks = [CheckSpec("new", '{python} -c "raise SystemExit(1)"')]
+        else:
+            ops.approve(config, s.env.store, record.id, by="cli", merge=True)
+        return result
+
+    s.integration.verify_baseline = baseline
+    s.stopped("final_check_failed:" + ("new" if change == "command" else "unit"))
+    event = s.events.tail(2)[0]
+    assert event["step"] == "final_check" and not event["ok"] and Path(event["log"]).exists()
+    assert git(["rev-parse", "HEAD"], target).strip() == s.env.store.load("A").meta["merge_commit"]
+    assert not s.integration.merge_task.called
+    assert integration.get(config, project, entry.branch).checked is None
+
+
+def test_tip_moves_before_completion(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    project = config.project("demo")
+    project.checks = [CheckSpec("unit", '{python} -c "print(123)"')]
+    tree = git(["rev-parse", "HEAD^{tree}"], project.repo).strip()
+    verified.write(config.server.data_dir, "demo", tree, project.check_list(), prepare.digest([], project.repo),
+                   task="A", round=1, source="task")
+    event = autopilot._Loop.event
+
+    def move(loop: autopilot._Loop, step: str, **fields: Any) -> None:
+        event(loop, step, **fields)
+        if step == "final_check":
+            entry, = integration.list_branches(config)
+            git(["commit", "--allow-empty", "-m", "other"], Path(entry.worktree))
+
+    with patch.object(autopilot._Loop, "event", move):
+        s.stopped("integration_error:M1")
+    assert not any(e["step"] == "completed" for e in s.events.read())

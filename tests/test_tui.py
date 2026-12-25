@@ -1438,7 +1438,8 @@ def test_acceptance_task_notes(config: Config) -> None:
     view = dict(run, base_branch="main", state="active", commits=[], truncated=False, diffstat="",
                 files_changed=0, ready=True, blocking=[], incomplete=[],
                 tasks=[dict(task=record.id, title="First task", last_review_verdict="pass", review_rounds=1,
-                            verified=True, tokens_billable=10, commit="abc", merge_commit="def")])
+                            verified=False, method="manual", by="planner", tokens_billable=10,
+                            commit="abc", merge_commit="def")], warning="Warning: unchecked tip")
 
     async def exercise() -> None:
         app = OrchApp(config, store)
@@ -1447,6 +1448,8 @@ def test_acceptance_task_notes(config: Config) -> None:
             assert not list(app.screen.query("#partial"))
             table = app.screen.query_one("#accepted-tasks", DataTable)
             assert table.row_count == 1
+            assert [str(cell) for cell in table.get_row(record.id)[-2:]] == ["manual", "planner"]
+            assert any("unchecked tip" in str(w.content) for w in app.screen.query(Static))
             table.focus()
             await pilot.press("enter")
             assert isinstance(app.screen, NotesDialog)

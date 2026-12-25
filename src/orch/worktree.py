@@ -1,5 +1,6 @@
 """Git worktree lifecycle, cumulative change auditing, and patch export."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import os
@@ -20,11 +21,23 @@ class WorktreeError(Exception):
     """A worktree operation failed; Git failures include command and stderr."""
 
 
-def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None, *, index: Path | None = None) -> bytes:
+def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None, *, index: Path | None = None,
+               on_spawn: Callable[[int], None] | None = None) -> bytes:
     command = ["git.exe", "-c", "core.quotepath=false", *args]
     env = None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)}
     try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, env=env)
+        if on_spawn is None:
+            result = subprocess.run(command, cwd=cwd, capture_output=True, env=env)
+        else:
+            with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as child:
+                try:
+                    on_spawn(child.pid)
+                except BaseException:
+                    child.kill()
+                    child.communicate()
+                    raise
+                stdout, errors = child.communicate()
+                result = subprocess.CompletedProcess(command, child.returncode, stdout, errors)
     except OSError as exc:
         raise WorktreeError(f"{cwd}: {command!r}: {exc}") from exc
     if allowed is not None and result.returncode not in allowed:
@@ -35,16 +48,18 @@ def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None, *, index: P
     return result.stdout
 
 
-def _git(args: list[str], cwd: Path, allowed: set[int] | None) -> str:
+def _git(args: list[str], cwd: Path, allowed: set[int] | None,
+         on_spawn: Callable[[int], None] | None = None) -> str:
     # Paths/refs from git are UTF-8 (core.quotepath=false); file *contents* may not be.
     try:
-        return _git_bytes(args, cwd, allowed).decode("utf-8")
+        return _git_bytes(args, cwd, allowed, on_spawn=on_spawn).decode("utf-8")
     except UnicodeError as exc:
         raise WorktreeError(f"{cwd}: git {args!r}: {exc}") from exc
 
 
-def git(args: list[str], cwd: Path, *, check: bool = True) -> str:
-    return _git(args, cwd, {0} if check else None)
+def git(args: list[str], cwd: Path, *, check: bool = True,
+        on_spawn: Callable[[int], None] | None = None) -> str:
+    return _git(args, cwd, {0} if check else None, on_spawn)
 
 
 def verify_branch_name(repo: Path, branch: str, field: str) -> None:
@@ -320,7 +335,21 @@ def merge_into_base(repo: Path, branch: str, base_branch: str, *,
                     method: str = "merge-commit", message: str | None = None) -> str:
     # All refs are shared between worktrees; only the checkout we merge in differs.
     repo = check_merge_target(repo, base_branch)
-    ref = f"refs/heads/{branch}"
+    return _merge_ref(repo, f"refs/heads/{branch}", method, message)
+
+
+def merge_detached(target: Path, pre: str, commit: str, *, method: str, message: str,
+                   on_spawn: Callable[[int], None] | None = None) -> str:
+    """Build an integration result without advancing either branch."""
+    git(["switch", "--detach", commit if method == "rebase" else pre], target, on_spawn=on_spawn)
+    if method == "rebase":
+        git(["rebase", "--no-update-refs", pre], target, on_spawn=on_spawn)
+        return git(["rev-parse", "HEAD"], target).strip()
+    return _merge_ref(target, commit, method, message, detached=True, on_spawn=on_spawn)
+
+
+def _merge_ref(repo: Path, ref: str, method: str, message: str | None, *, detached: bool = False,
+               on_spawn: Callable[[int], None] | None = None) -> str:
     if method == "ff-only":
         try:
             git(["merge-base", "--is-ancestor", "HEAD", ref], repo)
@@ -340,10 +369,14 @@ def merge_into_base(repo: Path, branch: str, base_branch: str, *,
         raise WorktreeError(f"Unknown merge method {method!r}")
     original = git(["rev-parse", "HEAD"], repo).strip()
     try:
-        git(args, repo)
+        git(args, repo, on_spawn=on_spawn)
         if method == "squash" and message is not None:
-            git(["commit", "-m", message], repo)
+            git(["commit", "-m", message], repo, on_spawn=on_spawn)
     except WorktreeError:
+        if detached:
+            # The integration checkout owner handles abort and reattachment,
+            # including recovery after a process exit.
+            raise
         if method == "merge-commit":
             git(["merge", "--abort"], repo, check=False)
         # Squash and fast-forward merges do not write MERGE_HEAD.

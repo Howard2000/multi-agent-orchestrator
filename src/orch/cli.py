@@ -226,13 +226,13 @@ def _print_acceptance(view: dict[str, Any]) -> None:
         print(f"Usage: {run.get('usage', {})}  Budgets: {run.get('budgets', {})}")
     else:
         print("Run: none")
-    print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit")
+    print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit\tMethod\tBy")
     for task in view["tasks"]:
         verified = str(task["verified"])
         if origin := task.get("reused_from"):
             verified += f" (reused from {origin['task']}, round {origin['round']})"
         print(task["task"], task["title"], verified, task["review_rounds"], task["last_review_verdict"],
-              task["tokens_billable"], task["merge_commit"], sep="\t")
+              task["tokens_billable"], task["merge_commit"], task.get("method") or "-", task.get("by") or "-", sep="\t")
     if view.get("warning"):
         print(view["warning"])
     print("Commits" + (" (newest 200)" if view["truncated"] else ""))
@@ -461,6 +461,8 @@ def _merge(config: Config, store: TaskStore, task_id: str, args: argparse.Namesp
 
 
 def _clean(config: Config, record: TaskRecord, args: argparse.Namespace) -> int:
+    if record.meta.get("integrating") is not None:
+        raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state not in TERMINAL and record.state != State.APPROVED:
         raise StoreError(f"{record.id}: cannot clean state {record.state.value}")
     project = config.project(record.meta["project"])
