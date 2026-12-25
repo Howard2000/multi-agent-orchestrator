@@ -13,8 +13,8 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Next: 0.3.0
 
-1. **Fixes**: count the tokens of resumed rounds once, use the current configuration and budgets when a run is resumed, never count a hanging test as passed, clean up branches after acceptance, and close the gaps of the automatic restart. A review of the last milestone as a whole added three more: a merge is checked before the integration branch moves, a change that violates the rules needs the approval of a person, and open issues stay visible until someone closes them. orch also waits for the next usage window instead of spending paid credits.
-2. **Trial on a real project**: orch has mostly developed itself so far. The trial decides which of the [remaining ideas](docs/real-projects.md) are needed.
+1. **Fixes**: count the tokens of resumed rounds once, use the current configuration and budgets when a run is resumed, never count a hanging test as passed, clean up branches after acceptance, and close the gaps of the automatic restart. A review of the last milestone as a whole added two more: a merge is checked before the integration branch moves, and a change that violates the rules needs the approval of a person. orch also waits for the next usage window instead of spending paid credits.
+2. **Trial on a real project**: orch has mostly developed itself so far. No new features before it. The trial decides which of the [remaining ideas](docs/real-projects.md) and the postponed tasks are needed, and which existing features can go.
 3. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
 
 ## Done since 0.2.1
@@ -51,6 +51,11 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 - **Adapters that describe themselves**: capabilities, models and effort levels come from each agent's adapter, so that a new agent needs no change in the core.
 - **Rules per task, as far as the trial shows a need**: writable paths, named resources, questions to a person, a limit on work waiting for a person.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
+
+## Postponed until the trial shows a need
+
+- **Interrupted rework and installations** (O-048): a limit and a clean continuation when a process dies in the middle of one. Until then a person may have to step in.
+- **Open issues that stay open until someone closes them** (O-046): today a note reaches its task once.
 
 ## Not planned yet
 

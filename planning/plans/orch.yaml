@@ -13,8 +13,10 @@ milestones:
   - { id: MS-neutral, title: "Worker-neutral events and one ordered list of checks", due: 2027-01-05 }
   - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
   - { id: MS-real, title: "Real projects, part 1: prepare commands, less repeated work, preflight", due: 2027-02-08 }
-  - { id: MS-fixes, title: "Fixes before 0.3.0: token counts, safe merges, recovery, open issues" }
+  - { id: MS-fixes, title: "Fixes before 0.3.0: token counts, safe merges, recovery, no paid credits" }
   - { id: MS-onboard, title: "Install once, and let the agent set up a project" }
+  # Postponed on 2026-12-25: real gaps, but nobody has met them in use. The trial on a real project decides.
+  - { id: MS-postponed, title: "Postponed until a real project shows the need" }
   # Shelved on 2026-12-24: more user interface does not help the goal of a small, pluggable core.
   - { id: MS-map, title: "Project map as a Settings tour (shelved)" }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
@@ -76,8 +78,8 @@ tasks:
   - { id: O-044, milestone: MS-fixes, title: "Check a merge before the integration branch moves", depends_on: [O-021] }
   - { id: O-047, milestone: MS-fixes, title: "Only a person permits a violation or an unseen mixture of dependencies", depends_on: [O-044] }
   - { id: O-045, milestone: MS-fixes, title: "Recovery without gaps: submissions, dead drivers, current settings, budgets", depends_on: [O-043, O-044] }
-  - { id: O-048, milestone: MS-fixes, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047] }
-  - { id: O-046, milestone: MS-fixes, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
+  - { id: O-048, milestone: MS-postponed, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047] }
+  - { id: O-046, milestone: MS-postponed, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
   # Codex goes on with paid credits at the end of its usage window, without an error (found 2026-12-25).
   - { id: O-049, milestone: MS-fixes, title: "Wait for the usage window instead of spending paid credits", depends_on: [O-042] }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
