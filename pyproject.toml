@@ -45,7 +45,8 @@ build-backend = "uv_build"
 testpaths = ["tests"]
 # Codex's sandbox runs as a different Windows identity; dirs it creates under %TEMP%
 # are inaccessible to the normal user. Keep pytest temp dirs in-repo, one per side.
-addopts = "--basetemp=.pytest-tmp-claude -p no:cacheprovider"
+# The suite runs in 6 processes unless you pass -n 0 to run it in one, for example with a debugger.
+addopts = "--basetemp=.pytest-tmp-claude -p no:cacheprovider -n 6"
 markers = [
     "slow: tests that spawn real git worktrees, subprocesses, HTTP servers, or TUI apps",
 ]
@@ -81,6 +82,7 @@ dev = [
     "pillow>=11",
     "pystray>=0.19",
     "pytest>=9.2.0",
+    "pytest-xdist>=3.8",
     "ruamel-yaml>=0.18",
     "ruff>=0.9",
     "textual>=8",

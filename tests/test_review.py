@@ -195,7 +195,8 @@ def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.Captur
 
 @pytest.mark.parametrize("state,pid,expected", [(State.FAILED, None, 3),
                                                (State.REVIEW_PASSED, 999999999, 4),
-                                               (State.QUEUED, os.getpid(), 5)])
+                                               (State.QUEUED, os.getpid(), 5)],
+                         ids=["failed", "dead", "running"])
 def test_wait_exits(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
                     monkeypatch: pytest.MonkeyPatch,
                     state: State, pid: int | None, expected: int) -> None:
