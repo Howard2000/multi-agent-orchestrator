@@ -13,7 +13,7 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Next: 0.3.0
 
-1. **Fixes**: count the tokens of resumed rounds once, use the current configuration and budgets when a run is resumed, never count a hanging test as passed, clean up branches after acceptance, and close the gaps of the automatic restart.
+1. **Fixes**: count the tokens of resumed rounds once, use the current configuration and budgets when a run is resumed, never count a hanging test as passed, clean up branches after acceptance, and close the gaps of the automatic restart. A review of the last milestone as a whole added three more: a merge is checked before the integration branch moves, a change that violates the rules needs the approval of a person, and open issues stay visible until someone closes them.
 2. **Trial on a real project**: orch has mostly developed itself so far. The trial decides which of the [remaining ideas](docs/real-projects.md) are needed.
 3. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
 
@@ -47,7 +47,7 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Later
 
-- **Cross-checks between vendors** ([draft](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions and whole milestones come next, if a small trial shows a benefit.
+- **Cross-checks between vendors** ([draft](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. In a first trial on a whole milestone, two vendors found 14 problems, and only 2 of them were found by both. For task descriptions, the first trial replaced the design of one of them. Next come fixed places for both checks in the workflow.
 - **Adapters that describe themselves**: capabilities, models and effort levels come from each agent's adapter, so that a new agent needs no change in the core.
 - **Rules per task, as far as the trial shows a need**: writable paths, named resources, questions to a person, a limit on work waiting for a person.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
