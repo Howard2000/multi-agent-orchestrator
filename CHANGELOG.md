@@ -22,10 +22,14 @@
 - New runs default to three parked tasks before stopping, excluding abandoned tasks, and no task count limit. A task that passes checks over its own token budget still gets reviewed. Run budgets still apply.
 - Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.
 - The server can restart a run whose process exited unexpectedly. The default allows one attempt between merges. Set `autopilot.auto_restart` to `0` to disable it.
+- Closing the server cancels an automatic restart during lock waits or preflight without spending an attempt. Autopilot explains why a run cannot restart and excludes closed milestones from dead runs.
+- When a quota reset plus its margin has passed, Autopilot retries immediately once. Repeated stale resets use the default wait within the total quota wait limit.
 - Start and resume check the required programs and worker sandboxes before launching. Autopilot verifies the integration branch before selecting a task and reuses a matching verification record when available.
 - `orch autopilot status` and the TUI explain stopped and dead runs, point to the relevant log, and suggest commands. Human-only commands are marked. JSON status includes an `explanation` for these runs.
 
 **Checks**
+- For projects with `prepare`, `orch doctor` and Autopilot preflight check for Git's global `--attr-source` option (introduced in Git 2.41).
+- The TUI marks the check phase as skipped when no checks apply to the task and labels results from the integration branch.
 - Set `run: requested` to run a check only when a task names it in acceptance. Integration and doctor skip these checks.
 - Set `retry: 1` on a check to retry a failure once, except on timeout or abort. A pass on retry appears as `passed (flaky)` and cannot produce a reusable verification record. Run `orch stats --checks` for counts by project and check.
 

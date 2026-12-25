@@ -320,7 +320,7 @@ def test_restart_does_not_block_scheduler(config: Config, monkeypatch: pytest.Mo
     recovered = threading.Event()
     calls = []
 
-    def restart(current: Config) -> None:
+    def restart(current: Config, *, abort: threading.Event) -> None:
         calls.append(threading.get_ident())
         if len(calls) == 1:
             started.set()

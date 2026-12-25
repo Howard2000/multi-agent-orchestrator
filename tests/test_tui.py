@@ -237,6 +237,22 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
         assert "\n" not in overview_phases(config, task, detail)[0].plain
 
 
+@pytest.mark.parametrize(("acceptance", "mark"), [
+    ([], "–"), (["check: lint"], "○"), ([{"check": "lint"}], "○"),
+])
+def test_overview_requested_checks(config: Config, acceptance: list, mark: str) -> None:
+    config.project("demo").checks = [CheckSpec("lint", "lint", run="requested")]
+    backend = data.LocalBackend(config)
+    task_spec = parse_task(spec(config, "T-4", "Validation"))
+    task_spec.source = None
+    task_spec.acceptance = acceptance
+    record = backend.store.create(task_spec, "deep")
+    record.update(state="coding", round=1)
+    task, = backend.list_tasks()
+    bright, dim = overview_phases(config, task, backend.task_detail(record.id))
+    assert f"check {mark}" in bright.plain and bright.plain == dim.plain
+
+
 def test_overview_session_path(config: Config) -> None:
     task = {"id": "T-1", "state": "coding"}
     path = r"C:\Users\me\.codex\sessions\2026\12\15\rollout-2026-12-15T10-02-11-0199a3c4-session.jsonl"
@@ -288,6 +304,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     record.update(round=2, tokens_billable=100, budget_base=70)
     record.events.append("check", name="build", round=1, ok=False)
     record.events.append("check", name="build", round=2, ok=True)
+    record.events.append("check", round=2, name="build", ok=False, source="integration")
     record.events.append("check", round=2, name="suite", exit=1)
     record.events.append("check", round=2, name="unit", ok=True, flaky=True)
     record.events.append("audit", round=2, violations=[], changed=["app.py"])
@@ -298,7 +315,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     assert "main (project default)" in summary
     record.update(base_branch="topic/recorded")
     assert "→ topic/recorded\n" in overview(config, task, backend.task_detail("T-4"), [task])
-    for field in ("100 total · 30 /", "Checks   build passed, suite failed, unit passed (flaky)",
+    for field in ("100 total · 30 /", "Checks   build passed, build failed (integration), suite failed, unit passed (flaky)",
                   "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary

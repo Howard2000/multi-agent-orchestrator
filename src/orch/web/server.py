@@ -88,7 +88,8 @@ class _Server(ThreadingHTTPServer):
             self.ticker.join()
         if self.restarter is not None:
             self.restart_scan.set()
-            self.restarter.join()
+            # Version checks and filesystem calls may not return immediately on cancellation.
+            self.restarter.join(timeout=2)
 
 
 def make_server(config: Config, *, host: str, port: int, static_dir: Path | None = None,
@@ -351,7 +352,7 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                 if server.stop.is_set():
                     return
                 try:
-                    autopilot.restart_dead_runs(config)
+                    autopilot.restart_dead_runs(config, abort=server.stop)
                 except Exception as exc:
                     print(f"orch serve autopilot: {exc}", file=sys.stderr, flush=True)
                 finally:

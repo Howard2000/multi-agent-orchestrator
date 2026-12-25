@@ -659,7 +659,7 @@ def test_autopilot_projection(config: Config) -> None:
     for n in range(27):
         events.append("autopilot", step="waiting", index=n)
     run, = api.autopilot_runs(config)
-    assert run == {**state, "dead": True, "events": events.read()[-20:]}
+    assert run == {**state, "dead": True, "restart_status": "invalid_state", "events": events.read()[-20:]}
 
 
 @pytest.mark.parametrize("failure", ["plan", "registry"])

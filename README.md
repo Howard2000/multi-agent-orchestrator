@@ -39,7 +39,7 @@ Version 0.2 — used daily on a real C++/MSBuild code base, but young.
 
 ## Requirements
 
-- Windows 10/11, [git](https://git-scm.com/), [uv](https://docs.astral.sh/uv/) (provides Python 3.11+)
+- Windows 10/11, [Git](https://git-scm.com/) (projects with `prepare` require the global `--attr-source` option, available since Git 2.41), [uv](https://docs.astral.sh/uv/) (provides Python 3.11+)
 - [Codex CLI](https://github.com/openai/codex), logged in. A custom wrapper script is supported (`workers.codex.wrapper` or `ORCH_CODEX_WRAPPER`).
 - Optional: [Claude Code](https://claude.com/claude-code) as the planner.
 
@@ -136,9 +136,9 @@ New runs stop after three parked tasks by default, excluding abandoned tasks. Se
 
 Set `roles.reviewer.profile` to a Codex or Claude Code profile to send the review pack to that worker in read-only mode. Each attempt has a 20-minute timeout by default (`roles.reviewer.timeout_min`). If you set `autopilot.planner_cost_budget_usd`, choose Claude Code because Codex does not report cost. If the reviewer changes files or HEAD, orch discards its answer and fails the task. Inspect the worktree before running `orch reopen <id>`.
 
-If the planner or reviewer is temporarily unavailable, Autopilot retries twice by default, after 60 and 300 seconds. For quota errors it waits until the reset plus a minute, or 30 minutes if the reset is unknown. Quota waits total at most 24 hours per run by default. Failed calls count toward the budget. Check `orch autopilot status` for the reason and retry time. Direct `orch planner spec` and `orch planner review` commands report the error immediately.
+If the planner or reviewer is temporarily unavailable, Autopilot retries twice by default, after 60 and 300 seconds. For quota errors it waits until the reset plus a minute, or 30 minutes if the reset is unknown. If the reset plus the margin has already passed, Autopilot retries immediately once. Another expired reset triggers the default wait. Quota waits total at most 24 hours per run by default. Failed calls count toward the budget. Check `orch autopilot status` for the reason and retry time. Direct `orch planner spec` and `orch planner review` commands report the error immediately.
 
-Keep `orch server` running with scheduling enabled to recover from a process exit. By default the server tries once between task merges. A failed preflight counts as an attempt. A merge or manual resume resets the count. Set `autopilot.auto_restart` to `0` to disable recovery. The server leaves stopping and stopped runs alone.
+Keep `orch server` running with scheduling enabled to recover from a process exit. By default the server tries once between task merges. A failed preflight counts as an attempt. Stopping the server during a lock wait or preflight leaves the attempt available. A merge or manual resume resets the count. Set `autopilot.auto_restart` to `0` to disable recovery. The server leaves stopping and stopped runs alone.
 
 1. Start with a small milestone. With Claude Code available and `demo` defined as a one-task milestone in `plans/cpp-app.yaml` (relative to the project's planning directory), add low budgets to `my-orch.yaml` and start the run.
 
