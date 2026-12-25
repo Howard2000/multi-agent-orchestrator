@@ -467,7 +467,7 @@ def test_known_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[s
     assert "missing.md" in capsys.readouterr().err
     assert invoke(env, "status", "missing-id") == 2
     assert "missing-id" in capsys.readouterr().err
-    env.store.create(parse_task(env.spec), "quick")
+    env.store.create(parse_task(env.spec), "quick").transition(State.QUEUED)
     assert invoke(env, "diff", "T1") == 2
     assert "no worktree" in capsys.readouterr().err
     assert invoke(env, "run", str(env.spec)) == 2

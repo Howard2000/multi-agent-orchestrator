@@ -258,6 +258,47 @@ def test_spec_prompt_frontmatter_and_logs(planner_env: PipelineEnv) -> None:
     assert (logs / "T2.spec.2.out.json").is_file()
 
 
+@pytest.mark.parametrize("worker", [False, True], ids=["planner", "worker"])
+def test_invalid_answer_retry_veto(planner_env: PipelineEnv, worker: bool) -> None:
+    env = planner_env
+    seen: list[planner.PlannerUsage] = []
+
+    def deny(usage: planner.PlannerUsage) -> bool:
+        seen.append(usage)
+        return False
+
+    with pytest.raises(planner.PlannerError) as error:
+        if worker:
+            record = env.run()
+            env.config.roles.reviewer = ReviewerConfig("deep")
+            env.config.codex.env["FAKE_CODEX_MODE"] = "review-retry"
+            planner.review_task(env.config, env.store, record.id, can_retry=deny)
+        else:
+            set_mode(env, "retry")
+            draft(env, can_retry=deny)
+    assert error.value.kind == "budget" and seen == [error.value.usage]
+    assert seen[0].session and seen[0].tokens_in > 0
+    if worker:
+        assert len(env.history()) == 2  # Coding and a single review.
+    else:
+        assert len(history(env)) == 1
+
+
+@pytest.mark.parametrize("first,second,partial", [(None, 0.25, 0.25), (0.5, None, 0.5), (None, None, None)])
+def test_retry_unknown_cost(planner_env: PipelineEnv, first: float | None,
+                            second: float | None, partial: float | None) -> None:
+    set_mode(planner_env, "retry")
+    original = planner._usage
+    prices = iter([first, second])
+
+    def usage(result: dict, duration: float) -> planner.PlannerUsage:
+        return original(dict(result, total_cost_usd=next(prices)), duration)
+
+    with patch.object(planner, "_usage", usage):
+        total = draft(planner_env).usage
+    assert total.tokens_in == 216 and total.cost_usd is None and total.partial_cost_usd == partial
+
+
 def test_retries_once_on_same_session(planner_env: PipelineEnv) -> None:
     set_mode(planner_env, "retry")
     result = draft(planner_env)

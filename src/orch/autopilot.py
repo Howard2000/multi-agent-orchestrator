@@ -4,10 +4,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 import threading
 import time
@@ -15,12 +17,14 @@ from types import ModuleType
 from typing import Any, TypeVar
 from uuid import uuid4
 
+import yaml
+
 from orch import doctor, integration, ops, planner
 from orch.autopilot_help import explain
-from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, resolve_profile
+from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, parse_config, resolve_profile
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver
-from orch.locks import FileLock, LockError, read_text_with_retry
+from orch.locks import FileLock, LockError, read_bytes_with_retry, read_text_with_retry
 from orch.plan.model import PlanItem, load_plan
 from orch.proc import process_created
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedule
@@ -31,7 +35,8 @@ from orch.taskspec import TaskSpecError, parse_task
 from orch.workers import _version, get_worker
 
 
-_Answer = TypeVar("_Answer")
+_Answer = TypeVar("_Answer", bound=planner.SpecDraft | planner.PlannerReview)
+_NO_COST = "roles.reviewer.profile returned no cost for autopilot.planner_cost_budget_usd"
 _MERGE_FAILURES = {"integration_conflict", "integration_verify_failed"}
 
 
@@ -132,6 +137,54 @@ def _read(path: Path) -> dict:
         raise AutopilotError(f"{path}: {exc}") from exc
 
 
+@dataclass
+class _RestartSettings:
+    path: Path
+    data_dir: Path
+    content: bytes | None = None
+    decision: Config | str | None = None
+    warning: str | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def _parse(self, content: bytes) -> Config | str:
+        try:
+            fresh = parse_config(yaml.safe_load(content.decode("utf-8-sig")), self.path)
+            if fresh.server.data_dir.resolve() != self.data_dir.resolve():
+                self.warning = f"server.data_dir changed from {self.data_dir} to {fresh.server.data_dir}"
+                return "data_dir_changed"
+        except (ConfigError, yaml.YAMLError, OSError, ValueError, RuntimeError) as exc:
+            self.warning = str(exc)
+            return "invalid_config"
+        self.warning = None
+        return fresh
+
+    def read(self, *, report: bool = False) -> Config | str:
+        # The API, tray and server can scan concurrently. Cache failures too,
+        # but only consume the warning on a server scan.
+        with self.lock:
+            try:
+                content = read_bytes_with_retry(self.path)
+            except OSError as exc:
+                if self.content is not None or self.decision is None:
+                    self.content = None
+                    self.decision, self.warning = "invalid_config", str(exc)
+            else:
+                if content != self.content:
+                    self.decision = self._parse(content)
+                    self.content = content
+            assert self.decision is not None
+            if report and self.warning is not None:
+                print(f"orch serve autopilot: automatic restart blocked ({self.decision}) for {self.path}: "
+                      f"{self.warning}", file=sys.stderr, flush=True)
+                self.warning = None
+            return self.decision
+
+
+@lru_cache(maxsize=8)
+def _restart_settings(path: Path, data_dir: Path) -> _RestartSettings:
+    return _RestartSettings(path, data_dir)
+
+
 def _restart_block(config: Config, directory: Path, data: dict,
                    abort: threading.Event | None = None) -> str | None:
     project = data.get("project")
@@ -193,13 +246,16 @@ def list_runs(config: Config, project: str | None = None, *,
     paths = (_project_dir(config, project).glob("*/state.json") if project is not None else
              (config.server.data_dir / "autopilot").glob("*/*/state.json"))
     runs = []
+    current: Config | str | None = None
     for path in sorted(paths):
         if abort is not None and abort.is_set():
             break
         data = _read(path)
         dead = _active(data) and not _alive(data)
         if dead:
-            status = _restart_status(config, path.parent, data, abort)
+            if current is None:
+                current = _restart_settings(config.path, config.server.data_dir).read()
+            status = current if isinstance(current, str) else _restart_status(current, path.parent, data, abort)
             if status == "closed":
                 data["status"] = "closed"
                 dead = False
@@ -391,6 +447,10 @@ def _prepare(config: Config, project: str, milestone: str, mode: str,
         state.stop_reason = None
         if mode != "restart":
             state.restarts = 0
+            state.quota_wait_s = 0
+            if state.waiting and state.waiting["reason"] == "quota":
+                until = datetime.fromisoformat(state.waiting["until"])
+                state.quota_wait_s = max(0.0, (until - datetime.now().astimezone()).total_seconds())
             state.parked.clear()
             state.failed_ids.clear()
             state.budgets = asdict(config.autopilot)
@@ -492,8 +552,10 @@ def launch_background(config: Config, project: str, milestone: str, *,
 
 def restart_dead_runs(config: Config, *, abort: threading.Event | None = None) -> None:
     """Run one server scan, serially, outside the scheduler thread."""
-    if not config.autopilot.auto_restart:
+    current = _restart_settings(config.path, config.server.data_dir).read(report=True)
+    if isinstance(current, str) or not current.autopilot.auto_restart:
         return
+    config = current
     for path in sorted((config.server.data_dir / "autopilot").glob("*/*/state.json")):
         if abort is not None and abort.is_set():
             return
@@ -583,7 +645,10 @@ class _Loop:
     def mirror_events(self, task_id: str, *, replay: bool = False) -> None:
         if task_id not in self.pending_events or not self.store.exists(task_id):
             return
-        log = self.store.load(task_id).events
+        record = self.store.load(task_id)
+        if record.state == State.DRAFT:
+            return  # Submission replaces the draft and its log.
+        log = record.events
         seen = {e.get("event_id") for e in log.read({"autopilot"})} if replay else set()
         for payload in self.pending_events[task_id]:
             if payload["event_id"] not in seen:
@@ -620,28 +685,44 @@ class _Loop:
                 return
             finished.wait(1)
 
-    def checkpoint(self, *, new_task: bool = False, spending: bool = False) -> None:
+    def budget_hit(self, *, new_task: bool = False, spending: bool = False,
+                   extra: planner.PlannerUsage | None = None) -> tuple[str, int | float] | None:
         state = self.state
+        extra = extra or planner.PlannerUsage()
         state.usage["worker_tokens"] = sum(self.store.load(i).meta.get("tokens_billable", 0)
                                            for i in state.submitted_ids)
-        if self.stop_requested():
-            raise _Stop("stop_requested")
         limits = [("worker_token_budget", state.usage["worker_tokens"]),
-                  ("planner_token_budget", state.usage["planner_tokens"]),
-                  ("planner_cost_budget_usd", state.usage["planner_cost_usd"])]
+                  ("planner_token_budget", state.usage["planner_tokens"] + extra.tokens_in + extra.tokens_out),
+                  ("planner_cost_budget_usd", state.usage["planner_cost_usd"] + (extra.cost_usd or 0.0))]
         if new_task:
             limits.append(("max_tasks", state.counters["tasks_submitted"]))
         for name, used in limits:
             budget = state.budgets[name]
             if budget is not None and (used > budget or ((new_task or spending) and used == budget)):
-                self.event("budget", name=name, used=used, limit=budget)
-                raise _Stop(f"budget:{name}")
+                return name, used
+        return None
+
+    def checkpoint(self, *, new_task: bool = False, spending: bool = False) -> None:
+        hit = self.budget_hit(new_task=new_task, spending=spending)
+        if self.stop_requested():
+            raise _Stop("stop_requested")
+        if hit:
+            name, used = hit
+            self.event("budget", name=name, used=used, limit=self.state.budgets[name])
+            raise _Stop(f"budget:{name}")
+
+    def missing_cost(self, usage: planner.PlannerUsage) -> bool:
+        return usage.cost_usd is None and self.state.budgets["planner_cost_budget_usd"] is not None
+
+    def can_retry(self, usage: planner.PlannerUsage) -> bool:
+        return (not self.stop_requested() and not self.missing_cost(usage)
+                and self.budget_hit(spending=True, extra=usage) is None)
 
     def account(self, usage: planner.PlannerUsage) -> None:
         self.state.usage["planner_tokens"] += usage.tokens_in + usage.tokens_out
         if usage.cost_usd is not None:
             self.state.usage["planner_cost_usd"] += usage.cost_usd
-        elif self.config.roles.reviewer is not None:
+        else:
             if usage.partial_cost_usd is not None:
                 self.state.usage["planner_cost_usd"] += usage.partial_cost_usd
             self.state.usage["unpriced_planner_calls"] = self.state.usage.get("unpriced_planner_calls", 0) + 1
@@ -675,13 +756,19 @@ class _Loop:
             self.save()
             try:
                 answer = call()
+                if self.missing_cost(answer.usage):
+                    raise planner.PlannerError(_NO_COST, answer.usage)
             except planner.PlannerError as exc:
                 self.account(exc.usage)
                 if self.stop_requested():
                     raise _Stop("stop_requested") from exc
                 if exc.kind == "other":
                     raise
+                if self.missing_cost(exc.usage):
+                    raise planner.PlannerError(_NO_COST, exc.usage) from exc
                 self.checkpoint(spending=True)
+                if exc.kind == "budget":
+                    raise
                 now = datetime.now().astimezone()
                 if exc.kind == "unavailable":
                     if state.unavailable_attempts >= limits.unavailable_retries:
@@ -822,6 +909,10 @@ class _Loop:
     def finish_action(self, action: str, task_id: str, **fields: Any) -> None:
         state = self.state
         if action == "submitted":
+            if task_id in state.submitted_ids:
+                state.pending_action = None
+                self.save()
+                return
             state.submitted_ids.append(task_id)
         elif action == "merged" and not fields.get("recovered"):
             # A transaction recovered at startup predates this restart.
@@ -846,8 +937,10 @@ class _Loop:
         if self.store.exists(task_id):
             record = self.store.load(task_id)
             if action == "submitted":
-                done = any(e.get("action") == "submit" and e.get("by") == "autopilot"
-                           for e in record.events.read({"human"}))
+                done = record.state != State.DRAFT and any(
+                    e.get("action") == "submit" and e.get("by") == "autopilot"
+                    for e in record.events.read({"human"})
+                )
             else:
                 if record.state == State.FAILED:
                     entry = _latest(record, "state")
@@ -882,7 +975,7 @@ class _Loop:
                 draft: planner.SpecDraft = self.planner_call(lambda: self.planner.write_spec(
                     self.config, state.project, item.id, title=item.title or item.id,
                     milestone=state.milestone, depends_on=item.depends_on, base_branch=state.branch,
-                    goal=self.goal, abort=self.abort,
+                    goal=self.goal, abort=self.abort, can_retry=self.can_retry,
                 ))
                 text = draft.text
                 state.pending_planner = {"task": item.id, "spec": text}
@@ -922,15 +1015,8 @@ class _Loop:
             review = planner.PlannerReview(**pending["review"], usage=planner.PlannerUsage(**pending["usage"]))
         else:
             review = self.planner_call(lambda: self.planner.review_task(
-                self.config, self.store, record.id, abort=self.abort,
+                self.config, self.store, record.id, abort=self.abort, can_retry=self.can_retry,
             ))
-            if (self.config.roles.reviewer is not None and review.usage.cost_usd is None
-                    and self.state.budgets["planner_cost_budget_usd"] is not None):
-                self.account(review.usage)
-                raise planner.PlannerError(
-                    "roles.reviewer.profile returned no cost for autopilot.planner_cost_budget_usd",
-                    review.usage,
-                )
             self.state.pending_planner = {
                 "cycle": cycle, "usage": asdict(review.usage),
                 "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes,
@@ -992,10 +1078,10 @@ class _Loop:
             state.unavailable_attempts = 0
         state.current_task = item.id
         self.save()
-        if not self.store.exists(item.id):
+        record = self.store.load(item.id) if self.store.exists(item.id) else None
+        if record is None or record.state == State.DRAFT:
             self.submit(item)
             return
-        record = self.store.load(item.id)
         if record.state != State.AWAITING_REVIEW:
             state.parked_reviews.pop(item.id, None)
         if record.state == State.AWAITING_REVIEW:
@@ -1023,7 +1109,8 @@ class _Loop:
             self.sleep(self.config.autopilot.poll_interval_s)
             self.checkpoint()
             current = self.store.load(item.id)
-            if current.state in WAITING_STATES and not driver_alive(current):
+            if (current.state == State.REVIEW_PASSED
+                    or (current.state in WAITING_STATES | RUNNING_STATES and not driver_alive(current))):
                 schedule(self.config, self.store, self.launch)
 
     def complete(self) -> None:

@@ -166,20 +166,18 @@ def schedule_submission(config: Config, store: TaskStore, record: TaskRecord, *,
 
 def submit(config: Config, store: TaskStore, spec_path: Path, *, profile: str | None = None,
            base_branch: str | None = None, ignore_deps: bool = False, launch: Launch, by: str) -> Submitted:
-    spec = parse_task(spec_path)
     with _changing_queue(config):
+        spec = parse_task(spec_path)
         if not ignore_deps:
             unmet = [dep for dep in spec.depends_on
                      if not store.exists(dep) or store.load(dep).state != State.MERGED]
             if unmet:
                 raise TaskSpecError(f"{spec_path}: unmet dependencies: {', '.join(unmet)}")
         try:
-            record = start_task(config, spec, store, profile, base_branch=base_branch)
+            record = start_task(config, spec, store, profile, base_branch=base_branch,
+                                ignore_deps=ignore_deps, submitted_by=by)
         except WorktreeError as exc:
             raise OpsError(str(exc), 400) from exc
-        if ignore_deps and spec.depends_on:
-            record.update(ignore_deps=True)
-        record.events.append("human", action="submit", by=by, base_branch=record.meta["base_branch"])
     return schedule_submission(config, store, record, launch=launch)
 
 

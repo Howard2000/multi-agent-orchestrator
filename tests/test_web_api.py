@@ -13,12 +13,12 @@ import sys
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import psutil
 import pytest
 
-from orch import integration
+from orch import autopilot, integration
 from orch.events import EventLog
 from orch.config import ClaudeCodeConfig, CodexConfig, Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.plan.model import PlanError
@@ -29,6 +29,8 @@ from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import api, server
 from orch.web.sse import EventStream, decode_token, encode_token
+from test_autopilot import Scenario, change_restart_config, dead_run, scenario
+from test_pipeline import pipeline_env
 
 
 @pytest.fixture
@@ -649,7 +651,35 @@ def test_patch_stat_matches_git_style_and_ignores_signature() -> None:
     assert stat.splitlines()[-1] == " 2 files changed, 2 insertions(+), 2 deletions(-)"
 
 
+def test_stream_ignores_unpublished_events(config: Config) -> None:
+    store = TaskStore(config.server.data_dir)
+    record = create_task(store)
+    for name in ("T-002", ".submit-demo"):
+        directory = store.tasks_dir / name
+        directory.mkdir()
+        (directory / "events.jsonl").write_bytes(record.events.path.read_bytes())
+        if name.startswith("."):
+            (directory / "meta.json").touch()
+    assert decode_token(EventStream(store.tasks_dir).token) == {record.id: 1}
+
+
+def test_restart_projection_uses_current_settings(scenario: Scenario) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    with patch.object(autopilot, "read_state", return_value=SimpleNamespace(schedule_interval=5, pid=1)):
+        for setting, expected in [(1, "pending"), (0, "disabled"), (1, "pending"),
+                                  ("data_dir_changed", "data_dir_changed"), ("invalid_config", "invalid_config")]:
+            change_restart_config(config, setting)
+            run, = api.autopilot_runs(config)
+            assert run["restart_status"] == expected
+
+
 def test_autopilot_projection(config: Config) -> None:
+    config.path.write_text("version: 1\nserver: {data_dir: data}\n"
+                           "codex: {wrapper: demo}\n"
+                           "profiles: {default: {model: demo, effort: low}}\n"
+                           "projects: {demo: {repo: repo, base_branch: main, worktree_root: wt}}\n",
+                           encoding="utf-8")
     directory = config.server.data_dir / "autopilot" / "demo" / "m1"
     directory.mkdir(parents=True)
     state = dict(project="demo", milestone="M1", status="running", pid=0, pid_created=None,

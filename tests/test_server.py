@@ -26,7 +26,7 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import server
-from test_autopilot import Scenario, dead_run, scenario
+from test_autopilot import Scenario, change_restart_config, dead_run, scenario
 from test_pipeline import pipeline_env
 
 
@@ -240,6 +240,46 @@ def test_detached_cli(config: Config) -> None:
     assert command("status").returncode == 3
     stop = command("stop")
     assert stop.returncode == 0 and "orch server is not running" in stop.stdout
+
+
+def test_restart_scans_use_current_config(scenario: Scenario, capsys: pytest.CaptureFixture[str]) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    original = config.path.read_text(encoding="utf-8")
+    change_restart_config(config, 0)
+    instance = server.make_server(load_config(config.path), host="127.0.0.1", port=0, schedule_interval=60)
+
+    def scan() -> None:
+        instance.restart_scan.set()
+        wait_for(lambda: None if instance.restart_scan.is_set() else True)
+
+    try:
+        with (patch.object(autopilot, "launch_background") as launch,
+              patch.object(autopilot, "parse_config", wraps=autopilot.parse_config) as parse):
+            scan()
+            scan()
+            parse.assert_called_once()
+            launch.assert_not_called()
+            change_restart_config(config, 1)
+            scan()
+            launch.assert_called_once()
+            assert launch.call_args.args[0].autopilot.auto_restart == 1
+            change_restart_config(config, 0)
+            scan()
+            launch.assert_called_once()
+            for reason in ("data_dir_changed", "invalid_config"):
+                change_restart_config(config, reason)
+                run, = autopilot.list_runs(config, explain_stops=True)
+                assert run["restart_status"] == reason and "cannot restart" in run["explanation"]["summary"]
+                scan()
+                scan()
+                assert capsys.readouterr().err.count(reason) == 1
+                launch.assert_called_once()
+            config.path.write_text(original, encoding="utf-8")
+            scan()
+            assert launch.call_count == 2
+    finally:
+        instance.server_close()
 
 
 def test_restart_when_stopped(config: Config) -> None:

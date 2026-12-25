@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 import time
 
-from orch import proc, scheduler
+from orch import ops, proc, scheduler
 from orch.config import Config
 from orch.pipeline import build_report, reopen_task
 from orch.states import State
@@ -93,6 +93,13 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
     """Clean up dead drivers and queue eligible retries under the caller's scheduler lock."""
     changed: list[str] = []
     for record in store.list():
+        if record.state == State.REVIEW_PASSED:
+            reviews = record.events.read({"review"})
+            if reviews and reviews[-1].get("verdict") == "pass":
+                record.transition(State.AWAITING_HUMAN)
+                (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
+                changed.append(record.id)
+            continue
         if not _driver_gone(record, ignore_pid):
             continue
         killed = []

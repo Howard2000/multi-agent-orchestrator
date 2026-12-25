@@ -155,6 +155,21 @@ def test_invalid_transition_writes_nothing(tmp_path: Path, spec: TaskSpec) -> No
     assert {path: path.read_bytes() for path in record.dir.iterdir()} == before
 
 
+def test_list_skips_unpublished_but_reports_damaged_metadata(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    store.create(spec, "quick")
+    staging = store.tasks_dir / ".submit-demo"
+    staging.mkdir()
+    (staging / "meta.json").write_text("{", encoding="utf-8")
+    orphan = store.tasks_dir / "T2"
+    orphan.mkdir()
+    (orphan / "events.jsonl").touch()
+    assert [task.id for task in store.list()] == ["T1"]
+    (orphan / "meta.json").write_text("{", encoding="utf-8")
+    with pytest.raises(StoreError, match="T2.*meta.json"):
+        store.list()
+
+
 def test_list_order(tmp_path: Path, spec: TaskSpec) -> None:
     store = TaskStore(tmp_path)
     assert store.list() == []

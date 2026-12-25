@@ -18,6 +18,15 @@ def command(code: str) -> str:
     return '\"{python}\" -c "' + code + '"'
 
 
+@pytest.mark.parametrize("flag", ["timed_out", "aborted"])
+def test_old_check_status(flag: str) -> None:
+    event = {"exit": 0, flag: True}
+    assert runner.check_status(event) == "failed"
+    assert runner.check_status(dict(event, ok=True)) == "passed"
+    assert runner.check_status(dict(event, ok=True, flaky=True)) == "passed (flaky)"
+    assert runner.check_status({"exit": 0, "ok": False}) == "failed"
+
+
 def test_parse_sample() -> None:
     issues = runner.parse_msbuild(SAMPLE.read_text(encoding="utf-8"), Path(r"D:\.orch-wt\T-0007"))
     assert issues == [

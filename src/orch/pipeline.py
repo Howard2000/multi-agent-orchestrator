@@ -26,6 +26,7 @@ from orch.quota import block_worker, clear_worker, worker_block
 from orch.runner import (
     CheckResult, check_groups, check_status, expand, format_issues, log_tail, run_check, run_with_retry, split_command,
 )
+from orch.scheduler import SchedulerLock
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError, parse_task
@@ -84,8 +85,9 @@ def _acceptance_checks(spec: TaskSpec) -> Iterator[str]:
 
 def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
                profile: str | None = None, *, foreground: bool = False,
-               base_branch: str | None = None) -> TaskRecord:
-    """Create and queue a task without running a worker."""
+               base_branch: str | None = None, ignore_deps: bool = False,
+               submitted_by: str | None = None) -> TaskRecord:
+    """Create and queue a task under the caller's scheduler lock."""
     spec = spec_path if isinstance(spec_path, TaskSpec) else parse_task(spec_path)
     project = config.project(spec.project)
     configured = [check.name for check in project.check_list()]
@@ -102,18 +104,24 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
     if not foreground:
         verify_base_branch(project.repo, base)
         verify_branch_name(project.repo, branch, "branch_name")
-    record = store.create(spec, selected.name)
-    issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
-    if issues:
-        record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
-    record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
-                  driver_recoveries=0, children=[],
-                  token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
-    if foreground:
-        record.update(pid=os.getpid(), pid_created=process_created(os.getpid()),
-                      foreground_command=command_digest(psutil.Process().cmdline()))
-    record.transition(State.QUEUED)
-    return record
+
+    def initialize(record: TaskRecord) -> None:
+        issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
+        if issues:
+            record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
+        record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
+                      driver_recoveries=0, children=[],
+                      token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
+        if ignore_deps:
+            record.update(ignore_deps=True)
+        if foreground:
+            record.update(pid=os.getpid(), pid_created=process_created(os.getpid()),
+                          foreground_command=command_digest(psutil.Process().cmdline()))
+        record.transition(State.QUEUED)
+        if submitted_by is not None:
+            record.events.append("human", action="submit", by=submitted_by, base_branch=base)
+
+    return store.publish(spec, selected.name, initialize)
 
 
 def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **state_fields: object) -> None:
@@ -179,7 +187,11 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
 def run_task(config: Config, spec_path: Path, store: TaskStore,
              opts: RunOptions | None = None) -> TaskRecord:
     opts = opts or RunOptions()
-    return drive_task(config, start_task(config, spec_path, store, opts.profile, foreground=True), opts)
+    with SchedulerLock(config.server.data_dir) as lock:
+        if not lock.acquired:
+            raise StoreError(f"{lock.path}: queue is busy")
+        record = start_task(config, spec_path, store, opts.profile, foreground=True)
+    return drive_task(config, record, opts)
 
 
 def _check_feedback(result: CheckResult) -> str:

@@ -22,6 +22,19 @@ from test_pipeline import PipelineEnv, pipeline_env
 from test_scheduler import config, queued, store
 
 
+@pytest.mark.parametrize("verdict", ["pass", "changes_requested", None])
+def test_reconcile_interrupted_pass(config: Config, store: TaskStore, verdict: str | None) -> None:
+    task = queued(store, "T1")
+    task.update(state="review_passed")
+    if verdict:
+        task.events.append("review", verdict="pass")
+        task.events.append("review", verdict=verdict)
+    passed = verdict == "pass"
+    assert reconcile(config, store) == (["T1"] if passed else [])
+    assert store.load(task.id).state == (State.AWAITING_HUMAN if passed else State.REVIEW_PASSED)
+    assert reconcile(config, store) == []
+
+
 @pytest.mark.parametrize("use_branch", [False, True])
 def test_detect_merge_and_schedule(ready: tuple, use_branch: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     env, record, wt = ready
@@ -329,7 +342,8 @@ def test_tracking_each_command(pipeline_env: PipelineEnv, monkeypatch: pytest.Mo
     def observe(record: TaskRecord, **fields: Any) -> None:
         assert threading.get_ident() == caller
         update(record, **fields)
-        if "children" in fields:
+        # The initial empty list is written before the task is published.
+        if "children" in fields and (fields["children"] or updates):
             children = env.store.load(record.id).meta["children"]
             if children:
                 child, = children

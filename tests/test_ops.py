@@ -1,12 +1,13 @@
 """Shared L1 operations and their CLI presentation."""
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 
 import pytest
 
-from orch import cli, ops
+from orch import cli, ops, store as storage
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -56,6 +57,76 @@ def test_submit_and_schedule(config: Config, store: TaskStore, spec: Path) -> No
     config.limits.max_parallel_workers = 1
     assert ops.schedule_now(config, store, launch=launch) == ops.Scheduled(["T-1"], 0, 1)
     assert store.load("T-1").state == State.PREPARING
+
+
+@pytest.mark.parametrize("point", ["description", "queued", "before_rename", "after_rename"])
+def test_submission_publication(config: Config, store: TaskStore, spec: Path,
+                                monkeypatch: pytest.MonkeyPatch, point: str) -> None:
+    previous = store.create(replace(parse_task(spec), id="T-0", source=None), "default")
+    previous.update(state="merged")
+    previous.events.append("review", verdict="pass", open_issues=[{"for": "T-1", "text": "Check parser."}])
+    config.limits.max_parallel_workers = 0
+    rename = storage._replace_with_retry
+    transition = TaskRecord.transition
+
+    def publish(src: Path, dst: Path) -> None:
+        if dst.name == "meta.json" and point == "description":
+            raise KeyboardInterrupt
+        if dst == store.tasks_dir / "T-1":
+            assert (config.server.data_dir / "scheduler.lock").exists()
+            assert [r.id for r in store.list()] == ["T-0"]
+            if point == "before_rename":
+                raise KeyboardInterrupt
+        rename(src, dst)
+        if dst == store.tasks_dir / "T-1" and point == "after_rename":
+            raise KeyboardInterrupt
+
+    def queue(record: TaskRecord, dst: State) -> None:
+        transition(record, dst)
+        if point == "queued":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage, "_replace_with_retry", publish)
+        mp.setattr(TaskRecord, "transition", queue)
+        with pytest.raises(KeyboardInterrupt):
+            ops.submit(config, store, spec, ignore_deps=True, launch=launch, by="autopilot")
+    if point != "after_rename":
+        assert [r.id for r in store.list()] == ["T-0"]
+        assert not (store.tasks_dir / "T-1").exists()
+        ops.submit(config, store, spec, ignore_deps=True, launch=launch, by="autopilot")
+    assert not list(store.tasks_dir.glob(".submit-*"))
+    record = store.load("T-1")
+    assert record.state == State.QUEUED and record.meta["ignore_deps"]
+    assert record.spec().id == record.id and record.meta["base_branch"] == "main"
+    draft, pack, queued, submitted = record.events.read()
+    assert [draft["to"], queued["to"]] == ["draft", "queued"]
+    assert pack["carried"] == [{"from": "T-0", "for": "T-1", "text": "Check parser."}]
+    assert submitted["action"] == "submit" and submitted["by"] == "autopilot"
+
+
+@pytest.mark.parametrize("legacy", ["draft", "description", "events", "corrupt"])
+def test_submit_legacy_directory(config: Config, store: TaskStore, spec: Path, legacy: str) -> None:
+    directory = store.tasks_dir / "T-1"
+    if legacy == "draft":
+        store.create(parse_task(spec), "other")
+    else:
+        directory.mkdir(parents=True)
+        (directory / "task.md").touch()
+        (directory / ".meta.demo.tmp").touch()
+        (directory / ".meta.lock").touch()
+    if legacy in {"events", "corrupt"}:
+        evidence = directory / ("events.jsonl" if legacy == "events" else "meta.json")
+        evidence.write_text("{", encoding="utf-8")
+        with pytest.raises(StoreError, match="T-1"):
+            ops.submit(config, store, spec, ignore_deps=True, launch=launch, by="cli")
+        assert evidence.read_text(encoding="utf-8") == "{"
+        return
+    ops.submit(config, store, spec, ignore_deps=True, launch=launch, by="cli")
+    record = store.load("T-1")
+    assert record.state == State.PREPARING and record.meta["profile"] == "default"
+    with pytest.raises(StoreError, match="already exists"):
+        ops.submit(config, store, spec, ignore_deps=True, launch=launch, by="cli")
 
 
 @pytest.fixture

@@ -106,6 +106,8 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         inspect = Command(f"orch status {task}") if task else progress
         status = data.get("restart_status", "no_server")
         blocked = {
+            "invalid_config": "The server configuration is unreadable or invalid. Restore a valid configuration.",
+            "data_dir_changed": "The configured server.data_dir no longer matches the running server.",
             "missing_project": f"Project {project!r} is missing from the configuration. Restore its configuration.",
             "invalid_state": "The saved run state has missing, unknown or incompatible fields. "
                              "Restore a compatible state.json or use the orch version that wrote it.",

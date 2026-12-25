@@ -275,8 +275,14 @@ def run_with_retry(spec: CheckSpec, log: Path, attempt: Callable[[Path], CheckRe
     return replace(final, first_failure=first, duration_s=first.duration_s + final.duration_s)
 
 
+def check_passed(event: dict) -> bool:
+    if "ok" in event:
+        return bool(event["ok"])
+    return event.get("exit") in (None, 0) and not event.get("timed_out") and not event.get("aborted")
+
+
 def check_status(event: dict) -> str:
-    if not event.get("ok", event.get("exit") in (None, 0)):
+    if not check_passed(event):
         return "failed"
     return "passed (flaky)" if event.get("flaky") else "passed"
 

@@ -15,6 +15,9 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Submissions now appear in the queue with their full history. Autopilot counts each submission once after interruption and recovers dead drivers and interrupted review passes even without a server.
+- The server picks up changes to `autopilot.auto_restart` on the next scan. An invalid configuration or a changed `server.data_dir` blocks automatic restarts.
+- Planner and reviewer retries respect the remaining budget. With a cost limit, an unpriced call stops the run. A manual resume resets the quota wait allowance except for time still reserved by an active quota wait.
 - Autopilot checks each merge before advancing the integration branch. Resume finishes interrupted publications and restores the checkout. A milestone completes only after its current tip passes the current checks in that checkout.
 - Acceptance includes manual merges, omits merges no longer in the branch, and warns about unchecked tips. Resume interrupted integrations before accepting even a partial milestone.
 - The TUI reloads configuration before start, resume and acceptance. Manual resume applies current budgets and records changes while preserving usage. Automatic restart keeps saved budgets.

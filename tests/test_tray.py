@@ -12,10 +12,12 @@ from unittest.mock import patch
 
 import pytest
 
-from orch import cli, tray, winfocus
+from orch import autopilot, cli, tray, winfocus
 from orch.config import parse_config
 from orch.proc import process_created
 from orch.tray import Notification, NotificationTracker, TraySummary, icon_color, summarize, tooltip
+from test_autopilot import Scenario, change_restart_config, dead_run, scenario
+from test_pipeline import pipeline_env
 
 
 def task(task_id: str, state: str, **fields: Any) -> dict[str, Any]:
@@ -378,6 +380,22 @@ def test_parked_notifications(tmp_path: Path) -> None:
     run.update(started="t5", parked={"A": "audit_violation", "B": "worker_error", "C": "worker_error"},
                updated="t6", stop_reason="max_failures:A,B,C")
     assert len(tracker.update(tasks, [], [run])) == 4
+
+
+def test_dead_notifications_follow_restart_settings(scenario: Scenario) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    tracker = NotificationTracker(config.server.data_dir / "notify-state.json", ["autopilot"])
+    tracker.update([], [])
+    original = config.path.read_text(encoding="utf-8")
+    with patch.object(autopilot, "read_state", return_value=SimpleNamespace(schedule_interval=5, pid=1)):
+        for setting in (0, "data_dir_changed", "invalid_config"):
+            change_restart_config(config, setting)
+            notice, = tracker.update([], [], autopilot.list_runs(config))
+            assert notice.title == "Autopilot M1 dead"
+            config.path.write_text(original, encoding="utf-8")
+            assert tracker.update([], [], autopilot.list_runs(config)) == []
+            assert autopilot.list_runs(config)[0]["restart_status"] == "pending"
 
 
 def test_dead_autopilot_notifications(tmp_path: Path) -> None:
