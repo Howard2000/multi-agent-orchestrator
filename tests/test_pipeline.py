@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -13,7 +14,7 @@ import psutil
 import pytest
 import yaml
 
-from orch import packs, pipeline, planner, prepare, verified
+from orch import cli, ops, packs, pipeline, planner, prepare, verified
 from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
@@ -113,6 +114,42 @@ def transitions(record: TaskRecord) -> list[str]:
 def set_acceptance(env: PipelineEnv, items: list) -> None:
     text = env.spec.read_text(encoding="utf-8")
     env.spec.write_text(text.replace("[Works]", json.dumps(items)), encoding="utf-8")
+
+
+def test_foreground_waits_for_submission(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    other = env.root / "other.md"
+    other.write_text(env.spec.read_text(encoding="utf-8").replace("id: T1", "id: T2"), encoding="utf-8")
+    env.config.limits.max_parallel_workers = 0
+    staged = threading.Event()
+    contended = threading.Event()
+    transition = TaskRecord.transition
+    remove_stale = pipeline.SchedulerLock._remove_stale
+
+    def queue(record: TaskRecord, dst: State, **fields: Any) -> None:
+        transition(record, dst, **fields)
+        if record.id == "T2" and dst == State.QUEUED:
+            staged.set()
+            assert contended.wait(5)
+            assert env.store.list() == []
+
+    def wait_for_lock(lock: pipeline.SchedulerLock) -> None:
+        contended.set()
+        remove_stale(lock)
+
+    monkeypatch.setattr(TaskRecord, "transition", queue)
+    monkeypatch.setattr(pipeline.SchedulerLock, "_remove_stale", wait_for_lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(ops.submit, env.config, env.store, other, by="cli", launch=lambda _: 0)
+        assert staged.wait(5)
+        record = run_task(env.config, env.spec, cli._ConsoleStore(env.config.server.data_dir))
+        assert pending.result().id == "T2"
+    output = capsys.readouterr().out
+    assert "T1: draft -> queued" in output and "T1: coding -> awaiting_review" in output
+    assert record.state == State.AWAITING_REVIEW
+    assert not record.events.read({"human"})
+    assert env.store.load("T2").state == State.QUEUED
 
 
 def test_happy_path(pipeline_env: PipelineEnv) -> None:

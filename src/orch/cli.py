@@ -60,8 +60,8 @@ class _ConsoleEvents(EventLog):
 
 
 class _ConsoleStore(TaskStore):
-    def create(self, spec: TaskSpec, profile: str) -> TaskRecord:
-        record = super().create(spec, profile)
+    def _draft(self, spec: TaskSpec, profile: str, directory: Path) -> TaskRecord:
+        record = super()._draft(spec, profile, directory)
         print(f"{record.id}: draft", flush=True)
         record.events = _ConsoleEvents(record.events.path, record.id)
         return record

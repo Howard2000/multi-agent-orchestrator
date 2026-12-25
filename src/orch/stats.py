@@ -10,6 +10,7 @@ from typing import TypedDict, TypeVar
 
 from orch.events import TurnUsage
 from orch.rejections import CATEGORIES, UNCATEGORIZED
+from orch.runner import check_passed
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 
@@ -197,7 +198,7 @@ def _collect(store: TaskStore, read: Callable[[TaskRecord], _T], project: str | 
         return
 
     for path in sorted(store.tasks_dir.iterdir()):
-        if not path.is_dir():
+        if path.name.startswith(".") or not store.exists(path.name):
             continue
         try:
             record = store.load(path.name)
@@ -254,9 +255,7 @@ def collect_checks(
                 groups[key] = CheckStats(*key)
             row = groups[key]
             row.runs += 1
-            ok = event.get("ok", event.get("exit") in (None, 0) and not event.get("timed_out")
-                           and not event.get("aborted"))
-            if not ok:
+            if not check_passed(event):
                 row.failures += 1
             elif event.get("flaky"):
                 row.flaky += 1
