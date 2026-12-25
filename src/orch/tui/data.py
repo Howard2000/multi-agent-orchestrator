@@ -136,8 +136,8 @@ class LocalBackend:
     def approval_preview(self, task_id: str) -> ops.ApprovalPreview:
         return ops.approval_preview(self.config, self.store, task_id)
 
-    def approve(self, task_id: str, *, merge: bool = False) -> ops.Approved:
-        return ops.approve(self.config, self.store, task_id, merge=merge, by="tui")
+    def approve(self, task_id: str, *, merge: bool = False, permits: list[str] | None = None) -> ops.Approved:
+        return ops.approve(self.config, self.store, task_id, merge=merge, permits=permits, by="tui")
 
 
 class ServerBackend(LocalBackend):

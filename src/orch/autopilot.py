@@ -818,7 +818,15 @@ class _Loop:
 
     def failures(self) -> list[str]:
         return [task for task, reason in self.state.parked.items()
-                if reason != "abandoned" or task in self.state.failed_ids]
+                if reason != "dependency_merge" and (reason != "abandoned" or task in self.state.failed_ids)
+                and not (self.store.exists(task) and self.store.load(task).state == State.APPROVED)]
+
+    def valid_approval(self, record: TaskRecord) -> bool:
+        repo = record.meta.get("repo")
+        return (record.meta["project"] == self.state.project and record.meta.get("base_branch") == self.state.branch
+                and (not repo or Path(repo).resolve() == self.config.project(self.state.project).repo.resolve())
+                and integration.human_approval(record) is not None
+                and record.spec().milestone in (None, self.state.milestone))
 
     def select(self) -> PlanItem | None:
         state = self.state
@@ -832,7 +840,8 @@ class _Loop:
         for task_id, record in records.items():
             if task_id not in ids or task_id in merged:
                 continue
-            if record.meta["project"] != state.project or record.state == State.APPROVED:
+            if (record.meta["project"] != state.project
+                    or (record.state == State.APPROVED and not self.valid_approval(record))):
                 state.current_task = task_id
                 raise _Stop(f"foreign_state:{task_id}")
             if record.state == State.MERGED:
@@ -1041,16 +1050,22 @@ class _Loop:
 
     def merge_failed(self, record: TaskRecord, failure: str | None, *, recovered: bool = False) -> None:
         self.event("merge_failed", reason=failure, recovered=recovered)
+        if failure is not None and failure in {"audit_violation", "dependency_merge"}:
+            self.park(record.id, failure, failed=False)
+            return
         if failure is None or failure not in _MERGE_FAILURES:
             raise integration.IntegrationError(f"{record.id}: unexpected merge failure {failure}")
         if _rollback_failed(record, failure):
             self.state.pending_action = None
             raise _Stop(f"{failure}:{record.id}")
-        self.park(record.id, failure, failed=True)
+        self.park(record.id, failure, failed=self.store.load(record.id).state == State.FAILED)
 
     def merge(self, record: TaskRecord) -> None:
         state = self.state
-        if record.meta.get("base_branch") != state.branch or _latest(record, "review").get("verdict") != "pass":
+        if record.state == State.APPROVED:
+            if not self.valid_approval(record):
+                raise _Stop(f"foreign_state:{record.id}")
+        elif record.meta.get("base_branch") != state.branch or _latest(record, "review").get("verdict") != "pass":
             raise integration.IntegrationError(f"{record.id}: expected a passing review on {state.branch}")
         state.pending_action = "merged"
         self.save()
@@ -1092,7 +1107,7 @@ class _Loop:
                 state.waiting_state = None
                 self.review(record)
                 return
-        if record.state == State.AWAITING_HUMAN:
+        if record.state in {State.AWAITING_HUMAN, State.APPROVED}:
             self.merge(record)
         elif record.state == State.FAILED:
             failure = _latest(record, "state").get("reason") or "unknown"
@@ -1101,7 +1116,7 @@ class _Loop:
             self.park(item.id, failure, failed=True)
         elif record.state == State.ABANDONED:
             self.park(item.id, "abandoned")
-        elif record.state not in {State.APPROVED, State.MERGED}:
+        elif record.state != State.MERGED:
             if state.waiting_state != record.state.value:
                 self.event("waiting", state=record.state.value)
                 state.waiting_state = record.state.value

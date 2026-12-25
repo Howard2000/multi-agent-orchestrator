@@ -26,6 +26,27 @@ def test_digest(tmp_path: Path) -> None:
     assert len({missing, empty, binary, prepare.digest([entry], tmp_path)}) == 4
 
 
+def test_mixture_is_per_entry_and_bound_to_all_result_inputs(checkout: Worktree) -> None:
+    wt = checkout
+    entry = PrepareSpec("{python} demo.py", inputs=["answer.txt", "demo.lock"])
+    (wt.path / "answer.txt").write_bytes(b"accepted edit")
+    git(["commit", "-am", "edit"], wt.path)
+    task = git(["rev-parse", "HEAD"], wt.path).strip()
+    git(["mv", "answer.txt", "demo.lock"], wt.repo)
+    git(["commit", "-m", "rename"], wt.repo)
+    pre = git(["rev-parse", "HEAD"], wt.repo).strip()
+    git(["merge", "--no-edit", task], wt.repo)
+    assert not prepare.merge_mixtures([entry], wt, pre, task, pre)
+    assert not prepare.merge_mixtures([entry], wt, pre, task, task)
+    first, = prepare.merge_mixtures([entry], wt, pre, task, "HEAD")
+    assert "demo.lock" in first[1]
+    (wt.repo / "answer.txt").write_bytes(b"new input")
+    git(["add", "answer.txt"], wt.repo)
+    git(["commit", "-m", "add input"], wt.repo)
+    second, = prepare.merge_mixtures([entry], wt, pre, task, "HEAD")
+    assert first[0] != second[0]
+
+
 def test_stamp_and_interruption(checkout: Worktree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wt = checkout
     log = tmp_path / "prepare.log"

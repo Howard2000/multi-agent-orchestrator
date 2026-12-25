@@ -210,6 +210,13 @@ def changed_files(wt: Worktree) -> list[str]:
     return sorted(snapshot(wt).files)
 
 
+def changed_entries(repo: Path, before: str, after: str) -> dict[str, str]:
+    """Map each changed path to its Git modes, blob IDs and change status."""
+    raw = git(["diff", "--raw", "--no-abbrev", "--no-renames", "-z", before, after, "--"], repo)
+    fields = raw.split("\0")[:-1]
+    return dict(zip(fields[1::2], fields[::2], strict=True))
+
+
 def _stage_changes(wt: Worktree, exclude: set[str], exclude_globs: list[str],
                    *, index: Path | None = None) -> None:
     paths = [p for p in changed_files(wt)

@@ -212,7 +212,7 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
         _submitted(result, args.json)
     else:
         print(_json({"id": result.id, "state": result.state.value}) if args.json else
-              f"{result.id}: {result.state.value}")
+              f"{result.id}: {result.state.value}. The reviewer has no objection. A pass permits no violations.")
     return 0
 
 
@@ -422,11 +422,15 @@ def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Name
     if not args.yes:
         print(f"{task_id}: {preview.title}\nBranch: {preview.branch} → {preview.base_branch} ({preview.merge_method})")
         print(preview.diffstat)
+    for finding in preview.findings:
+        print(f"Approval permits · {finding.text}")
+    if not args.yes:
         _confirm_approval(task_id)
     result = ops.approve(config, store, task_id, merge=args.merge, mark_merged=args.mark_merged,
                          commit=args.commit, keep_worktree=args.keep_worktree, message=args.message,
-                         by="cli", services=ops.ApprovalServices(export_commit_patch, remove_worktree,
-                                                                write_task_note, _sandbox_delete))
+                         permits=preview.permits, by="cli",
+                         services=ops.ApprovalServices(export_commit_patch, remove_worktree,
+                                                       write_task_note, _sandbox_delete))
     if result.marked_merged:
         print(f"Commit: {result.commit}\nMarked merged")
     else:
@@ -1075,7 +1079,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     review = commands.add_parser("review", help="Pass a task or request changes")
     review.add_argument("id")
     verdict = review.add_mutually_exclusive_group(required=True)
-    verdict.add_argument("--pass", dest="pass_review", action="store_true")
+    verdict.add_argument("--pass", dest="pass_review", action="store_true",
+                         help="The reviewer has no objection. A pass permits no violations.")
     verdict.add_argument("--request-changes", type=Path)
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")

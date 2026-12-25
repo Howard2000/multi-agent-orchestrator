@@ -4,7 +4,7 @@ import hashlib
 import pytest
 
 from orch.worktree import (
-    ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, changed_files, create_worktree,
+    ORCH_TMP, Snapshot, Worktree, WorktreeError, audit, changed_entries, changed_files, create_worktree,
     diff, diff_bytes, diff_files, export_patch, git, glob_match, in_place, open_worktree, remove_worktree,
     snapshot, commit_all, commit_tree, merge_detached,
 )
@@ -131,6 +131,15 @@ def test_snapshot(wt: Worktree) -> None:
                 "staged.txt": hashlib.sha256(b"staged").hexdigest()}
     assert snapshot(wt).files == expected
     assert changed_files(wt) == sorted(expected)
+
+
+def test_changed_entries_keeps_both_sides_of_rename(wt: Worktree) -> None:
+    git(["mv", "first.txt", "demo file.txt"], wt.path)
+    git(["commit", "-m", "rename"], wt.path)
+    entries = changed_entries(wt.path, wt.base_commit, "HEAD")
+    assert set(entries) == {"first.txt", "demo file.txt"}
+    assert entries["first.txt"].endswith(" D") and entries["demo file.txt"].endswith(" A")
+    assert not changed_entries(wt.path, "HEAD", "HEAD")
 
 
 def test_temp_excluded_even_when_tracked(wt: Worktree) -> None:
