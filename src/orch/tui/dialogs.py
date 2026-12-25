@@ -62,6 +62,9 @@ class ApproveDialog(Dialog):
                          f" · Last verdict {p.last_review_verdict or '—'} · Tokens {p.tokens_billable}",
                          markup=False)
             yield Static(p.diffstat or "(no changes)", id="preview", markup=False)
+            if p.findings:
+                yield Static("Approval permits\n" + "\n".join(f"• {item.text}" for item in p.findings),
+                             id="findings", markup=False)
             yield Checkbox("Merge into base", value=p.merge_ready, id="merge")
             yield Static(p.not_ready_reason or "", id="merge-warning", markup=False)
             yield Label(f"Type {p.id} to approve", markup=False)

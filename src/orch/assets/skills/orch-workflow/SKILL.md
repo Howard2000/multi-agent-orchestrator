@@ -48,6 +48,7 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
 4. **审查**：`orch pack <id> --for review` 把任务说明、项目规则、本轮检查与审计结果和 diff 汇总到一份文档中。自己读 diff 判断逻辑是否正确，若有省略的文件，到 worktree 中查看。也可用 `orch report <id>` 查看各轮结果和 Codex 报告，用 `orch diff <id>` 查看完整改动（已排除编译产物）。
    - 有问题：把意见**一次写全**到一个 md 文件，运行 `orch review <id> --request-changes <文件> --category <类别>`。可多次加 `--category` 或用逗号分隔，类别有 `requirements`、`correctness`、`tests`、`scope`、`conventions`、`encoding`、`build`、`docs`、`other`。如果问题可能反复出现，加 `--lesson "<一句可写进 standing rules 的通用规则>"`。然后回到第 3 步。用 `orch rejections <project>` 查看反复出现的打回类别。
    - 没问题：先把**决策与原因**写到一个 md 文件（为什么这样改、考虑过并放弃的方案、遗留问题/后续任务），再 `orch review <id> --pass --notes <文件>`（→ `awaiting_human`），向用户汇报改了什么、为什么、还有什么风险。这份记录会进入合入时生成的交接文件，是后来者理解这次改动的主要依据，不要省略。
+   - `--pass` 只表示审查者没有异议，不授予任何许可。只有用户本人可以在批准时允许列出的审计违规或未经审查的依赖输入组合。用户批准后可恢复 Autopilot，让它检查并合入已批准的提交。如果已批准的任务又出现新问题，请用户检查并亲自合并。
    - 通过时如需把遗留问题交给后续任务，加 `--open-issues <文件>`，提供 YAML 或 JSON 列表，例如 `[{"for":"T-0008","text":"检查解析器常量的位置。"}]`。最多 10 条，每条正文最多 500 字。合入后，指定编号的任务即使没有直接依赖也能收到，省略 `for` 或填 `null` 则只交给直接依赖本任务的任务。审查时逐条核对资料包中的遗留问题是否已处理或不再适用。
 5. **批准与合入只能由用户本人执行。** 你不能也不要尝试运行这两个子命令。`orch autopilot start`、`orch autopilot resume` 和 `orch autopilot accept` 也只能由用户本人执行，Claude 可以运行 `orch autopilot status`、`orch autopilot show` 和 `orch autopilot stop`。汇报时告诉用户下一步：
    - 在终端运行 `orch` 的 approve 子命令（加 `--merge` 一步合入），或在 `orch tui` 里选中任务按 `a`（合并目标就绪时默认勾选合并）。

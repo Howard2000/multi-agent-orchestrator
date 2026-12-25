@@ -224,7 +224,7 @@ def independent_plan(s: Scenario) -> None:
 
 @pytest.mark.parametrize("reason", [
     "abandoned", "audit_violation", "worker_error", "dependency_change", "review_rounds",
-    "integration_verify_failed", "integration_conflict",
+    "integration_verify_failed", "integration_conflict", "dependency_merge",
 ])
 def test_park_one_task(scenario: Scenario, reason: str) -> None:
     s = scenario
@@ -232,10 +232,11 @@ def test_park_one_task(scenario: Scenario, reason: str) -> None:
     if reason == "review_rounds":
         s.env.config.limits.max_review_rounds = 1
         s.verdicts = ["changes_requested", "changes_requested"]
-    elif reason.startswith("integration_"):
+    elif reason.startswith("integration_") or reason == "dependency_merge":
         def merge(config: Config, store: TaskStore, task_id: str, **kwargs: Any) -> integration.IntegrationResult:
             if task_id == "A":
-                store.load(task_id).transition(State.FAILED, reason=reason)
+                if reason != "dependency_merge":
+                    store.load(task_id).transition(State.FAILED, reason=reason)
                 return integration.IntegrationResult(task_id, "dev/m1", "c", None, False, False, reason, [])
             return s.merge(config, store, task_id, **kwargs)
 
@@ -244,7 +245,7 @@ def test_park_one_task(scenario: Scenario, reason: str) -> None:
         s.states["A"] = "failed" if reason == "worker_error" else reason
     state = s.stopped("parked:A")
     assert state.parked == {"A": reason}
-    assert state.counters["failures"] == int(reason != "abandoned")
+    assert state.counters["failures"] == int(reason not in {"abandoned", "dependency_merge"})
     assert state.submitted_ids == ["A", "C"] and state.counters["tasks_merged"] == 1
     assert s.env.store.load("C").state == State.MERGED
     assert not s.env.store.exists("B") and not s.env.store.exists("D")
@@ -265,18 +266,15 @@ def test_park_one_task(scenario: Scenario, reason: str) -> None:
         assert s.env.store.load("A").meta["review_rounds"] == 2
 
 
-@pytest.mark.parametrize("action", ["pass", "coding", "awaiting_review"])
+@pytest.mark.parametrize("action", ["coding", "awaiting_review"])
 def test_resume_after_human_action(scenario: Scenario, action: str) -> None:
     s = scenario
     independent_plan(s)
-    s.states["A"] = "audit_violation" if action == "pass" else "failed"
+    s.states["A"] = "failed"
     s.stopped("parked:A")
-    if action == "pass":
-        ops.review(s.env.config, s.env.store, "A", verdict="pass", by="cli")
-    else:
-        s.env.store.load("A").update(worktree=str(s.env.root))
-        s.states["A"] = action
-        ops.reopen(s.env.config, s.env.store, "A", by="cli", launch=s.launch)
+    s.env.store.load("A").update(worktree=str(s.env.root))
+    s.states["A"] = action
+    ops.reopen(s.env.config, s.env.store, "A", by="cli", launch=s.launch)
 
     def finish(seconds: float) -> None:
         assert action == "coding"
@@ -395,6 +393,7 @@ def test_real_merge_restore(scenario: Scenario, failure: str, problem: bool) -> 
         (wt.path / f"{task_id}.txt").write_text(task_id, encoding="utf-8")
         if conflict and task_id == "A":
             (wt.path / "answer.txt").write_bytes(b"task change\n")
+        record.events.append("audit", round=record.round, violations=[])
         record.events.append("review", verdict="pass")
     s.integration.merge_task.side_effect = integration.merge_task
     if conflict:
@@ -1505,18 +1504,186 @@ def test_resume_does_not_reset_backoff_attempts(scenario: Scenario) -> None:
     assert [e["step"] for e in s.events.read()].count("waiting") == 1
 
 
-def real_task(s: Scenario) -> tuple[TaskRecord, integration.IntegrationBranch]:
+def real_task(s: Scenario, *, reviewed: bool = True) -> tuple[TaskRecord, integration.IntegrationBranch]:
     config = s.env.config
     project = config.project("demo")
     entry = integration.create(config, "demo", "M1", by="autopilot")
     record = s.env.store.create(replace(parse_task(s.env.spec), id="A"), "quick")
     wt = create_worktree(project.repo, project.worktree_root, record.id, entry.branch)
-    record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
+    record.update(state="awaiting_human" if reviewed else "coding",
+                  repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
                   base_commit=wt.base_commit, base_branch=entry.branch)
     (wt.path / "answer.txt").write_bytes(b"fixed")
-    record.events.append("review", verdict="pass")
+    if reviewed:
+        record.events.append("audit", round=record.round, violations=[])
+        record.events.append("review", verdict="pass")
     s.integration.merge_task.side_effect = integration.merge_task
     return record, entry
+
+
+@pytest.mark.parametrize("case", ["forbidden", "too_many", "moved", "missing", "retry"])
+def test_review_pass_cannot_permit_audit_violation(scenario: Scenario, case: str) -> None:
+    s = scenario
+    env = s.env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", '{python} -c "print(1)"'),
+                      CheckSpec("extra", env.command, run="requested"),
+                      CheckSpec("other", env.command, run="requested")]
+    env.spec.write_text(env.spec.read_text(encoding="utf-8").replace("[Works]", "[{check: extra}]"),
+                        encoding="utf-8")
+    record, entry = real_task(s, reviewed=False)
+    target = Path(entry.worktree)
+    wt = Path(record.meta["worktree"])
+    record.update(round=1)
+    if case in {"forbidden", "retry"}:
+        (wt / "protected.txt").write_bytes(b"changed")
+        record.events.append("audit", round=1, violations=["Forbidden paths changed: protected.txt"])
+        expected = ["audit", "path"]
+    elif case == "too_many":
+        project.max_changed_files = 1
+        (wt / "second.txt").write_bytes(b"second")
+        record.events.append("audit", round=1, violations=["Changed 2 files; maximum is 1"])
+        expected = ["audit", "path", "path"]
+    elif case == "moved":
+        git(["commit", "-am", "worker edit"], wt)
+        tip = git(["rev-parse", "HEAD"], wt).strip()
+        record.events.append("audit", round=1, violations=[f"HEAD moved from {entry.base_commit} to {tip}"])
+        expected = ["audit", "history"]
+    else:
+        record.events.append("audit", round=1, check="sandbox_preflight", ok=True, duration_s=0)
+        expected = ["missing_audit"]
+    record.transition(State.AWAITING_REVIEW, reason="audit_violation")
+    assert s.stopped("parked:A").parked == {"A": "audit_violation"}
+    args = env.config, env.store, record.id
+    ops.review(*args, verdict="pass", by="agent")
+    if case == "retry":
+        for _ in range(2):
+            assert s.run(mode="resume").parked == {"A": "audit_violation"}
+            assert env.store.load(record.id).state == State.AWAITING_HUMAN
+            assert git(["rev-parse", "HEAD"], target).strip() == entry.base_commit
+            assert not record.events.read({"check", "merge"})
+    else:
+        s.integration.merge_task.assert_not_called()
+    preview = ops.approval_preview(*args)
+    assert [key.partition(":")[0] for key in preview.permits] == expected
+    approved = ops.approve(*args, by="cli", permits=preview.permits)
+    assert wt.is_dir()
+    assert record.events.read({"human"})[-1]["permits"] == preview.permits
+    assert s.run(mode="resume").status == "completed"
+    assert [event["name"] for event in record.events.read({"check"})] == ["unit", "extra"]
+    assert [e["to"] for e in record.events.read({"state"})].count("approved") == 1
+    assert env.store.load(record.id).meta["commit"] == approved.commit
+    assert (target / "answer.txt").read_bytes() == b"fixed"
+    if case in {"forbidden", "retry"}:
+        assert (target / "protected.txt").read_bytes() == b"changed"
+
+
+@pytest.mark.parametrize("change", ["content", "additional_path"])
+def test_direct_approval_requires_fresh_path_findings(scenario: Scenario, change: str) -> None:
+    s = scenario
+    record, entry = real_task(s, reviewed=False)
+    s.env.config.project("demo").forbidden_paths.append("another.txt")
+    wt = Path(record.meta["worktree"])
+    (wt / "protected.txt").write_bytes(b"first")
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    record.transition(State.AWAITING_REVIEW, reason="audit_violation")
+    s.stopped("parked:A")
+    args = s.env.config, s.env.store, record.id
+    ops.review(*args, verdict="pass", by="agent")
+    preview = ops.approval_preview(*args)
+    (wt / ("protected.txt" if change == "content" else "another.txt")).write_bytes(b"later")
+    with pytest.raises(ops.OpsError, match="findings changed"):
+        ops.approve(*args, by="cli", permits=preview.permits)
+    assert s.env.store.load(record.id).state == State.AWAITING_HUMAN
+    assert not record.events.read({"human"})
+    assert git(["rev-parse", "HEAD"], wt).strip() == entry.base_commit
+    assert s.run(mode="resume").parked == {"A": "audit_violation"}
+    assert git(["rev-parse", entry.branch], wt).strip() == entry.base_commit
+
+
+@pytest.mark.parametrize("case", ["earlier", "everything", "empty_intent", "missing", "after_review"])
+def test_merge_findings_require_approval(scenario: Scenario, case: str) -> None:
+    s = scenario
+    record, entry = real_task(s)
+    wt = Path(record.meta["worktree"])
+    if case in {"earlier", "everything", "empty_intent"}:
+        git(["commit", "-am", "worker edit"], wt)
+        if case in {"everything", "empty_intent"}:
+            record.update(validation_outputs=["validation.txt"], artifact_paths=["**/*.obj"])
+            (wt / "validation.txt").write_bytes(b"validation")
+            (wt / "output.obj").write_bytes(b"artifact")
+            (wt / ".orch-tmp").mkdir(exist_ok=True)
+            (wt / ".orch-tmp/worker.tmp").write_bytes(b"temp")
+        else:
+            (wt / "more.txt").write_bytes(b"more")
+            record.update(round=2)
+            record.events.append("audit", round=2, violations=[])
+    elif case == "missing":
+        record.update(round=2)
+        record.events.append("audit", round=2, check="sandbox_preflight", ok=True, duration_s=0)
+    else:
+        (wt / "protected.txt").write_bytes(b"late change")
+    original = git(["rev-parse", "HEAD"], wt).strip()
+    if case == "empty_intent":
+        record.update(committing=dict(parent=original, tree=git(["rev-parse", "HEAD^{tree}"], wt).strip()))
+    args = s.env.config, s.env.store, record.id
+    direct = ops.approval_preview(*args)
+    assert s.stopped("parked:A").parked == {"A": "audit_violation"}
+    assert git(["rev-parse", entry.branch], wt).strip() == entry.base_commit
+    preview = ops.approval_preview(*args)
+    assert len(preview.findings) == 1 and preview.findings == direct.findings
+    approved = ops.approve(*args, by="cli", permits=preview.permits)
+    if case in {"everything", "empty_intent"}:
+        assert approved.commit == original
+        assert not s.env.store.load(record.id).meta.get("committing")
+    assert s.run(mode="resume").status == "completed"
+    assert s.env.store.load(record.id).state == State.MERGED
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_approved_check_failure(scenario: Scenario, removed: bool) -> None:
+    s = scenario
+    env = s.env
+    record, entry = real_task(s)
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", '''{python} -c "from pathlib import Path; '''
+                                '''assert Path('answer.txt').read_bytes() != b'fixed'"''')]
+    ops.approve(env.config, env.store, record.id, by="cli")
+    path = Path(record.meta["worktree"])
+    assert path.is_dir()
+    if removed:
+        git(["worktree", "remove", str(path)], project.repo)
+        env.config.autopilot.max_failures = 1
+    plan(env, {"id": "A"}, {"id": "C"})
+    other = env.store.create(replace(parse_task(env.spec), id="C"), "quick")
+    wt = create_worktree(project.repo, project.worktree_root, other.id, entry.branch)
+    other.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
+                 base_commit=wt.base_commit, base_branch=entry.branch)
+    (wt.path / "other.txt").write_bytes(b"other")
+    other.events.append("audit", round=other.round, violations=[])
+    other.events.append("review", verdict="pass")
+    state = s.stopped("parked:A")
+    assert state.parked == {"A": "integration_verify_failed"}
+    assert state.counters["failures"] == int(not removed)
+    assert env.store.load("A").state == (State.APPROVED if removed else State.FAILED)
+    assert env.store.load("C").state == State.MERGED
+    assert path.is_dir() != removed
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_approved_commit_identity(scenario: Scenario, manual: bool) -> None:
+    s = scenario
+    record, entry = real_task(s)
+    ops.approve(s.env.config, s.env.store, record.id, by="cli")
+    if manual:
+        git(["merge", "--no-ff", "--no-edit", record.meta["branch"]], Path(entry.worktree))
+        assert s.run().status == "completed"
+        assert s.env.store.load("A").meta["merged_via"] == "detected"
+        assert record.events.read({"merge"})[-1]["source"] == "detected"
+    else:
+        record.events.append("human", action="approve", by="cli", commit=entry.base_commit)
+        s.stopped("foreign_state:A")
+        s.integration.merge_task.assert_not_called()
 
 
 def test_restart_after_failed_last_check(scenario: Scenario) -> None:

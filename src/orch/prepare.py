@@ -118,6 +118,23 @@ def verify_commit(entries: list[PrepareSpec], wt: Worktree, commit: str,
     raise WorktreeError(f"{commit}: unaccepted dependency inputs in commit: " + ", ".join(changed))
 
 
+def merge_mixtures(entries: list[PrepareSpec], wt: Worktree, pre: str, commit: str,
+                   result: str) -> list[tuple[str, str]]:
+    """Compare each installer's entire input set against both accepted trees."""
+    names = _names(entries)
+    before, task, merged = (_tree_blobs(wt, ref, names) for ref in (pre, commit, result))
+    mixtures = []
+    for index, entry in enumerate(entries, 1):
+        paths = _names([entry])
+        inputs = {path: merged[path] for path in paths}
+        if any(all(tree[path] == oid for path, oid in inputs.items()) for tree in (before, task)):
+            continue
+        digest = _digest([entry], inputs)
+        mixtures.append((f"dependency:{index}:{digest}",
+                         f"Unreviewed prepare #{index} input mixture ({', '.join(paths)}) [{digest}]"))
+    return mixtures
+
+
 def stamp_path(root: Path) -> Path:
     return root / git(["rev-parse", "--git-path", "orch-prepared.json"], root).strip()
 

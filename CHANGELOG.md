@@ -15,6 +15,7 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Passing review grants no exceptions. Autopilot checks the merged paths and each installer's inputs before installation. Only a person can permit the findings shown at approval. Resume to check and merge the approved commit. If new findings appear after approval, review them and use `orch merge`.
 - Submissions now appear in the queue with their full history. Autopilot counts each submission once after interruption and recovers dead drivers and interrupted review passes even without a server.
 - The server picks up changes to `autopilot.auto_restart` on the next scan. An invalid configuration or a changed `server.data_dir` blocks automatic restarts.
 - Planner and reviewer retries respect the remaining budget. With a cost limit, an unpriced call stops the run. A manual resume resets the quota wait allowance except for time still reserved by an active quota wait.

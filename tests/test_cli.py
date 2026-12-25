@@ -108,6 +108,26 @@ def test_stats_cli_empty_and_invalid_filters(pipeline_env: PipelineEnv, capsys: 
     assert "--since: expected a date in YYYY-MM-DD format" in capsys.readouterr().err
 
 
+def test_review_pass_and_approval_findings(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                          capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.run()
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    assert invoke(env, "review", record.id, "--pass") == 0
+    assert "permits no violations" in capsys.readouterr().out
+    assert not record.events.read({"review"})[-1].get("permits")
+    monkeypatch.setattr(cli.sys, "stdin", StringIO())
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    def confirm(prompt: str) -> str:
+        assert "Forbidden paths changed: protected.txt" in capsys.readouterr().out
+        return record.id
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert invoke(env, "approve", record.id) == 0
+    assert "protected.txt" in record.events.read({"human"})[-1]["permits"][0]
+
+
 def test_review_cli_records_categories(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                        capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env

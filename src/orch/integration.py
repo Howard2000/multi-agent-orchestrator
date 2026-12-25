@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import ops, prepare, proc, runner, verified
+from orch import ops, pipeline, prepare, proc, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -22,8 +22,8 @@ from orch.plan.model import Plan, load_plan
 from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
 from orch.worktree import (
-    WorktreeError, branch_checkout, check_merge_target, create_worktree, export_commit_patch, git,
-    in_place, merge_detached, merge_into_base, open_worktree, remove_worktree, verify_branch_name,
+    Worktree, WorktreeError, branch_checkout, changed_entries, check_merge_target, create_worktree, export_commit_patch,
+    git, glob_match, in_place, merge_detached, merge_into_base, open_worktree, remove_worktree, verify_branch_name,
 )
 
 
@@ -377,7 +377,7 @@ def _log_path(out: Path, stem: str, logs: list[str]) -> Path:
 def _verify(config: Config, project: Project, target: Path, out: Path,
             logs: list[str], *, on_result: Callable[[runner.CheckResult], None] | None = None,
             on_spawn: Callable[[int], None] | None = None,
-            abort: threading.Event | None = None) -> tuple[str, str, str] | None:
+            abort: threading.Event | None = None, requested: tuple[str, ...] = ()) -> tuple[str, str, str] | None:
     """Return the first failed step, its log and diagnostic."""
     def check(spec: CheckSpec) -> tuple[str, str, str] | None:
         name = spec.name
@@ -413,7 +413,7 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
         except Exception as exc:
             return "prepare", str(log), str(exc)
 
-    for group in runner.check_groups(project.checks_for()):
+    for group in runner.check_groups(project.checks_for(requested)):
         first = group[0]
         try:
             lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None, abort=abort)
@@ -475,7 +475,8 @@ class BaselineResult:
 
 
 def _run_checks(checkout: _Checkout, pre: str, commit: str, out: Path, logs: list[str], *,
-                record: TaskRecord | None = None, abort: threading.Event | None = None) -> BaselineResult:
+                record: TaskRecord | None = None, abort: threading.Event | None = None,
+                requested: tuple[str, ...] = ()) -> BaselineResult:
     config, project, entry = checkout.config, checkout.project, checkout.entry
     target = checkout.target
     tree = git(["rev-parse", f"{commit}^{{tree}}"], target).strip()
@@ -499,7 +500,7 @@ def _run_checks(checkout: _Checkout, pre: str, commit: str, out: Path, logs: lis
         results.append(result)
 
     failure = _verify(config, project, target, out, logs, on_result=record_check,
-                      on_spawn=checkout.spawned, abort=abort)
+                      on_spawn=checkout.spawned, abort=abort, requested=requested)
     if failure:
         check, log, message = failure
         if not results or results[-1].ok:
@@ -562,7 +563,11 @@ def assert_checked(config: Config, project_name: str, branch: str, tip: str) -> 
 
 
 def _fail(record: TaskRecord, branch: str, reason: str, **details: str) -> None:
-    if record.state == State.FAILED:
+    if record.state == State.APPROVED and (record.meta.get("worktree_removed")
+                                           or not (Path(record.meta["worktree"]) / ".git").exists()):
+        # Without a checkout there is nothing for reopen to recover.
+        pass
+    elif record.state == State.FAILED:
         # transition saved the state but died before appending its event.
         record.events.append("state", round=record.round, reason=reason,
                              **{"from": State.AWAITING_HUMAN.value, "to": State.FAILED.value})
@@ -586,6 +591,8 @@ def _finish_merge(config: Config, project: Project, entry: IntegrationBranch, re
 
     # A transition writes meta before its state event. Repair either half once.
     for src, dst in ((State.AWAITING_HUMAN, State.APPROVED), (State.APPROVED, State.MERGED)):
+        if dst == State.APPROVED and pending.get("human_approved"):
+            continue
         fields = dict(commit=commit, merged=dst == State.MERGED)
         if record.state == src:
             if dst == State.MERGED:
@@ -613,7 +620,9 @@ def _finish_merge(config: Config, project: Project, entry: IntegrationBranch, re
 def _recover_failure(record: TaskRecord, branch: str) -> None:
     if record.state not in (State.AWAITING_HUMAN, State.APPROVED, State.FAILED):
         return
-    for event in reversed(record.events.read({"check", "state"})):
+    for event in reversed(record.events.read({"check", "state", "error"})):
+        if event["type"] == "error" and event.get("reason") == "integration_verify_failed":
+            return
         if event["type"] == "state":
             return
         if event.get("source") == "integration" and event.get("round") == record.round:
@@ -670,6 +679,62 @@ def recover(config: Config, store: TaskStore, project_name: str, branch: str) ->
                 _recover_failure(record, branch)
 
 
+def human_approval(record: TaskRecord) -> dict | None:
+    """Only the latest approval can authorize the recorded commit."""
+    approval = next((event for event in reversed(record.events.read({"human"}))
+                     if event.get("action") == "approve"), None)
+    if approval and approval.get("commit") and approval["commit"] == record.meta.get("commit"):
+        return approval
+    return None
+
+
+def _prior_commits(record: TaskRecord, wt: Worktree) -> list[ops.Finding]:
+    # On a retry exclude only the orchestrator's own commit. An interrupted
+    # commit is checked against its saved parent and tree by _commit_reviewed.
+    commit = record.meta.get("commit")
+    if pending := record.meta.get("committing"):
+        prior = pending["parent"]
+    elif commit and commit != record.meta.get("worker_commit"):
+        prior = git(["show", "-s", "--format=%P", commit], wt.repo).strip()
+    else:
+        prior = commit or git(["rev-parse", "--verify", f"refs/heads/{wt.branch}"], wt.repo).strip()
+    if prior == wt.base_commit:
+        return []
+    return [ops.Finding(f"history:{wt.base_commit}:{prior}",
+                        f"Task branch already had commits beyond the recorded base ({prior})")]
+
+
+def _path_findings(project: Project, pre: str, merged: str) -> list[ops.Finding]:
+    # Raw records include the resulting mode and blob, independent of the
+    # detached merge's timestamp. Count both sides of a rename.
+    entries = changed_entries(project.repo, pre, merged)
+    count = len(entries)
+    limit = project.max_changed_files
+    findings = []
+    for path, info in entries.items():
+        reasons = []
+        if any(glob_match(path, pattern) for pattern in project.forbidden_paths):
+            reasons.append("Forbidden path changed")
+        if count > limit:
+            reasons.append(f"Changed {count} files (maximum {limit})")
+        if reasons:
+            text = f"{', '.join(reasons)}: {path}"
+            findings.append(ops.Finding(f"path:{info}:{text}", text))
+    return findings
+
+
+def _detected_merge(config: Config, project: Project, record: TaskRecord, wt: Worktree,
+                    branch: str, tip: str) -> IntegrationResult:
+    record.update(merged=True, merged_via="detected", merge_commit=tip, merge_dir=None)
+    record.transition(State.MERGED, merged=True, merged_via="detected")
+    record.events.append("merge", by="auto", method="detected", merge_dir=None,
+                         commit=tip, base=branch, source="detected")
+    if record.meta.get("kept_for_integration") and not record.meta.get("worktree_removed"):
+        ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
+    (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
+    return IntegrationResult(record.id, branch, record.meta["commit"], tip, False, True, None, [])
+
+
 def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "autopilot",
                verify: bool = True, reuse: bool = False) -> IntegrationResult:
     record = ops._load(store, task_id)
@@ -680,12 +745,20 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
     label = f"{project.name}/{branch}: {task_id}"
     with _branch_lock(config, project, branch), ops._changing_queue(config):
         record = ops._load(store, task_id)
-        if (record.state != State.AWAITING_HUMAN or record.meta.get("base_branch") != branch
+        approved = record.state == State.APPROVED
+        if (record.state not in (State.AWAITING_HUMAN, State.APPROVED) or record.meta.get("base_branch") != branch
                 or record.meta["project"] != project.name):
-            raise IntegrationError(f"{label}: expected awaiting_human on the recorded base branch")
-        reviews = record.events.read({"review"})
-        if not reviews or reviews[-1].get("verdict") != "pass":
-            raise IntegrationError(f"{label}: latest review must pass")
+            raise IntegrationError(f"{label}: expected awaiting_human or approved on the recorded base branch")
+        permits: set[str] = set()
+        if approved:
+            approval = human_approval(record)
+            if not approval:
+                raise IntegrationError(f"{label}: missing human approval for the recorded commit")
+            permits.update(approval.get("permits", []))
+        else:
+            reviews = record.events.read({"review"})
+            if not reviews or reviews[-1].get("verdict") != "pass":
+                raise IntegrationError(f"{label}: latest review must pass")
         logs: list[str] = []
         with _checkout(config, project, branch) as checkout:
             target = checkout.target
@@ -694,23 +767,62 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             if wt.branch == branch or wt.path.resolve() in (target.resolve(), project.repo.resolve()):
                 raise IntegrationError(f"{label}: expected a separate task worktree and branch")
             message = f"{task_id}: {record.meta['title']}"
-            diffstat = ops._diffstat(record, project, wt, wt.branch)
-            commit = ops._commit_reviewed(project, record, wt, message, record.dir / "approved.patch",
-                                          export_commit_patch, [], integrating=True)
-            record.update(merged=False)
+            if approved and ops._ancestor(wt.repo, record.meta["commit"], pre):
+                return _detected_merge(config, project, record, wt, branch, pre)
+            findings = ops.audit_findings(record)
+            unchecked = bool(findings)
+            findings.extend(_prior_commits(record, wt))
+
+            def blocked(sha: str, candidate: str | None = None) -> IntegrationResult:
+                outstanding = [item for item in findings if item.key not in permits]
+                reason = ("dependency_merge" if all(item.key.startswith("dependency:") for item in outstanding)
+                          else "audit_violation")
+                record.events.append("error", round=record.round, reason=reason, branch=branch, candidate=candidate,
+                                     message=" / ".join(item.text for item in outstanding),
+                                     findings=[asdict(item) for item in findings])
+                return IntegrationResult(task_id, branch, sha, candidate, False, False, reason, logs)
+
+            note = {}
+            if approved:
+                commit = record.meta["commit"]
+            else:
+                # A blocked task input normally transitions to dependency_change.
+                # Keep an outstanding audit decision in front of that transition.
+                if (findings and project.prepare and (wt.path / ".git").exists()
+                        and prepare.inspect_task(project.prepare, wt).blocked(record.meta.get("accepted_prepare"))):
+                    return blocked(_tip(project, wt.branch))
+                note["diffstat"] = ops._diffstat(record, project, wt, wt.branch)
+                commit = ops._commit_reviewed(project, record, wt, message, record.dir / "approved.patch",
+                                              export_commit_patch, [], integrating=True)
+                record.update(merged=False)
+                # A branch update racing the initial inspection must not slip
+                # an extra parent into the actual commit.
+                for item in _prior_commits(record, wt):
+                    if item not in findings:
+                        findings.append(item)
             method = project.merge_method
             _check_target(config, project, branch, target, pre)
             try:
                 merged = merge_detached(target, pre, commit, method=method, message=message,
                                         on_spawn=checkout.spawned)
             except WorktreeError as exc:
+                if any(item.key not in permits for item in findings):
+                    return blocked(commit)
                 reason = "integration_conflict"
                 _fail(record, branch, reason, message=str(exc))
                 return IntegrationResult(task_id, branch, commit, None, False, False, reason, logs)
 
-            reused_from = _reuse(config, project, target, merged, record) if verify and reuse else None
+            findings.extend(_path_findings(project, pre, merged))
+            findings.extend(ops.Finding(key, text) for key, text in
+                            prepare.merge_mixtures(project.prepare, wt, pre, commit, merged))
+            if any(item.key not in permits for item in findings):
+                return blocked(commit, merged)
+
+            reused_from = _reuse(config, project, target, merged, record) if verify and reuse and not unchecked else None
             if verify and reused_from is None:
-                result = _run_checks(checkout, pre, merged, record.dir / "integration", logs, record=record)
+                requested = tuple(pipeline._acceptance_checks(record.spec())) if unchecked else ()
+                result = _run_checks(checkout, pre, merged, record.dir / "integration", logs,
+                                     record=record, requested=requested)
                 if not result.ok:
                     reason = "integration_verify_failed"
                     _fail(record, branch, reason, step=result.check or "", log=result.log or "", message=result.message)
@@ -719,7 +831,7 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             _check_target(config, project, branch, target, pre, detached=merged)
             record.update(integrating=dict(branch=branch, pre=pre, commit=commit, merge_commit=merged,
                                            method=method, verified=verify, reused_from=reused_from,
-                                           by=by, ts=now_iso(), diffstat=diffstat))
+                                           by=by, ts=now_iso(), human_approved=approved, **note))
             # Keep the ref comparison in Git. HEAD is checkout-local and must
             # still be detached at the exact object that passed verification.
             if (git(["branch", "--show-current"], target).strip()

@@ -26,6 +26,7 @@ CASES = {
     "parked:A,B": "parked tasks",
     "max_failures:A,B": "autopilot.max_failures",
     "audit_violation:T-7": "protected.txt",
+    "dependency_merge:T-7": "unreviewed dependency inputs",
     "task_over_budget:T-7": "limits.token_budget_per_task",
     "review_rounds:T-7": "limits.max_review_rounds",
     "foreign_state:T-7": "another project or branch",
@@ -109,7 +110,6 @@ def assert_commands(result: Explanation) -> None:
         args = cli._parse_args(argv)
         assert args.command
         human = (args.command in {"approve", "merge"}
-                 or (args.command == "review" and args.pass_review)
                  or (args.command == "autopilot" and args.autopilot_command in {"start", "resume", "accept"}))
         assert item.human_only == human
         if hasattr(args, "goal"):
@@ -148,7 +148,7 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     if reason in {"audit_violation:T-7", "task_over_budget:T-7", "review_rounds:T-7"}:
         assert result.commands == [
             Command("orch diff T-7"),
-            Command("orch review T-7 --pass", human_only=True),
+            Command("orch review T-7 --pass"),
             Command("orch autopilot resume demo --goal M1", human_only=True),
         ]
         assert "Pass only if the changes are acceptable" in result.summary
@@ -182,10 +182,29 @@ def test_parked_commands(tmp_path: Path, status: str, reason: str) -> None:
     result = explain(run, TaskStore(tmp_path))
     assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]
     assert list(result.parked) == ["A", "B", "C"]
-    assert result.parked["A"].commands[-1] == Command("orch review A --pass", human_only=True)
+    assert result.parked["A"].commands[-1] == Command("orch review A --pass")
     assert result.parked["B"].commands[-1] == Command("orch approve B --dependencies", human_only=True)
     assert result.parked["C"].commands == [Command("orch reopen C")]
     assert "not published" in result.parked["C"].summary
+
+
+@pytest.mark.parametrize("state,command", [
+    ("awaiting_review", Command("orch review T-7 --pass")),
+    ("awaiting_human", Command("orch approve T-7", human_only=True)),
+    ("approved", Command("orch merge T-7", human_only=True)),
+])
+def test_parked_finding_action(tmp_path: Path, state: str, command: Command) -> None:
+    store = TaskStore(tmp_path)
+    directory = store.tasks_dir / "T-7"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(json.dumps(dict(round=1, state=state)), encoding="utf-8")
+    task = EventLog(directory / "events.jsonl", "T-7")
+    task.append("error", round=1, reason="audit_violation", findings=[dict(key="path", text="protected.txt")])
+    run = run_data("parked:T-7") | dict(parked={"T-7": "audit_violation"})
+    result = explain(run, store).parked["T-7"]
+    assert result.commands[-1] == command and "protected.txt" in result.summary
+    if state == "awaiting_review":
+        assert "--request-changes" in result.summary and "person to approve" in result.summary
 
 
 def test_missing_files_unknown_and_dead(tmp_path: Path) -> None:

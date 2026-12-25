@@ -364,8 +364,9 @@ def test_live_backend_and_http_boundary(config: Config, monkeypatch: pytest.Monk
                 assert denied.value.status in (404, 405)
             approve = Mock()
             monkeypatch.setattr(ops, "approve", approve)
-            backend.approve("T-1", merge=True)
-            approve.assert_called_once_with(config, backend.store, "T-1", by="tui", merge=True)
+            backend.approve("T-1", merge=True, permits=["audit:1:demo"])
+            approve.assert_called_once_with(config, backend.store, "T-1", by="tui", merge=True,
+                                            permits=["audit:1:demo"])
         finally:
             remove_state(config.server.data_dir)
             httpd.shutdown()
@@ -404,7 +405,8 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
         record.update(state=state)
     preview = ops.ApprovalPreview("T-2", "Second task", "demo", "orch/T-2", "main", "one.py",
                                   1, 0, "pass", 10, merge_method="rebase", current_branch="other",
-                                  not_ready_reason="D:/repo is on branch other")
+                                  not_ready_reason="D:/repo is on branch other",
+                                  findings=[ops.Finding("path:demo", "Forbidden change [demo]")])
     monkeypatch.setattr(ops, "approval_preview", Mock(return_value=preview))
     approve = Mock(return_value=ops.Approved("T-2", "abc", "approved.patch", False, None, False, []))
     monkeypatch.setattr(ops, "approve", approve)
@@ -441,6 +443,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             await pilot.press("a")
             await pilot.pause()
             button = app.screen.query_one("#approve", Button)
+            assert "Forbidden change [demo]" in str(app.screen.query_one("#findings", Static).content)
             assert button.disabled
             merge = app.screen.query_one("#merge", Checkbox)
             assert not merge.value and str(button.label) == "Approve (no merge)"
@@ -457,7 +460,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             assert not button.disabled
             await pilot.click("#approve")
             await pilot.pause()
-            approve.assert_called_once_with(config, app.store, "T-2", merge=False, by="tui")
+            approve.assert_called_once_with(config, app.store, "T-2", merge=False, by="tui", permits=["path:demo"])
             await pilot.press("o")
             assert app.view.sort == "id" and [r["id"] for r in app.visible_tasks] == ["D-1", "F-3", "T-2"]
             await pilot.press("up")

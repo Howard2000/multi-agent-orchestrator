@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import sys
@@ -62,6 +62,12 @@ class Aborted:
 
 
 @dataclass(frozen=True)
+class Finding:
+    key: str
+    text: str
+
+
+@dataclass(frozen=True)
 class ApprovalPreview:
     id: str
     title: str
@@ -79,6 +85,11 @@ class ApprovalPreview:
     merge_dir: str | None = None        # where --merge would run (the base's checkout, else the repo)
     merge_ready: bool = False
     not_ready_reason: str | None = None
+    findings: list[Finding] = field(default_factory=list)
+
+    @property
+    def permits(self) -> list[str]:
+        return [finding.key for finding in self.findings]
 
 
 @dataclass(frozen=True)
@@ -507,6 +518,52 @@ def _merge_readiness(repo: Path, base: str) -> tuple[str, str | None, str | None
     return str(target), current, None
 
 
+def audit_findings(record: TaskRecord, *, required: bool = True) -> list[Finding]:
+    for event in reversed(record.events.read({"audit"})):
+        if event.get("round") == record.round and "violations" in event:
+            return [Finding(f"audit:{record.round}:{text}", text) for text in event["violations"]]
+    if required:
+        return [Finding(f"missing_audit:{record.round}", f"Missing worktree audit for round {record.round}")]
+    return []
+
+
+def _active_integration(config: Config, project: Project, base: str) -> bool:
+    from orch import integration
+
+    entry = integration.get(config, project, base)
+    return entry is not None and entry.state == "active"
+
+
+def _approval_findings(project: Project, record: TaskRecord, wt: Worktree, *, active: bool) -> list[Finding]:
+    from orch import integration
+
+    # A completed candidate includes integration-side renames and mixtures.
+    # Before that point we can still show the exact changes on the task side.
+    findings = audit_findings(record, required=active)
+    for event in reversed(record.events.read({"audit", "error"})):
+        if event.get("round") != record.round:
+            continue
+        if event["type"] == "audit" and "violations" in event:
+            break
+        if event.get("reason") in {"audit_violation", "dependency_merge"} and "findings" in event:
+            findings = [Finding(**item) for item in event["findings"]]
+            if event.get("candidate"):
+                return findings
+            break
+    if not active:
+        return findings
+    tree = record.meta.get("commit")
+    if not tree:
+        exclude = set(record.meta.get("validation_outputs", []))
+        artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+        tree = _worker_tip(wt, exclude, artifacts, record.meta.get("committing"))
+        if not tree:
+            tree = commit_tree(wt, exclude=exclude, exclude_globs=artifacts)
+    findings.extend(integration._prior_commits(record, wt))
+    findings.extend(integration._path_findings(project, wt.base_commit, tree))
+    return list(dict.fromkeys(findings))
+
+
 def approval_preview(config: Config, store: TaskStore, task_id: str, *,
                      mark_merged: bool = False, commit: str | None = None) -> ApprovalPreview:
     record = _approval_record(store, task_id, mark_merged=mark_merged)
@@ -516,11 +573,13 @@ def approval_preview(config: Config, store: TaskStore, task_id: str, *,
     reviews = record.events.read({"review"})
     base = record.meta.get("base_branch", project.base_branch)
     target, current, reason = _merge_readiness(wt.repo, base)
+    active = not mark_merged and _active_integration(config, project, base)
     return ApprovalPreview(task_id, record.meta["title"], project.name, wt.branch, base,
                            _diffstat(record, project, wt, ref), record.round,
                            record.meta.get("review_rounds", 0), reviews[-1].get("verdict") if reviews else None,
                            record.meta.get("tokens_billable", 0), project.merge_method,
-                           current, "base_branch" not in record.meta, target, reason is None, reason)
+                           current, "base_branch" not in record.meta, target, reason is None, reason,
+                           _approval_findings(project, record, wt, active=active))
 
 
 def _merge_record(store: TaskStore, task_id: str) -> TaskRecord:
@@ -632,6 +691,8 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
         record.events.append("merge", by=by, method=method, merge_dir=target,
                              commit=commit, base=base, source="merge")
         record.events.append("human", by=by, action="merge", merge_method=method, merge_dir=target)
+        if record.meta.get("kept_for_integration") and not record.meta.get("worktree_removed"):
+            _approval_cleanup(config, project, record, wt, [], remove_worktree, sandbox_delete)
         _finish_branch_cleanup(project, record)
         try:
             (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
@@ -642,11 +703,12 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
 
 def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = False,
             mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
-            message: str | None = None, by: str, services: ApprovalServices = ApprovalServices()) -> Approved:
+            message: str | None = None, by: str, permits: list[str] | None = None,
+            services: ApprovalServices = ApprovalServices()) -> Approved:
     with _changing_queue(config):
         record = _approval_record(store, task_id, mark_merged=mark_merged)
         return _approve_locked(config, record, merge=merge, mark_merged=mark_merged, commit=commit,
-                               keep_worktree=keep_worktree, message=message, by=by, services=services)
+                               keep_worktree=keep_worktree, message=message, by=by, permits=permits, services=services)
 
 
 def _approval_note(config: Config, record: TaskRecord, diffstat: str, note: Callable = write_task_note) -> None:
@@ -659,6 +721,26 @@ def _approval_note(config: Config, record: TaskRecord, diffstat: str, note: Call
             record.events.append("error", message=message)
         except Exception as event_exc:
             print(f"Warning: could not record handoff error: {event_exc}", file=sys.stderr)
+
+
+def _has_extra_changes(wt: Worktree, tip: str, exclude: set[str], artifacts: list[str]) -> bool:
+    paths = set(changed_files(replace(wt, base_commit=tip)))
+    paths.update(git(["diff", "--cached", "--no-renames", "--name-only", "-z", tip, "--"], wt.path).split("\0"))
+    return any(path and path not in exclude and not path.casefold().startswith(ORCH_TMP + "/")
+               and not any(glob_match(path, pattern) for pattern in artifacts) for path in paths)
+
+
+def _worker_tip(wt: Worktree, exclude: set[str], artifacts: list[str], pending: dict | None) -> str | None:
+    """Reuse a worker's commit only when nothing reviewable remains to commit."""
+    tip = git(["rev-parse", "--verify", f"refs/heads/{wt.branch}"], wt.repo).strip()
+    if tip == wt.base_commit:
+        return None
+    # An older attempt may have saved an empty commit intent for ignored
+    # leftovers. Never discard an intent for a different parent or tree.
+    if pending and (pending["parent"] != tip or pending["tree"] != git(
+            ["rev-parse", f"{tip}^{{tree}}"], wt.repo).strip()):
+        return None
+    return None if _has_extra_changes(wt, tip, exclude, artifacts) else tip
 
 
 def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_message: str,
@@ -702,17 +784,13 @@ def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_
             raise WorktreeError(f"{wt.branch}: tip differs from recorded commit {sha}")
     if sha and _ancestor(wt.repo, sha, branch_ref):
         tip = git(["rev-parse", branch_ref], wt.repo).strip()
-        if tip != sha:
+        if tip != sha or (has_checkout and _has_extra_changes(wt, sha, exclude, artifacts)):
             raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
-        if has_checkout:
-            paths = set(changed_files(replace(wt, base_commit=sha)))
-            paths.update(p for p in git(
-                ["diff", "--cached", "--name-only", "-z", sha, "--"], wt.path,
-            ).split("\0") if p and not p.casefold().startswith(ORCH_TMP + "/"))
-            extra = [p for p in paths
-                     if p not in exclude and not any(glob_match(p, g) for g in artifacts)]
-            if extra:
-                raise WorktreeError(f"worktree/branch mismatch: changes beyond recorded commit {sha}")
+        skipped.append("commit")
+    elif not sha and has_checkout and (worker := _worker_tip(wt, exclude, artifacts, pending)):
+        wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
+        sha = worker
+        record.update(commit=sha, worker_commit=sha, committing=None)
         skipped.append("commit")
     else:
         wt = open_worktree(wt.repo, wt.path, wt.branch, wt.base_commit)
@@ -739,14 +817,20 @@ def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_
 
 def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                     mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
-                    message: str | None = None, by: str, services: ApprovalServices = ApprovalServices()) -> Approved:
+                    message: str | None = None, by: str, permits: list[str] | None = None,
+                    services: ApprovalServices = ApprovalServices()) -> Approved:
     """Apply approval while the caller holds the queue lock."""
     project = config.project(record.meta["project"])
     base = record.meta.get("base_branch", project.base_branch)
+    wt = _approval_worktree(project, record)
+    active = not mark_merged and _active_integration(config, project, base)
+    keys = [finding.key for finding in _approval_findings(project, record, wt, active=active)]
+    if keys != (permits or []):
+        raise OpsError(f"{record.id}: findings changed since the preview. Review them again before approving.", 409)
+    retain = active and not (merge or keep_worktree)
     base_ref = f"refs/heads/{base}"
     method = project.merge_method
     commit_message = message or f"{record.id}: {record.meta['title']}"
-    wt = _approval_worktree(project, record)
     ref = (commit or record.meta.get("commit") or wt.branch) if mark_merged else wt.branch
     diffstat = _diffstat(record, project, wt, ref)
     sha = record.meta.get("commit")
@@ -779,7 +863,9 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
         raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
     delete_branch = (merge or mark_merged) and _delete_after_merge(config, project, wt, base)
     record.update(branch_deleted=False, branch_delete_pending=delete_branch)
-    if not keep_worktree:
+    if retain:
+        record.update(kept_for_integration=True)
+    elif not keep_worktree:
         _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)
     if not mark_merged:
         record.update(merged=merge, base_branch=base)
@@ -794,7 +880,7 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
         record.events.append("human", action="mark_merged", by=by, commit=sha,
                              merge_method=method, branch_deleted=deleted)
     else:
-        record.events.append("human", action="approve", by=by, commit=sha, merged=merge,
+        record.events.append("human", action="approve", by=by, commit=sha, merged=merge, permits=keys,
                              merge_method=method, branch_deleted=deleted,
                              merge_dir=record.meta.get("merge_dir") if merge else None,
                              patch=str(patch), skipped=skipped,

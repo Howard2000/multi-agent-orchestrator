@@ -41,6 +41,7 @@ def ready(pipeline_env: PipelineEnv, registered: IntegrationBranch) -> tuple[Tas
     record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
                   base_commit=wt.base_commit, base_branch=registered.branch)
     (wt.path / "answer.txt").write_text("fixed\n", encoding="utf-8")
+    record.events.append("audit", round=record.round, violations=[])
     record.events.append("review", verdict="pass")
     return record, wt
 
@@ -276,6 +277,7 @@ def test_verification_miss(pipeline_env: PipelineEnv, registered: IntegrationBra
         project.prepare[0].cmd += " extra"
     elif reason == "flaky":
         record.update(round=1)
+        record.events.append("audit", round=1, violations=[])
         record.events.append("check", round=1, name="unit", ok=True, flaky=True, attempts=2)
     elif reason == "expired":
         path, = (env.config.server.data_dir / "verified/demo").glob("*.json")
@@ -396,9 +398,16 @@ def test_verify_failed(pipeline_env: PipelineEnv, registered: IntegrationBranch,
 
 def fail_integration_check(env: PipelineEnv, record: TaskRecord) -> TaskRecord:
     record.update(session="demo-session", round=1)
+    record.events.append("audit", round=1, violations=[])
     project = env.config.project("demo")
     project.build = BuildSpec('{python} -c "raise SystemExit(1)"')
     result = integration.merge_task(env.config, env.store, record.id)
+    if result.failure == "audit_violation":
+        args = env.config, env.store, record.id
+        preview = ops.approval_preview(*args)
+        assert len(preview.findings) == 1 and preview.findings[0].key.startswith("history:")
+        ops.approve(*args, by="cli", permits=preview.permits)
+        result = integration.merge_task(*args)
     assert result.failure == "integration_verify_failed"
     project.build = BuildSpec(env.command)
     return env.store.load(record.id)
@@ -442,7 +451,7 @@ def test_reopen_and_merge_again(pipeline_env: PipelineEnv, registered: Integrati
 
     pipeline.drive_task(env.config, record)
     assert record.state == State.AWAITING_REVIEW and tip(wt.path) == base
-    audits = [event for event in record.events.read({"audit"}) if "violations" in event]
+    audits = [event for event in record.events.read({"audit"}) if "changed" in event]
     assert audits[0]["changed"] == ["answer.txt", "new.bin", "old.txt"]
     assert all(not event["violations"] for event in audits)
     integration_check, *checks = record.events.read({"check"})
@@ -947,6 +956,136 @@ def test_merged_dependencies(pipeline_env: PipelineEnv, registered: IntegrationB
         assert result.ok and result.verified
         assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
         assert Path(result.logs[1]).name == "verify.installed.log"
+
+
+@pytest.mark.parametrize("case", ["input", "forbidden", "different", "new_finding"])
+def test_merge_rename_requires_permission_before_install(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                        ready: tuple[TaskRecord, Worktree], case: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    target = Path(registered.worktree)
+    project = env.config.project("demo")
+    configure_install(env, "demo.lock" if case != "forbidden" else "protected.txt")
+    if case == "forbidden":
+        project.forbidden_paths.append("demo.lock")
+    if case == "different":
+        project.prepare[0].inputs.append("demo.cfg")
+    git(["mv", "answer.txt", "demo.lock"], target)
+    git(["commit", "-m", "rename to demo.lock"], target)
+    pre = tip(target)
+    args = env.config, env.store, record.id
+    result = integration.merge_task(*args, reuse=True)
+    assert result.failure == ("audit_violation" if case == "forbidden" else "dependency_merge")
+    assert not result.logs and tip(target) == pre and not (target / "installed.tmp").exists()
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    preview = ops.approval_preview(*args)
+    assert len(preview.findings) == 1 and "demo.lock" in preview.findings[0].text
+    approved = ops.approve(*args, by="cli", permits=preview.permits)
+    if case == "different":
+        (target / "demo.cfg").write_bytes(b"new")
+        git(["add", "demo.cfg"], target)
+        git(["commit", "-m", "another accepted input"], target)
+    if case == "new_finding":
+        project.forbidden_paths.append("demo.lock")
+    pre = tip(target)
+    retry = integration.merge_task(*args)
+    if case in {"different", "new_finding"}:
+        assert retry.failure == ("dependency_merge" if case == "different" else "audit_violation")
+        assert not retry.logs and tip(target) == pre and not (target / "installed.tmp").exists()
+        assert env.store.load(record.id).state == State.APPROVED
+        error = record.events.read({"error"})[-1]
+        assert any(item["key"] not in preview.permits for item in error["findings"])
+    else:
+        assert retry.ok and retry.verified and retry.commit == approved.commit
+        assert (target / "installed.tmp").is_file()
+        assert (target / "demo.lock").read_text(encoding="utf-8") == "fixed\n"
+
+
+def test_conflict_cannot_hide_missing_audit(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                           ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    record.update(round=1)
+    (wt.path / "protected.txt").write_bytes(b"change")
+    target = Path(registered.worktree)
+    (target / "answer.txt").write_bytes(b"other")
+    git(["commit", "-am", "other work"], target)
+    pre = tip(target)
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert result.failure == "audit_violation"
+    assert tip(target) == pre and not git(["ls-files", "-u"], target)
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    args = env.config, env.store, record.id
+    preview = ops.approval_preview(*args)
+    assert [key.partition(":")[0] for key in preview.permits] == ["missing_audit", "path"]
+    ops.approve(*args, by="cli", permits=preview.permits)
+    git(["restore", "--source=HEAD^", "answer.txt"], target)
+    git(["commit", "-am", "resolve conflicting change"], target)
+    assert integration.merge_task(*args).ok
+
+
+def test_preview_after_blocked_prepare_includes_paths(pipeline_env: PipelineEnv,
+                                                      ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    (wt.path / "protected.txt").write_bytes(b"change")
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    args = env.config, env.store, record.id
+    assert integration.merge_task(*args).failure == "audit_violation"
+    assert tip(wt.path) == wt.base_commit
+    preview = ops.approval_preview(*args)
+    assert [key.partition(":")[0] for key in preview.permits] == ["audit", "path"]
+    (wt.path / "protected.txt").write_bytes(b"changed after preview")
+    with pytest.raises(ops.OpsError, match="findings changed"):
+        ops.approve(*args, by="cli", permits=preview.permits)
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+
+
+def test_approved_violation_disables_reuse(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, _ = ready
+    args = env.config, env.store, record.id
+    env.config.project("demo").checks = [CheckSpec("unit", env.command)]
+    record.events.append("audit", round=record.round, violations=["HEAD moved"])
+    assert integration.merge_task(*args).failure == "audit_violation"
+    preview = ops.approval_preview(*args)
+    ops.approve(*args, by="cli", permits=preview.permits)
+    with patch.object(integration, "_reuse", side_effect=AssertionError("unchecked task")):
+        result = integration.merge_task(*args, reuse=True)
+    assert result.ok and result.reused_from is None
+    assert [event["name"] for event in record.events.read({"check"})] == ["unit"]
+
+
+def test_rename_counts_both_paths(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").max_changed_files = 1
+    git(["restore", "answer.txt"], wt.path)
+    git(["mv", "answer.txt", "demo.txt"], wt.path)
+    args = env.config, env.store, record.id
+    assert integration.merge_task(*args).failure == "audit_violation"
+    preview = ops.approval_preview(*args)
+    assert len(preview.findings) == 2
+    assert all("Changed 2 files" in item.text for item in preview.findings)
+    ops.approve(*args, by="cli", permits=preview.permits)
+    assert integration.merge_task(*args).ok
+
+
+def test_accepted_changes_in_separate_entries(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                              ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    project = env.config.project("demo")
+    project.prepare.append(replace(project.prepare[0], inputs=["demo.lock"], cmd='{python} -c "print(1)"'))
+    record.update(accepted_prepare=prepare.digest(project.prepare, wt.path))
+    target = Path(registered.worktree)
+    (target / "demo.lock").write_bytes(b"accepted on integration")
+    git(["add", "demo.lock"], target)
+    git(["commit", "-m", "other entry"], target)
+    assert integration.merge_task(env.config, env.store, record.id).ok
+    assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
 
 
 class Interrupted(BaseException):

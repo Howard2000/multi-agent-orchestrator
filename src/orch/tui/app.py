@@ -1059,7 +1059,7 @@ class OrchApp(App[None]):
 
         def confirmed(merge: bool | None) -> None:
             if merge is not None:
-                self._execute(partial(self.backend.approve, task_id, merge=merge))
+                self._execute(partial(self.backend.approve, task_id, merge=merge, permits=preview.permits))
 
         if task_id == self.view.selected and self.screen is self.main_screen:
             self.push_screen(ApproveDialog(preview), confirmed)
