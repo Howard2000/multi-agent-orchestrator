@@ -175,6 +175,7 @@ def validate_spec(answer: dict) -> None:
 
 
 def validate_review(answer: dict) -> None:
+    """Validate the verdict and normalize headless review metadata in place for logging and application."""
     verdict = _string(answer, "verdict")
     if verdict not in ("pass", "changes_requested"):
         raise ValueError("verdict must be pass or changes_requested")
@@ -187,13 +188,20 @@ def validate_review(answer: dict) -> None:
     categories = answer.get("categories", [])
     if not isinstance(categories, list) or not all(isinstance(category, str) for category in categories):
         raise ValueError("categories must be a list of strings")
-    rejections.normalize_categories(categories)
+    warnings: list[str] = []
     if verdict == "pass" and categories:
         raise ValueError("categories must be empty for pass")
-    if "lesson" in answer:
-        rejections.normalize_lesson(_string(answer, "lesson"))
-    if open_issues.normalize(answer.get("open_issues", [])) and verdict != "pass":
+    if verdict == "changes_requested":
+        categories = rejections.normalize_categories(categories, warnings=warnings)
+    lesson = _string(answer, "lesson") if "lesson" in answer else ""
+    lesson = rejections.normalize_lesson(lesson, warnings=warnings) or ""
+    issues = open_issues.normalize(answer.get("open_issues", []), warnings=warnings)
+    if issues and verdict != "pass":
         raise ValueError("open_issues must be empty for changes_requested")
+    if lesson and verdict == "pass":
+        warnings.append("Dropped lesson for pass")
+        lesson = ""
+    answer.update(categories=categories, lesson=lesson, open_issues=issues, warnings=warnings)
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -513,20 +521,22 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         log(False, PlannerUsage(), error=str(exc))
         raise PlannerError(f"{task_id}: {exc}") from exc
 
+    if answer["warnings"]:
+        reviewer_fields["warnings"] = answer["warnings"]
     log(True, usage, answer["verdict"])
     return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
-                         categories=answer.get("categories", []), lesson=answer.get("lesson", ""),
-                         open_issues=open_issues.normalize(answer.get("open_issues", [])))
+                         categories=answer["categories"], lesson=answer["lesson"], open_issues=answer["open_issues"])
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
                  by: str = "planner", launch: ops.Launch | None = None) -> TaskRecord | ops.Submitted:
     try:
-        validate_review(asdict(review))
+        answer = asdict(review)
+        validate_review(answer)
     except ValueError as exc:
         raise PlannerError(f"{task_id}: {exc}", review.usage) from exc
     notes = review.notes if review.notes.strip() else None
     return ops.review(config, store, task_id, verdict=review.verdict,
                       comments=review.comments, notes=notes, by=by, launch=launch,
-                      categories=review.categories or None, lesson=review.lesson or None,
-                      open_issues=review.open_issues)
+                      categories=answer["categories"] or None, lesson=answer["lesson"] or None,
+                      open_issues=answer["open_issues"], max_review_rounds=config.limits.max_review_rounds)

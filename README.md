@@ -171,6 +171,14 @@ Automatic merges go only into the registered integration branch (`dev/demo` by d
 - `orch.yaml`: workers, model **profiles** (tasks name a profile, not a model), **routing** by tag with an escalation ladder, limits (parallelism, timeouts, token budget, recovery) and projects. Keep real project configs in a private planning repository and point to them with `--config` or `ORCH_CONFIG`.
 - Data: `~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}` — files are the database.
 
+### Task limits
+
+By default, each worker turn can run for 120 minutes. Set `limits.task_timeout_min` and `limits.token_budget_per_task` to positive integers to limit a task cycle, or leave either at `null` for no limit. Quota waits and time waiting for the project's test lock are excluded from the task timeout. Fix rounds and milestone budgets still apply.
+
+The audit flags changes above `projects.<name>.max_changed_files` (default 50). Use `files_hint` to point the worker to likely files. The review pack highlights changes outside those paths and files with changed line endings. Only headless reviews are subject to `limits.max_review_rounds`. People can always request another change with `orch review`.
+
+A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
+
 ## How this project is built
 
 orch is developed the way it works: Claude Code writes a specification for each change (see [`specs/`](specs/), with shared rules in [`specs/_conventions.md`](specs/_conventions.md)), Codex implements it, and Claude reviews the diff and runs the full test suite before each commit. The design document is [DESIGN.md](DESIGN.md) (Chinese).

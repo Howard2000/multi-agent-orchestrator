@@ -72,4 +72,4 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
 ## 边界
 
 - 编排器本身的问题（bug、配置）不要在目标项目里改，告诉用户。
-- 不要放宽 `forbidden_paths`、`max_changed_files` 等限制来让任务通过；遇到限制就拆任务或向用户说明。
+- 不要为了让任务通过而放宽 `forbidden_paths`。按能独立验证的成果拆分任务，文件数量不作为拆分依据。

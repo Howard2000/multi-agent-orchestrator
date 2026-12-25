@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from orch import cli, ops
+from orch import cli, ops, planner
 from orch.config import Config
 from orch.store import TaskRecord
 from orch.pipeline import build_report, drive_task, start_task
@@ -169,7 +169,8 @@ def test_invalid_review_classification_does_not_write(
     assert not (record.dir / "planner_notes.md").exists()
 
 
-def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     record = env.run()
     comments = env.root / "comments.md"
@@ -179,11 +180,17 @@ def test_review_limit_and_empty(pipeline_env: PipelineEnv, capsys: pytest.Captur
     record.update(review_rounds=env.config.limits.max_review_rounds)
     before = dict(record.meta)
     events = record.events.read()
-    comments.write_text("Fix it", encoding="utf-8")
-    assert invoke(env, "review", "T1", "--request-changes", str(comments)) == 2
-    assert "max_review_rounds" in capsys.readouterr().err
+    review = planner.PlannerReview("changes_requested", "Fix it", "", planner.PlannerUsage())
+    with pytest.raises(StoreError, match="max_review_rounds"):
+        planner.apply_review(env.config, env.store, record.id, review)
     assert env.store.load("T1").meta == before and record.events.read() == events
     assert not (record.dir / "reviews").exists()
+
+    monkeypatch.setattr(cli, "_launch_driver", lambda config, task: os.getpid())
+    comments.write_text("Fix it", encoding="utf-8")
+    assert invoke(env, "review", "T1", "--request-changes", str(comments)) == 0
+    assert env.store.load("T1").meta["review_rounds"] == 4
+    assert (record.dir / "reviews/r4.md").read_text(encoding="utf-8") == "Fix it"
 
 
 @pytest.mark.parametrize("state,pid,expected", [(State.FAILED, None, 3),

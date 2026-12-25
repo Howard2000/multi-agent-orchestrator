@@ -19,6 +19,7 @@ from orch import cli
 from orch.config import Config, ConfigError, load_config
 from orch.doctor import Check, DoctorReport
 from orch.tui import settings
+from orch.tui.view import overview
 from orch.tui.app import OrchApp
 from orch.tui.config_doc import ConfigDoc, commit, git_status
 
@@ -188,6 +189,48 @@ async def section(app: OrchApp, pilot: Pilot, title: str) -> None:
     if changed:
         await until(lambda: view.section == title and form.children and form.children[0] not in old)
     await pilot.pause()
+
+
+def test_task_limits_and_effort_settings(path: Path) -> None:
+    path.write_text(SOURCE.replace("limits:\n", "limits:\n  token_budget_per_task: 400000\n"), encoding="utf-8")
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path))
+        async with app.run_test(size=(120, 45)) as pilot:
+            await pilot.press("comma")
+            await section(app, pilot, "Limits")
+            budget = app.query_one("#field-token-budget-per-task", Input)
+            timeout = app.query_one("#field-task-timeout-min", Input)
+            assert budget.value == "400000" and timeout.value == ""
+            assert budget.placeholder == timeout.placeholder == "no limit"
+            budget.value = ""
+            timeout.value = "180"
+            await pilot.pause()
+            await section(app, pilot, "Profiles")
+            app.query_one("#settings-table", DataTable).move_cursor(row=0)
+            await switch(app, pilot, click(app, pilot, "#entry-edit"))
+            effort = app.screen.query_one("#field-effort", Input)
+            assert effort.suggester is not None
+            assert await effort.suggester.get_suggestion("xh") == "xhigh"
+            effort.value = "extra-high_2"
+            await switch(app, pilot, click(app, pilot, "#confirm"))
+            doc = app.query_one(settings.SettingsView).doc
+            assert not doc.validate(doc.render())
+            assert doc.get(("limits", "token_budget_per_task")) is None
+            assert doc.get(("limits", "task_timeout_min")) == 180
+            assert doc.get(("profiles", "default", "effort")) == "extra-high_2"
+
+    asyncio.run(exercise())
+
+
+def test_overview_task_budget(path: Path) -> None:
+    config = load_config(path)
+    task = {"id": "T1", "state": "awaiting_review"}
+    meta = {"project": "sample", "title": "Demo", "tokens_billable": 123}
+    detail = {"meta": meta, "events": [], "depends_on": []}
+    assert "123 / no limit this cycle" in overview(config, task, detail, [])
+    meta["token_budget_per_task"] = 400000
+    assert "123 / 400000 this cycle" in overview(config, task, detail, [])
 
 
 def test_settings_review_commit_and_scopes(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

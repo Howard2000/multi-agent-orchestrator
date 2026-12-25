@@ -110,11 +110,13 @@ def test_spec_schema(field: str, value: object) -> None:
 
 @pytest.mark.parametrize(("verdict", "comments", "notes", "error"), [
     ("merge", "", "", "verdict"),
+    (None, "", "Decision.", "verdict"),
+    ("pass", None, "Decision.", "comments"),
     ("pass", "", "", "notes"),
     ("changes_requested", " ", "", "comments"),
     ("changes_requested", "Fix it", None, "notes"),
 ])
-def test_review_schema(verdict: str, comments: str, notes: str | None, error: str) -> None:
+def test_review_schema(verdict: str | None, comments: str | None, notes: str | None, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         planner.validate_review({"verdict": verdict, "comments": comments, "notes": notes})
 
@@ -126,7 +128,6 @@ def test_review_schema_accepts_optional_classification(classification: dict) -> 
 
 
 @pytest.mark.parametrize(("verdict", "classification", "error"), [
-    ("changes_requested", {"categories": ["unknown"]}, "unknown rejection category"),
     ("changes_requested", {"categories": "tests"}, "categories must be a list of strings"),
     ("changes_requested", {"categories": [1]}, "categories must be a list of strings"),
     ("changes_requested", {"lesson": 1}, "lesson must be a string"),
@@ -138,13 +139,43 @@ def test_review_schema_rejects_invalid_classification(verdict: str, classificati
 
 
 @pytest.mark.parametrize(("verdict", "issues"), [
-    ("pass", None), ("pass", [{}]), ("pass", [{"for": "bad target", "text": "Check."}]),
+    ("pass", None),
     ("changes_requested", [{"text": "Fix this."}]),
 ])
 def test_review_schema_rejects_invalid_open_issues(verdict: str, issues: object) -> None:
     with pytest.raises(ValueError, match="open_issues"):
         planner.validate_review({"verdict": verdict, "comments": "Fix it.", "notes": "Decision.",
                                  "open_issues": issues})
+
+
+@pytest.mark.parametrize(("verdict", "metadata", "expected"), [
+    ("changes_requested", {"categories": ["tests", "unknown"], "lesson": "x" * 301}, ["category", "lesson"]),
+    ("changes_requested", {"lesson": "one\ntwo"}, ["categories", "lesson"]),
+    ("pass", {"open_issues": [{}, {"for": "bad target", "text": "bad"}, {"text": "x" * 2001},
+                              *[{"text": str(i)} for i in range(21)]]},
+     ["open_issues[0]", "open_issues[1]", "open_issues[2]", "surplus"]),
+])
+def test_review_metadata_warnings_preserve_verdict(planner_env: PipelineEnv, verdict: str,
+                                                   metadata: dict, expected: list[str]) -> None:
+    env = planner_env
+    record = env.run()
+    answer = {"verdict": verdict, "comments": "Fix it.", "notes": "Decision.", **metadata}
+    with patch.object(planner, "extract_answer", return_value=answer) as extract:
+        review = planner.review_task(env.config, env.store, record.id)
+    assert extract.call_count == 1 and len(history(env)) == 1
+    event, = record.events.read({"planner"})
+    assert event["ok"] and event["verdict"] == review.verdict == verdict
+    assert len(event["warnings"]) == len(expected)
+    for warning, field in zip(event["warnings"], expected):
+        assert field in warning
+    planner.apply_review(env.config, env.store, record.id, review)
+    applied, = record.events.read({"review"})
+    assert applied["verdict"] == verdict
+    if verdict == "pass":
+        assert applied["open_issues"] == [{"for": None, "text": str(i)} for i in range(20)]
+    else:
+        assert applied["categories"] == (["tests", "other"] if "categories" in metadata else ["other"])
+        assert "lesson" not in applied and not review.lesson
 
 
 def test_open_issues_from_headless_review_to_draft(planner_env: PipelineEnv) -> None:

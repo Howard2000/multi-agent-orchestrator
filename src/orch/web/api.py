@@ -99,7 +99,8 @@ def list_tasks(config: Config, store: TaskStore) -> list[dict[str, Any]]:
             alerts.append(f"failed:{failed.get('reason', 'unknown')}")
         if any(event.get("type") == "audit" and event.get("violations") for event in events):
             alerts.append("audit")
-        if meta.get("tokens_billable", 0) > config.limits.token_budget_per_task:
+        budget = meta.get("token_budget_per_task", config.limits.token_budget_per_task)
+        if budget is not None and meta.get("tokens_billable", 0) > budget:
             alerts.append("budget")
         if record.state not in TERMINAL and not alive and not waiting and not record.state.value.startswith("awaiting_"):
             alerts.append("stalled")

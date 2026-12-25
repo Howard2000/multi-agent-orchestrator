@@ -10,9 +10,9 @@ from orch.taskspec import TaskSpec
 
 
 @pytest.mark.parametrize("value", [
-    None, {}, "note", (), [{"text": "note"}] * 11, [None], ["note"], [{}],
+    None, {}, "note", (), [{"text": "note"}] * 21, [None], ["note"], [{}],
     [{"for": None}], [{"text": "note", "extra": 1}], [{"text": None}], [{"text": 42}],
-    [{"text": ""}], [{"text": " \n\t"}], [{"text": "x" * 501}],
+    [{"text": ""}], [{"text": " \n\t"}], [{"text": "x" * 2001}],
     *[[{"text": "note", "for": target}] for target in (42, [1], "", " A", "A ", ".A", "_A", "-A", "A/B", "é")],
 ])
 def test_invalid_issues(value: object) -> None:
@@ -24,8 +24,18 @@ def test_normalize_limits_and_defaults() -> None:
     assert normalize([]) == []
     assert normalize([UserDict({"text": "  café\n inside \t"}), {"for": None, "text": "ok"}]) == [
         {"for": None, "text": "café\n inside"}, {"for": None, "text": "ok"}]
-    assert normalize([{"for": "1-a.b_c", "text": " " + "é" * 500 + " "}] * 10) == [
-        {"for": "1-a.b_c", "text": "é" * 500}] * 10
+    assert normalize([{"for": "1-a.b_c", "text": " " + "é" * 2000 + " "}] * 20) == [
+        {"for": "1-a.b_c", "text": "é" * 2000}] * 20
+
+
+def test_lenient_issues_keep_first_twenty_valid_entries() -> None:
+    warnings: list[str] = []
+    notes = [{"text": str(index)} for index in range(21)]
+    issues = normalize([None, *notes[:3], {"text": "x" * 2001}, *notes[3:]], warnings=warnings)
+    assert issues == [{"for": None, "text": str(index)} for index in range(20)]
+    assert len(warnings) == 3
+    assert "open_issues[0]" in warnings[0] and "open_issues[4]" in warnings[1]
+    assert "surplus" in warnings[2]
 
 
 def source(store: TaskStore, name: str, *, project: str = "demo") -> TaskRecord:
@@ -74,7 +84,7 @@ def test_creation_order_and_corrupt_sources(tmp_path: Path) -> None:
 
 
 def test_snapshot_preserves_more_than_one_reviews_limit() -> None:
-    issues = [CarriedIssue(f"A{n}", "C", "Check parser.") for n in range(11)]
+    issues = [CarriedIssue(f"A{n}", "C", "Check parser.") for n in range(21)]
     items = [issue.as_event() for issue in issues]
     assert from_pack([{"type": "pack", "role": "worker", "carried": [
         {"from": "bad\nsource", "text": "skip"}, {"from": "A", "text": []}, *items]}]) == issues

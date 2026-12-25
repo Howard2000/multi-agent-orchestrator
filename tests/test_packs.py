@@ -37,6 +37,37 @@ def review(pipeline_env: PipelineEnv, tmp_path: Path, monkeypatch: pytest.Monkey
     return config, record, wt
 
 
+def test_files_hint_evidence(review: Review) -> None:
+    config, record, wt = review
+    paths = ["first.txt", "src/sub/demo.py", "tests/unit/demo.py", "src-extra/demo.py"]
+    for name in paths:
+        path = wt.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"changed\n")
+    assert "Outside the files hint" not in review_pack(config, record, wt).text
+    task = record.dir / "task.md"
+    text = task.read_text(encoding="utf-8")
+    task.write_text(text.replace("title: Example", "title: Example\nfiles_hint: [first.txt, src, 'tests/**/*.py']"),
+                    encoding="utf-8")
+    config.planner = replace(config.planner, max_diff_kb=0)
+    evidence = review_pack(config, record, wt).text.split("## Evidence")[1].split("## Diff")[0]
+    assert "Outside the files hint" in evidence and "Does the task need" in evidence
+    assert "- src-extra/demo.py" in evidence
+    assert all(name not in evidence for name in paths[:-1])
+
+
+def test_raw_line_endings_in_evidence(review: Review) -> None:
+    config, record, wt = review
+    (wt.path / "first.txt").write_bytes(b"original\r\n")
+    (wt.path / "delete.txt").write_bytes(b"different\n")
+    (wt.path / "new.txt").write_bytes(b"added\r\n")
+    pack = review_pack(config, record, wt)
+    evidence, patch = pack.text.split("## Evidence")[1].split("## Diff")
+    assert "Line endings changed" in evidence and "- first.txt" in evidence
+    assert "delete.txt" not in evidence and "new.txt" not in evidence
+    assert "-original\n+original\n" in patch and "\r\n" not in patch
+
+
 def test_flaky_and_unrequested_evidence(review: Review) -> None:
     config, record, wt = review
     config.project("demo").checks = [CheckSpec("lint", "lint"), CheckSpec("unit", "unit", run="requested"),

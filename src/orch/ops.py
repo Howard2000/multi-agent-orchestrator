@@ -280,7 +280,8 @@ def fail_review(config: Config, store: TaskStore, task_id: str, paths: list[str]
 def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
            comments: str | None = None, notes: str | None = None, by: str,
            launch: Launch | None = None, categories: list[str] | None = None,
-           lesson: str | None = None, open_issues: list[dict[str, str | None]] | None = None) -> TaskRecord | Submitted:
+           lesson: str | None = None, open_issues: list[dict[str, str | None]] | None = None,
+           max_review_rounds: int | None = None) -> TaskRecord | Submitted:
     """Record a review and optionally schedule a requested revision immediately."""
     if verdict != "changes_requested" and (categories is not None or lesson is not None):
         raise StoreError(f"{task_id}: categories and lesson require changes_requested")
@@ -339,8 +340,8 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
             return record
 
         cycle = record.meta.get("review_rounds", 0) + 1
-        if cycle > config.limits.max_review_rounds:
-            raise StoreError(f"{record.id}: max_review_rounds ({config.limits.max_review_rounds}) would be exceeded")
+        if max_review_rounds is not None and cycle > max_review_rounds:
+            raise StoreError(f"{record.id}: max_review_rounds ({max_review_rounds}) would be exceeded")
         if comments is None or not comments.strip():
             raise StoreError(f"{record.id}: review comments must be non-empty")
         destination = record.dir / "reviews" / f"r{cycle}.md"

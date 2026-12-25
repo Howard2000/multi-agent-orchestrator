@@ -274,6 +274,8 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
     base = meta.get("base_branch") or (f"{project.base_branch} (project default)" if project else "—")
     total = meta.get("tokens_billable", 0)
     budget = meta.get("token_budget_per_task", config.limits.token_budget_per_task)
+    if budget is None:
+        budget = "no limit"
     reviews = [e for e in events if e["type"] == "review"]
     verdict = reviews[-1].get("verdict", "—") if reviews else "—"
     states = {row["id"]: row["state"] for row in tasks}

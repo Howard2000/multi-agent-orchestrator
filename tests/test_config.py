@@ -172,6 +172,9 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.ab_set == []
     assert config.limits == Limits()
     assert config.limits.auto_recover_driver == 1
+    assert config.limits.turn_timeout_min == 120
+    assert config.limits.task_timeout_min is None
+    assert config.limits.token_budget_per_task is None
     assert config.limits.unavailable_retries == 2
     assert config.limits.unavailable_backoff_s == [60, 300]
     assert config.limits.quota_default_wait_min == 30
@@ -184,6 +187,23 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.workers == {"codex": config.codex}
     assert config.codex.name == "codex" and config.profile("default").worker == "codex"
     assert config.codex.env == {}
+
+
+def test_optional_task_limits_and_explicit_old_values(project_data: dict, tmp_path: Path) -> None:
+    path = tmp_path / "orch.yaml"
+    project_data["limits"] = {"task_timeout_min": None, "token_budget_per_task": None}
+    assert parse_config(project_data, path).limits == Limits()
+    project_data["limits"].update(turn_timeout_min=30, task_timeout_min=180, token_budget_per_task=400000)
+    project_data["projects"]["demo"]["max_changed_files"] = 15
+    config = parse_config(project_data, path)
+    assert config.limits == Limits(turn_timeout_min=30, task_timeout_min=180, token_budget_per_task=400000)
+    assert config.project("demo").max_changed_files == 15
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "extreme", "v2_fast-high", "a"])
+def test_profile_effort(data: dict, tmp_path: Path, effort: str) -> None:
+    data["profiles"]["default"]["effort"] = effort
+    assert parse_config(data, tmp_path / "orch.yaml").profile("default").effort == effort
 
 
 def test_reviewer_role(data: dict, tmp_path: Path) -> None:
@@ -588,7 +608,7 @@ def test_project_defaults_and_paths(project_data: dict, tmp_path: Path) -> None:
     assert p.repo == tmp_path / "repo"
     assert p.worktree_root == tmp_path / "wt"
     assert p.standing_rules == source.parent / "rules/demo.md"
-    assert (p.isolation, p.sandbox, p.max_changed_files) == ("worktree", "workspace-write", 15)
+    assert (p.isolation, p.sandbox, p.max_changed_files) == ("worktree", "workspace-write", 50)
     assert p.build is None and p.tests == [] and p.forbidden_paths == []
     assert p.worker_temp == "worktree"
     project_data["projects"]["demo"].update(
@@ -622,7 +642,9 @@ def test_invalid_branch_template(project_data: dict, tmp_path: Path, template: s
 @pytest.mark.parametrize(("field", "value"), [
     ("version", 2), ("version", True), ("version", "1"), ("version", None),
     ("typo", {}), ("codex", {}), ("profiles", {}),
-    ("profiles.default.effort", "extreme"),
+    *[("profiles.default.effort", value) for value in
+      ("high -c x=y", "high\n", "High", "-high", "_high", "2high", "high.foo", "é", "", 2)],
+    ("limits.turn_timeout_min", None),
     ("projects.demo.sandbox", "unsafe"), ("projects.demo.isolation", "copy"),
     ("projects.demo.merge_method", "fast"), ("projects.demo.delete_branch_after_merge", "yes"),
     ("projects.demo.integration_prefix", ""), ("projects.demo.integration_prefix", "dev"),
@@ -652,7 +674,7 @@ def test_validation(project_data: dict, tmp_path: Path, field: str, value: Any) 
 
 
 @pytest.mark.parametrize("field", [
-    field for field, default in vars(Limits()).items() if type(default) is int
+    field for field, default in vars(Limits()).items() if type(default) is int or default is None
 ])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "2"])
 def test_positive_integer_limits(data: dict, tmp_path: Path, field: str, value: Any) -> None:
