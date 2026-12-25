@@ -82,11 +82,11 @@ limits:
 #   env: {}
 
 # autopilot:
-#   max_tasks: 20
+#   max_tasks: null  # No submission cap within the milestone.
 #   worker_token_budget: 3000000
 #   planner_token_budget: 2000000
 #   planner_cost_budget_usd: null  # Optional cost limit.
-#   max_failures: 1  # Stop at the first failed task.
+#   max_failures: 3  # Stop after three parked tasks, excluding abandoned ones. null disables the cap.
 #   poll_interval_s: 10
 #   auto_restart: 1  # Server attempts after process death. A merge or manual resume resets the count. 0 disables.
 

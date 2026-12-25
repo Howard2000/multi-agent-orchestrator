@@ -171,11 +171,11 @@ class RolesConfig:
 
 @dataclass
 class AutopilotConfig:
-    max_tasks: int = 20
+    max_tasks: int | None = None
     worker_token_budget: int = 3_000_000
     planner_token_budget: int = 2_000_000
     planner_cost_budget_usd: float | None = None
-    max_failures: int = 1
+    max_failures: int | None = 3
     poll_interval_s: int = 10
     auto_restart: int = 1
 
@@ -598,11 +598,15 @@ def parse_config(data: dict, source: Path) -> Config:
     if cost is not None and (type(cost) not in (int, float) or cost <= 0
                              or (isinstance(cost, float) and not math.isfinite(cost))):
         auto.fail("planner_cost_budget_usd", "must be a positive number or null")
-    autopilot = AutopilotConfig(planner_cost_budget_usd=cost, **{
-        key: auto.integer(key, default, allow_zero=key == "auto_restart")
-        for key, default in vars(auto_defaults).items()
-        if key != "planner_cost_budget_usd"
-    })
+    auto_values: dict[str, Any] = {"planner_cost_budget_usd": cost}
+    for key, default in vars(auto_defaults).items():
+        if key == "planner_cost_budget_usd":
+            continue
+        if key in {"max_tasks", "max_failures"} and auto.data.get(key, default) is None:
+            auto_values[key] = None
+        else:
+            auto_values[key] = auto.integer(key, default, allow_zero=key == "auto_restart")
+    autopilot = AutopilotConfig(**auto_values)
     planner_reader = root.section("planner")
     defaults = PlannerConfig()
     planner_reader.reject_unknown(set(vars(defaults)))

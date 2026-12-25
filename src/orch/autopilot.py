@@ -32,6 +32,7 @@ from orch.workers import _version, get_worker
 
 
 _Answer = TypeVar("_Answer")
+_MERGE_FAILURES = {"integration_conflict", "integration_verify_failed"}
 
 
 class AutopilotError(Exception):
@@ -90,6 +91,8 @@ class RunState:
     restarts: int = 0
     pending_action: str | None = None
     pending_planner: dict[str, Any] = field(default_factory=dict)
+    parked: dict[str, str] = field(default_factory=dict)
+    parked_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _project_dir(config: Config, project: str) -> Path:
@@ -172,7 +175,7 @@ def list_runs(config: Config, project: str | None = None, *,
                 data["events"] = EventLog(path.with_name("events.jsonl"), data["milestone"]).tail(20)
             except OSError:
                 data["events"] = []
-        if explain_stops and (data["dead"] or data["status"] == "stopped"):
+        if explain_stops and (data["dead"] or data["status"] == "stopped" or data.get("parked")):
             data["explanation"] = asdict(explain(data, TaskStore(config.server.data_dir)))
         runs.append(data)
     return runs
@@ -224,8 +227,7 @@ def _milestone_plan(config: Config, project: str, milestone: str) -> tuple[str, 
     goal = next((m for m in plan.milestones if m.id == milestone), None)
     if plan.project != project or goal is None:
         raise AutopilotError(f"{path}: unknown milestone {milestone!r} for {project}")
-    items = sorted((i for i in plan.items if i.milestone == milestone),
-                   key=lambda i: (i.start or date.max, i.id))
+    items = [i for i in plan.items if i.milestone == milestone]
     return goal.title, items
 
 
@@ -335,6 +337,9 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
         state.stop_reason = None
         if mode != "restart":
             state.restarts = 0
+            state.parked.clear()
+            state.failed_ids.clear()
+            state.counters["failures"] = 0
     else:
         now = _now()
         state = RunState(project, milestone, branch, "running", os.getpid(), None, now, now, None, None,
@@ -433,13 +438,18 @@ def _latest(record: TaskRecord, kind: str) -> dict:
     return events[-1] if events else {}
 
 
-def _check_review_state(record: TaskRecord) -> None:
-    entry: dict[str, Any] = next((e for e in reversed(record.events.read({"state"}))
-                                 if e.get("to") == State.AWAITING_REVIEW.value), {})
-    if entry.get("reason") == "audit_violation":
-        raise _Stop(f"audit_violation:{record.id}")
-    if entry.get("over_budget") is True:
-        raise _Stop(f"task_over_budget:{record.id}")
+def _review_state(record: TaskRecord) -> dict[str, Any]:
+    return next((e for e in reversed(record.events.read({"state"}))
+                 if e.get("to") == State.AWAITING_REVIEW.value), {})
+
+
+def _rollback_failed(record: TaskRecord, failure: str) -> bool:
+    entry = _latest(record, "state")
+    if "rollback_failed" in entry:
+        return bool(entry["rollback_failed"])
+    # A pre-upgrade merge only recorded rollback failure in the error message.
+    error = _latest(record, "error")
+    return error.get("reason") == failure and "could not roll back" in error.get("message", "")
 
 
 def _publish(path: Path, text: str) -> None:
@@ -482,7 +492,7 @@ class _Loop:
     def event(self, step: str, **fields: Any) -> None:
         task_id = self.state.current_task
         task_stop = (step == "stopped" and fields["reason"].partition(":")[0]
-                     not in {"budget", "stop_requested", "interrupted", "baseline_failed"})
+                     not in {"budget", "stop_requested", "interrupted", "baseline_failed", "parked", "max_failures"})
         mirror = task_id and (task_stop or step in {
             "spec_written", "submitted", "reviewed", "merged", "merge_failed", "task_failed",
         })
@@ -507,10 +517,19 @@ class _Loop:
     def recover_events(self) -> None:
         # Replay the run log if a crash separated the two appends. A spec can
         # also spend several steps in this queue before submit creates its record.
+        logged: set[str] = set()
         for event in self.events.read({"autopilot"}):
+            if event.get("step") in {"started", "resumed"}:
+                logged.clear()
+            elif event.get("step") == "parked":
+                logged.add(event["task_id"])
             if "event_id" in event:
                 payload = {k: v for k, v in event.items() if k not in {"ts", "task", "type"}}
                 self.pending_events.setdefault(event["task_id"], []).append(payload)
+        # Parking saves the skip list before appending its run-only event.
+        for task_id, reason in self.state.parked.items():
+            if task_id not in logged:
+                self.events.append("autopilot", step="parked", task_id=task_id, reason=reason)
         for task_id in list(self.pending_events):
             self.mirror_events(task_id, replay=True)
 
@@ -612,6 +631,29 @@ class _Loop:
                 state.unavailable_attempts = 0
                 return answer
 
+    def park(self, task_id: str, reason: str, *, failed: bool = False) -> None:
+        state = self.state
+        if failed:
+            state.failed_ids[task_id] = reason
+        if not failed and reason == "review_rounds" and state.pending_planner:
+            # Another task can now use pending_planner. Preserve this decision
+            # for the same review cycle if the person raises the limit.
+            state.parked_reviews[task_id] = state.pending_planner
+        state.pending_planner = {}
+        state.pending_action = None
+        state.waiting_state = None
+        state.waiting = None
+        state.unavailable_attempts = 0
+        state.current_task = None
+        state.parked[task_id] = reason
+        state.counters["failures"] = len(self.failures())
+        self.save()
+        self.events.append("autopilot", step="parked", task_id=task_id, reason=reason)
+
+    def failures(self) -> list[str]:
+        return [task for task, reason in self.state.parked.items()
+                if reason != "abandoned" or task in self.state.failed_ids]
+
     def select(self) -> PlanItem | None:
         state = self.state
         self.goal, items = _milestone_plan(self.config, state.project, state.milestone)
@@ -635,32 +677,62 @@ class _Loop:
                     if not commit or not ops._ancestor(repo, commit, f"refs/heads/{state.branch}"):
                         continue
                 merged.add(task_id)
+        # A person may have resolved and merged a parked task during other work.
+        for task_id in merged:
+            state.parked.pop(task_id, None)
+            state.failed_ids.pop(task_id, None)
+            state.parked_reviews.pop(task_id, None)
+        failures = self.failures()
+        state.counters["failures"] = len(failures)
+        limit = state.budgets["max_failures"]
+        if limit is not None and len(failures) >= limit:
+            raise _Stop("max_failures:" + ",".join(failures))
         self.remaining = ids - merged
+        if not self.remaining:
+            state.parked.clear()
+            state.failed_ids.clear()
+            state.counters["failures"] = 0
+            return None
+        # Keep the summary in plan order, independent of the scheduling sort.
+        parked = [item.id for item in items if item.id in state.parked]
+        excluded = set(parked)
+        if parked:
+            children: dict[str, list[str]] = {}
+            for item in items:
+                for dep in item.depends_on:
+                    children.setdefault(dep, []).append(item.id)
+            queue = parked.copy()
+            while queue:
+                for child in children.get(queue.pop(), []):
+                    if child not in excluded:
+                        excluded.add(child)
+                        queue.append(child)
+        external: list[str] = []
         blocked: list[str] = []
-        skipped = []
-        for item in items:
-            if item.id in merged:
-                continue
-            existing = records.get(item.id)
-            if item.id in state.failed_ids and existing and existing.state == State.FAILED:
-                max_failures = state.budgets["max_failures"]
-                if max_failures is not None and state.counters["failures"] >= max_failures:
-                    state.current_task = item.id
-                    raise _Stop(f"task_failed:{item.id}:{state.failed_ids[item.id]}")
-                skipped.append(item.id)
+        ready: list[PlanItem] = []
+        for item in sorted(items, key=lambda i: (i.start or date.max, i.id)):
+            if item.id in merged or item.id in excluded:
                 continue
             missing = [d for d in item.depends_on if d not in merged]
-            external = [d for d in missing if d not in ids]
-            if external:
-                state.current_task = item.id
-                self.block(external, message=f"not in {state.branch}")
             if not missing:
-                return item
-            blocked.extend(missing)
-        if skipped:
-            task_id = skipped[-1]
-            state.current_task = task_id
-            raise _Stop(f"task_failed:{task_id}:{state.failed_ids[task_id]}")
+                ready.append(item)
+            elif all(d not in ids for d in missing):
+                external.extend(missing)
+            else:
+                blocked.extend(missing)
+        if ready:
+            # A person may have reopened a task while the run was stopped.
+            # Let its driver finish before submitting more work.
+            for item in ready:
+                candidate = records.get(item.id)
+                if candidate and candidate.state in RUNNING_STATES | WAITING_STATES:
+                    return item
+            return next((i for i in ready if i.id == state.current_task), ready[0])
+        state.current_task = None
+        if external:
+            self.block(external, message=f"not in {state.branch}")
+        if parked:
+            raise _Stop("parked:" + ",".join(parked))
         if blocked:
             self.block(blocked)
         return None
@@ -694,11 +766,13 @@ class _Loop:
                            for e in record.events.read({"human"}))
             else:
                 if record.state == State.FAILED:
-                    failure = _latest(record, "state").get("reason")
-                    if failure in {"integration_conflict", "integration_verify_failed"}:
-                        state.pending_action = None
-                        self.event("merge_failed", reason=failure, recovered=True)
-                        raise _Stop(f"{failure}:{task_id}")
+                    entry = _latest(record, "state")
+                    if entry.get("to") != State.FAILED.value:
+                        raise integration.IntegrationError(f"{task_id}: cannot confirm merge rollback")
+                    failure = entry.get("reason")
+                    if failure in _MERGE_FAILURES:
+                        self.merge_failed(record, failure, recovered=True)
+                        return
                 done = (record.state == State.MERGED and record.meta.get("base_branch") == state.branch
                         and (record.meta.get("integration_branch") == state.branch
                              or _latest(record, "merge").get("by") == "autopilot"))
@@ -749,8 +823,14 @@ class _Loop:
         # Tie a saved decision to its review cycle so a restart cannot replay it
         # against a subsequent revision of the task.
         cycle = [record.id, record.round, record.meta.get("review_rounds", 0)]
-        pending = self.state.pending_planner
+        saved = self.state.parked_reviews.get(record.id)
+        if (saved and saved.get("cycle") == cycle
+                and record.meta.get("review_rounds", 0) >= self.config.limits.max_review_rounds):
+            self.park(record.id, "review_rounds")
+            return
+        pending = self.state.parked_reviews.pop(record.id, self.state.pending_planner)
         if pending.get("cycle") == cycle:
+            self.state.pending_planner = pending
             review = planner.PlannerReview(**pending["review"], usage=planner.PlannerUsage(**pending["usage"]))
         else:
             review = self.planner_call(lambda: self.planner.review_task(
@@ -770,16 +850,29 @@ class _Loop:
             }
             self.account(review.usage)
         self.checkpoint(spending=review.verdict == "changes_requested")
-        _check_review_state(record)
+        entry = _review_state(record)
+        if entry.get("reason") == "audit_violation":
+            self.park(record.id, "audit_violation")
+            return
         try:
             self.planner.apply_review(self.config, self.store, record.id, review, launch=self.launch)
         except StoreError as exc:
             if "max_review_rounds" in str(exc):
-                raise _Stop(f"review_rounds:{record.id}") from exc
+                self.park(record.id, "review_rounds")
+                return
             raise
         self.state.pending_planner.clear()
         self.save()
-        self.event("reviewed", verdict=review.verdict)
+        self.event("reviewed", verdict=review.verdict, over_budget=entry.get("over_budget") is True)
+
+    def merge_failed(self, record: TaskRecord, failure: str | None, *, recovered: bool = False) -> None:
+        self.event("merge_failed", reason=failure, recovered=recovered)
+        if failure is None or failure not in _MERGE_FAILURES:
+            raise integration.IntegrationError(f"{record.id}: unexpected merge failure {failure}")
+        if _rollback_failed(record, failure):
+            self.state.pending_action = None
+            raise _Stop(f"{failure}:{record.id}")
+        self.park(record.id, failure, failed=True)
 
     def merge(self, record: TaskRecord) -> None:
         state = self.state
@@ -787,28 +880,40 @@ class _Loop:
             raise integration.IntegrationError(f"{record.id}: expected a passing review on {state.branch}")
         state.pending_action = "merged"
         self.save()
-        result = self.integration.merge_task(self.config, self.store, record.id, by="autopilot",
-                                             reuse=bool(self.remaining - {record.id}))
+        try:
+            result = self.integration.merge_task(self.config, self.store, record.id, by="autopilot",
+                                                 reuse=bool(self.remaining - {record.id}))
+        except ops.OpsError:
+            # Approval can discover a changed dependency before touching the
+            # integration branch. Other operational errors still stop the run.
+            current = self.store.load(record.id)
+            if current.state != State.FAILED or _latest(current, "state").get("reason") != "dependency_change":
+                raise
+            self.park(record.id, "dependency_change", failed=True)
+            return
         if not result.ok:
-            state.pending_action = None
-            self.event("merge_failed", reason=result.failure)
-            raise _Stop(f"{result.failure}:{record.id}")
+            self.merge_failed(record, result.failure)
+            return
         self.finish_action("merged", record.id, branch=state.branch, commit=result.merge_commit)
 
     def step(self, item: PlanItem) -> None:
         state = self.state
         if state.current_task != item.id:
             state.waiting_state = None
+            state.waiting = None
+            state.unavailable_attempts = 0
         state.current_task = item.id
         self.save()
         if not self.store.exists(item.id):
             self.submit(item)
             return
         record = self.store.load(item.id)
-        if record.state != State.FAILED:
-            state.failed_ids.pop(item.id, None)
+        if record.state != State.AWAITING_REVIEW:
+            state.parked_reviews.pop(item.id, None)
         if record.state == State.AWAITING_REVIEW:
-            _check_review_state(record)
+            if _review_state(record).get("reason") == "audit_violation":
+                self.park(item.id, "audit_violation")
+                return
             if not driver_alive(record):
                 state.waiting_state = None
                 self.review(record)
@@ -816,16 +921,12 @@ class _Loop:
         if record.state == State.AWAITING_HUMAN:
             self.merge(record)
         elif record.state == State.FAILED:
-            reason = _latest(record, "state").get("reason", "unknown")
-            state.failed_ids[item.id] = reason
-            state.counters["failures"] += 1
-            self.event("task_failed", reason=reason)
-            max_failures = state.budgets["max_failures"]
-            if max_failures is not None and state.counters["failures"] >= max_failures:
-                raise _Stop(f"task_failed:{item.id}:{reason}")
-            self.save()
+            failure = _latest(record, "state").get("reason") or "unknown"
+            if failure in _MERGE_FAILURES and _rollback_failed(record, failure):
+                raise _Stop(f"{failure}:{record.id}")
+            self.park(item.id, failure, failed=True)
         elif record.state == State.ABANDONED:
-            raise _Stop(f"abandoned:{item.id}")
+            self.park(item.id, "abandoned")
         elif record.state not in {State.APPROVED, State.MERGED}:
             if state.waiting_state != record.state.value:
                 self.event("waiting", state=record.state.value)
@@ -887,6 +988,7 @@ class _Loop:
             watcher.join()
             if reason == "completed":
                 state.pending_planner.clear()
+                state.parked_reviews.clear()
                 state.waiting_state = None
                 state.waiting = None
             if state.waiting is None:

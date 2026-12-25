@@ -130,6 +130,10 @@ Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如�
 
 Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 Claude Code 补写缺失的任务说明，默认也由 Claude Code 审查改动。审查通过后，Autopilot 会把任务合入该里程碑的集成分支并验证。
 
+遇到需要人工处理的任务时，Autopilot 会将它搁置，继续处理其他独立任务。依赖它的任务会等到它合入后再启动。运行 `orch autopilot status` 可查看搁置原因和建议命令。处理完问题后，等运行停止，再用 `orch autopilot resume cpp-app --goal demo` 恢复。手动恢复会重新检查每个任务，自动重启则保留搁置列表。
+
+新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。整次运行的预算仍然有效，恢复时沿用原值。
+
 将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
 
 规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。

@@ -1245,6 +1245,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     directory = config.server.data_dir / "autopilot/demo/m1"
     directory.mkdir(parents=True)
     run = dict(project="demo", milestone="M1", branch=entry.branch, status="stopped", current_task="T1",
+               parked={"A": "audit_violation", "B": "dependency_change"},
                stop_reason="budget:worker_token_budget", usage={"worker_tokens": 1_200_000},
                budgets={"worker_token_budget": 3_000_000}, counters={"tasks_merged": 0})
     path = directory / "state.json"
@@ -1287,6 +1288,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await until(lambda: app.screen is not app.main_screen)
             preview.assert_called_once()
             assert preview.call_args.args[2:] == ("demo", entry.branch)
+            preview_text = " ".join(str(widget.content) for widget in app.screen.query(Static))
+            assert "Parked: A (audit_violation)" in preview_text and "Parked: B (dependency_change)" in preview_text
             await pilot.pause()
             button = app.screen.query_one("#confirm", Button)
             app.screen.query_one(Input).value = "m1"
@@ -1339,7 +1342,11 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.press("up")
             await pilot.pause()
             assert str(bar.content) == "s Stop"
-            assert "autopilot.worker_token_budget" not in str(app.query_one("#run-detail", Static).content)
+            detail = str(app.query_one("#run-detail", Static).content)
+            assert "autopilot.worker_token_budget" not in detail
+            assert "Parked: A (audit_violation)" in detail and "Parked: B (dependency_change)" in detail
+            assert "orch review A --pass" in detail and "orch approve B --dependencies" in detail
+            assert "orch autopilot resume demo --goal M1" in detail
             assert f"Warning: {settings.plan_path}" in str(app.query_one("#run-detail", Static).content)
             stop = Mock(return_value=directory)
             monkeypatch.setattr(autopilot, "stop", stop)

@@ -914,12 +914,26 @@ def test_exclusive_tests_config(project_data: dict, tmp_path: Path) -> None:
         parse_config(project_data, tmp_path / "orch.yaml")
 
 
+def test_config_doc_can_disable_failure_limit(tmp_path: Path) -> None:
+    pytest.importorskip("ruamel.yaml")
+    from orch.config_doc import ConfigDoc
+
+    path = tmp_path / "orch.yaml"
+    doc = ConfigDoc(path, b"version: 1\n")
+    doc.set(("autopilot", "max_failures"), None)
+    saved = ConfigDoc(path, doc.render().encode("utf-8"))
+    assert saved.get(("autopilot", "max_failures"), 3) is None
+
+
 def test_autopilot_settings(data: dict, tmp_path: Path) -> None:
     path = tmp_path / "orch.yaml"
     defaults = parse_config(data, path).autopilot
-    assert vars(defaults) == dict(max_tasks=20, worker_token_budget=3_000_000,
+    assert vars(defaults) == dict(max_tasks=None, worker_token_budget=3_000_000,
                                  planner_token_budget=2_000_000, planner_cost_budget_usd=None,
-                                 max_failures=1, poll_interval_s=10, auto_restart=1)
+                                 max_failures=3, poll_interval_s=10, auto_restart=1)
+    data["autopilot"] = dict(max_tasks=None, max_failures=None)
+    unlimited = parse_config(data, path).autopilot
+    assert unlimited.max_tasks is unlimited.max_failures is None
     data["autopilot"] = dict(max_tasks=2, worker_token_budget=500, planner_token_budget=200,
                              planner_cost_budget_usd=1.25, max_failures=2, poll_interval_s=1, auto_restart=0)
     assert vars(parse_config(data, path).autopilot) == data["autopilot"]

@@ -1,9 +1,9 @@
-"""Read-only diagnosis of a stopped milestone from its run and task history."""
+"""Read-only diagnosis of run stops and parked tasks from their histories."""
 
 from __future__ import annotations
 
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import shlex
 from typing import TYPE_CHECKING, Any
@@ -23,10 +23,15 @@ class Command:
 
 
 @dataclass(frozen=True)
-class Explanation:
+class TaskExplanation:
     summary: str
     log: str | None
     commands: list[Command]
+
+
+@dataclass(frozen=True)
+class Explanation(TaskExplanation):
+    parked: dict[str, TaskExplanation] = field(default_factory=dict)
 
 
 def _latest(events: list[dict], **fields: object) -> dict:
@@ -67,6 +72,18 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
     events = data.get("events")
     if events is None:
         events = _read(history)
+    result = _diagnose(data, store, history, events)
+    for task_id, reason in data.get("parked", {}).items():
+        kind = "task_failed"
+        if reason in {"audit_violation", "review_rounds", "abandoned"} and task_id not in data.get("failed_ids", {}):
+            kind = reason
+        result.parked[task_id] = _explain_task(store, project, events, str(history.path), task_id, kind, reason)
+    return result
+
+
+def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events: list[dict]) -> Explanation:
+    project, goal = data["project"], data["milestone"]
+    directory = history.path.parent
     stopped = _latest(events, step="stopped")
     reason = data.get("stop_reason") or stopped.get("reason") or "unknown"
     kind, _, argument = reason.partition(":")
@@ -101,6 +118,14 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
             recovery += f" Last restart failed ({_detail(events[-1].get('message', ''))})."
             log = str(history.path)
         return Explanation(f"The Autopilot process exited unexpectedly{last}. {recovery}", log, commands)
+    if data.get("status") in {"running", "stopping"} and data.get("parked"):
+        return Explanation("Parked tasks need attention. Resume after the run stops to reconsider them.", log, [resume])
+    if kind == "parked":
+        return Explanation(f"Only parked tasks ({argument}) and their dependents remain. "
+                           "Resolve the parked tasks before resuming.", log, [resume])
+    if kind == "max_failures":
+        return Explanation(f"Autopilot reached autopilot.max_failures ({argument}). "
+                           "Check for a common cause before resuming.", log, [resume])
     if kind == "completed":
         return Explanation(f"Autopilot finished {goal}. Review the integration branch before acceptance.", log, [show])
     if kind in {"stop_requested", "interrupted"}:
@@ -116,9 +141,12 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
         counts = data.get("counters" if argument == "max_tasks" else "usage", {})
         used = budget.get("used", counts.get(key, "?"))
         limit = budget.get("limit", data.get("budgets", {}).get(argument, "?"))
+        commands = [show, Command(f"orch autopilot start {target}", human_only=True)]
+        if data.get("parked"):
+            commands.append(resume)
         return Explanation(f"Autopilot reached autopilot.{argument} ({used} used, {limit} allowed). "
                            "Resume keeps the saved limits, so review progress and budgets before starting a new run.",
-                           log, [show, Command(f"orch autopilot start {target}", human_only=True)])
+                           log, commands)
     if kind == "blocked":
         blocked = _latest(events, step="blocked")
         missing = ", ".join(blocked.get("dependencies", [])) or argument
@@ -158,11 +186,20 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
         return Explanation(f"The reviewer ran out of quota on {subject}{when}. "
                            "Wait for the quota to reset before resuming the review.", log, [resume])
 
+    if kind in {"task_failed", "planner_error", "integration_conflict", "integration_verify_failed",
+                "audit_violation", "task_over_budget", "review_rounds", "abandoned", "foreign_state"}:
+        diagnosis = _explain_task(store, project, events, log, subject, kind, failure, detail)
+        return Explanation(diagnosis.summary, diagnosis.log, [*diagnosis.commands, resume])
+    return Explanation(f"Autopilot stopped for an unrecognized reason ({reason}). Inspect the run event log.",
+                       log, [progress, resume])
+
+
+def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, subject: str,
+                  kind: str, failure: str, detail: str = "") -> TaskExplanation:
     task_events: list[dict] = []
     task_log = log
     meta: dict[str, Any] = {}
-    if subject and kind in {"task_failed", "planner_error", "integration_conflict", "integration_verify_failed",
-                            "audit_violation", "task_over_budget", "review_rounds", "abandoned", "foreign_state"}:
+    if subject:
         try:
             record = store.load(subject)
             meta = record.meta
@@ -171,6 +208,7 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
                 task_log = str(record.events.path)
         except (StoreError, OSError):
             pass
+    progress = Command(f"orch progress {shlex.quote(project)}")
     report = Command(f"orch report {subject}")
     diff = Command(f"orch diff {subject}")
     reopen = Command(f"orch reopen {subject}")
@@ -180,14 +218,14 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
             kind, failure = "task_failed", "reviewer_changed_worktree"
         else:
             message = f" ({detail})" if detail else ""
-            return Explanation(f"Planning or review failed for {subject}{message}. Check the planner output and settings.",
-                               log, [resume])
+            return TaskExplanation(f"Planning or review failed for {subject}{message}. Check the planner output and settings.",
+                                   log, [])
     if kind == "foreign_state":
-        return Explanation(f"Task {subject} belongs to another project or branch, or is already approved. "
-                           "Reconcile the task with the milestone plan before resuming.", log, [report, progress, resume])
+        return TaskExplanation(f"Task {subject} belongs to another project or branch, or is already approved. "
+                               "Reconcile the task with the milestone plan before resuming.", log, [report, progress])
     if kind == "abandoned":
-        return Explanation(f"Task {subject} was abandoned. Replace it in the plan or remove it and fix its dependencies.",
-                           task_log, [report, progress, resume])
+        return TaskExplanation(f"Task {subject} was abandoned. Replace it in the plan or remove it and fix its dependencies.",
+                               task_log, [report, progress])
     if kind in {"audit_violation", "task_over_budget", "review_rounds"}:
         alternative = f"use orch review {subject} --request-changes <file> to request revisions before resuming"
         if kind == "audit_violation":
@@ -197,62 +235,64 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
         elif kind == "task_over_budget":
             summary = f"Task {subject} exceeded limits.token_budget_per_task."
         else:
-            summary = f"Task {subject} reached the review limit, which blocks --request-changes."
-            alternative = "raise limits.max_review_rounds and resume to apply the pending review"
-        return Explanation(f"{summary} Pass only if the changes are acceptable, or {alternative}.",
-                           task_log, [diff, Command(f"orch review {subject} --pass", human_only=True), resume])
+            summary = f"The headless reviewer reached limits.max_review_rounds for {subject}."
+            alternative += ", or raise limits.max_review_rounds and resume to apply the pending review"
+        return TaskExplanation(f"{summary} Pass only if the changes are acceptable, or {alternative}.",
+                               task_log, [diff, Command(f"orch review {subject} --pass", human_only=True)])
     if kind == "task_failed" and failure in {"integration_verify_failed", "integration_conflict"}:
         kind = failure
     if kind in {"integration_verify_failed", "integration_conflict"}:
-        problem = _latest(task_events, type="error", reason=kind) or _latest(events, step="merge_failed")
+        problem = _latest(task_events, type="error", reason=kind) or _latest(events, step="merge_failed", task_id=subject)
+        rollback_failed = _latest(task_events, type="state").get(
+            "rollback_failed", "could not roll back" in problem.get("message", ""),
+        )
         if kind == "integration_conflict":
-            return Explanation(f"Task {subject} conflicted with the integration branch. "
-                               "Resolve the conflict in the task worktree before reopening.", task_log, [diff, reopen, resume])
+            advice = ("Rollback failed. Inspect and clean the integration checkout before reopening."
+                      if rollback_failed else "Resolve the conflict in the task worktree before reopening.")
+            return TaskExplanation(f"Task {subject} conflicted with the integration branch. {advice}",
+                                   task_log, [diff, reopen])
         failed = _latest(task_events, type="check", source="integration", ok=False)
         step = problem.get("step") if problem.get("type") == "error" else problem.get("check")
         check = step or failed.get("name") or "verification"
         rollback = ("Rollback failed, so inspect the integration branch before reopening."
-                    if "could not roll back" in problem.get("message", "") else "The merge was undone.")
-        return Explanation(f"The merge of {subject} failed {check}. {rollback}",
-                           _check_log(problem.get("log") or failed.get("log_path"), task_log), [reopen, resume])
-    if kind == "task_failed":
-        failure = failure or _latest(events, step="task_failed", task_id=subject).get("reason", "unknown")
-        problem = _latest(task_events, type="error", reason=failure)
-        cause = problem.get("log") or problem.get("log_path") or task_log
-        if failure == "dependency_change":
-            paths = ", ".join(problem.get("changed_inputs", [])) or "dependency inputs"
-            return Explanation(f"Task {subject} changed {paths}. Approve the dependency changes only after review.",
-                               cause, [diff, Command(f"orch approve {subject} --dependencies", human_only=True), resume])
-        if failure == "reviewer_changed_worktree":
-            paths = ", ".join(problem.get("paths", []))
-            changed = f" ({paths})" if paths else ""
-            return Explanation(f"The reviewer modified the worktree for {subject}{changed}, invalidating the checks. "
-                               "Inspect and correct the changes before reopening.", cause, [diff, reopen, resume])
-        if failure == "prepare_failed":
-            step = _latest(task_events, type="prepare", ok=False)
-            message = _detail(problem.get("message", ""))
-            hint = f" ({message})" if message else ""
-            return Explanation(f"Dependency preparation failed for {subject}{hint}. Fix preparation before reopening.",
-                               _check_log(step.get("log_path"), cause), [reopen, resume])
-        if failure == "sandbox_unavailable":
-            path = store.tasks_dir / subject / "rounds" / f"r{meta.get('round')}.sandbox-preflight.txt"
-            profile = meta.get("profile")
-            option = f" --profile {shlex.quote(profile)}" if profile else ""
-            doctor = Command(f"orch doctor {shlex.quote(project)} --no-build{option}")
-            message = _detail(problem.get("message", ""))
-            diagnostic = f" ({message})" if message else ""
-            hint = _detail(problem.get("hint", "")) or "Repair it and check it with doctor"
-            return Explanation(f"The worker sandbox was unavailable for {subject}{diagnostic}. {hint}.",
-                               str(path) if path.is_file() else cause, [doctor, reopen, resume])
-        check_event = _latest(task_events, type="check")
-        if check_event.get("ok") or check_event.get("round") != meta.get("round"):
-            check_event = {}
-        check = f" during {check_event['name']}" if check_event.get("name") else ""
+                    if rollback_failed else "The merge was undone.")
+        return TaskExplanation(f"The merge of {subject} failed {check}. {rollback}",
+                               _check_log(problem.get("log") or failed.get("log_path"), task_log), [reopen])
+    failure = failure or _latest(events, step="task_failed", task_id=subject).get("reason", "unknown")
+    problem = _latest(task_events, type="error", reason=failure)
+    cause = problem.get("log") or problem.get("log_path") or task_log
+    if failure == "dependency_change":
+        paths = ", ".join(problem.get("changed_inputs", [])) or "dependency inputs"
+        return TaskExplanation(f"Task {subject} changed {paths}. Approve the dependency changes only after review.",
+                               cause, [diff, Command(f"orch approve {subject} --dependencies", human_only=True)])
+    if failure == "reviewer_changed_worktree":
+        paths = ", ".join(problem.get("paths", []))
+        changed = f" ({paths})" if paths else ""
+        return TaskExplanation(f"The reviewer modified the worktree for {subject}{changed}, invalidating the checks. "
+                               "Inspect and correct the changes before reopening.", cause, [diff, reopen])
+    if failure == "prepare_failed":
+        step = _latest(task_events, type="prepare", ok=False)
         message = _detail(problem.get("message", ""))
-        failure = _detail(failure)
-        diagnostic = f"{failure}: {message}" if message else failure
-        return Explanation(f"Task {subject} failed{check} ({diagnostic}). "
+        hint = f" ({message})" if message else ""
+        return TaskExplanation(f"Dependency preparation failed for {subject}{hint}. Fix preparation before reopening.",
+                               _check_log(step.get("log_path"), cause), [reopen])
+    if failure == "sandbox_unavailable":
+        path = store.tasks_dir / subject / "rounds" / f"r{meta.get('round')}.sandbox-preflight.txt"
+        profile = meta.get("profile")
+        option = f" --profile {shlex.quote(profile)}" if profile else ""
+        doctor = Command(f"orch doctor {shlex.quote(project)} --no-build{option}")
+        message = _detail(problem.get("message", ""))
+        diagnostic = f" ({message})" if message else ""
+        hint = _detail(problem.get("hint", "")) or "Repair it and check it with doctor"
+        return TaskExplanation(f"The worker sandbox was unavailable for {subject}{diagnostic}. {hint}.",
+                               str(path) if path.is_file() else cause, [doctor, reopen])
+    check_event = _latest(task_events, type="check")
+    if check_event.get("ok") or check_event.get("round") != meta.get("round"):
+        check_event = {}
+    check = f" during {check_event['name']}" if check_event.get("name") else ""
+    message = _detail(problem.get("message", ""))
+    failure = _detail(failure)
+    diagnostic = f"{failure}: {message}" if message else failure
+    return TaskExplanation(f"Task {subject} failed{check} ({diagnostic}). "
                            "Inspect the report and fix the cause before reopening.",
-                           _check_log(check_event.get("log_path"), cause), [report, reopen, resume])
-    return Explanation(f"Autopilot stopped for an unrecognized reason ({reason}). Inspect the run event log.",
-                       log, [progress, resume])
+                           _check_log(check_event.get("log_path"), cause), [report, reopen])

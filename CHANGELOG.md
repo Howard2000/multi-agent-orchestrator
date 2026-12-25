@@ -9,6 +9,8 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Autopilot parks tasks that need attention and continues with independent work. Status, the TUI and acceptance show the reasons. The tray notifies once per parked task and again when the run ends.
+- New runs default to three parked tasks before stopping, excluding abandoned tasks, and no task count limit. A task that passes checks over its own token budget still gets reviewed. Run budgets still apply.
 - Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.
 - The server can restart a run whose process exited unexpectedly. The default allows one attempt between merges. Set `autopilot.auto_restart` to `0` to disable it.
 - Start and resume check the required programs and worker sandboxes before launching. Autopilot verifies the integration branch before selecting a task and reuses a matching verification record when available.
