@@ -1,7 +1,68 @@
-# 多 Agent 编排器 + 可视化监控 设计方案
+# orch 设计
 
-> 目标：Claude Code 负责规划 / 审查 / 验收，Codex 负责改代码与修编译错误，编排器（确定性程序）负责调度、隔离、编译测试闭环与审计，Web 看板实时监控并沉淀评测数据。
-> 首个落地对象：一个大型 C++ / VS 解决方案（Windows）。编排器本身做成通用工具，具体项目只是一个 project profile（配置与规则放在项目自己的私有规划仓库，不进本仓库）。
+> **orch 是 AI 编码 Agent 与人之间的协作规则层：Agent 提交成果，orch 核实证据并执行规则，人保留最终决定。**
+> 本地运行，与厂商无关，不修改项目文件。目前主要的用法是 Claude Code 规划和审查、Codex 改代码；两个角色都可以换。具体项目的配置与规则放在它自己的私有目录，不进本仓库。
+
+---
+
+## 定位与取舍（2026-12-25）
+
+每个新想法先过这一页。
+
+### 解决什么
+
+再强的模型也有四件事不能自己做主，orch 只负责这四件：
+
+| | 为什么不能靠模型自己 | orch 提供 |
+|---|---|---|
+| **信任** | 不能给自己验收 | 沙箱外的检查、每轮审计、换人审查 |
+| **权限** | 能力强不等于有权决定 | 人的批准、预算、受保护的路径与分支 |
+| **共享** | 看不到别人在做什么 | 隔离的工作树、资源锁、任务依赖、集成分支 |
+| **延续** | 会话会结束，厂商会更换 | 任务状态、事件记录、交接资料、断线恢复 |
+
+范围是**跨厂商、跨时间、和人之间**的协作。同一家模型内部怎样分派子任务，交给厂商自己。
+
+### 一个功能该不该做
+
+先问：**是因为模型不够聪明才需要，还是因为这件事不能由模型自己来做？**
+
+| 答案 | 怎么处理 |
+|---|---|
+| 不能由模型自己来做 | 核心，写进 orch |
+| 模型暂时做不好 | 尽量不做；必须做就做薄，随时能删 |
+| 各个项目不一样 | 交给项目配置，或项目自己的检查 |
+| 别的工具已经做得好（IDE、代码托管平台、Agent 管理工具） | 留接口，不重做 |
+
+### 写死，不可配置
+
+- 不以 Agent 的自述作为通过的依据。
+- 每一轮都审计。
+- 合入主分支、放宽规则、增加预算，只能由人决定。
+
+其余限制只保留两类：**资源互斥**和**防失控**。猜测“正常任务应该多大”的限制不保留。
+
+### 谁写的，就换另一家来看
+
+代码、任务说明和整个里程碑，都应由与作者不同厂商的模型检查。意见不一致时看证据，不投票；仍有分歧就交给人。现在只做到了代码这一层，其余见 §16。
+
+### 现有功能怎么看
+
+| 功能 | 判断 |
+|---|---|
+| 检查、审计、批准、集成分支、资料包、恢复 | 核心，继续投入 |
+| 按标签选模型、失败后升级模型 | 会贬值，不再扩展 |
+| 自动识别项目类型的固定规则 | 会贬值，改由 Agent 提议、人批准（§17） |
+| 各种错误格式的解析 | 够用即可，不再增加 |
+| 提示词里的做事技巧 | 尽量少写，只留规则 |
+| 自带界面 | 只做批准和查看 |
+
+“不再扩展”不等于现在就删除。
+
+### 不做
+
+内置的 Git 流程模板、向量库与长期记忆、多模型投票、Agent 之间的自由对话、替人批准。
+
+---
 
 > [协作改进提案](docs/coordination-kernel/README.md)（提案，未采纳）。现行设计以本文为准，提案不改变默认任务流程、命名、存储或路线图。
 
@@ -21,7 +82,7 @@
 | **根因（2026-11-06 复现）**：Windows 沙箱命令以独立本地账户 `CodexSandboxOffline` 运行，但 `TEMP/TMP` 仍指向当前用户目录，沙箱账户无权写入。最小 C++ 工程：默认 TEMP → MSB4018；**把 TEMP/TMP 指到工作区内 → 沙箱内编译成功**；以此环境启动的真实 `codex exec` 轮次也能自行编译成功。`codex sandbox -- <cmd>` 可零 token 复现沙箱环境 | 编排器启动 Worker 时把 TEMP/TMP 设到 worktree 内的临时目录；"谁来编译"做成可配置（见 §3），用 `codex sandbox` 做零成本环境探测 |
 | Claude Code auto mode 会拦截"创建以 danger-full-access 运行的 agent"的脚本（Create Unsafe Agents） | 默认保持沙箱；Claude Code 只调用编排器 CLI，并为其加显式权限规则 |
 | `--json` 事件：首条 `thread.started.thread_id` 即 session id；token 在 `turn.completed.usage`（`input_tokens/cached_input_tokens/output_tokens/reasoning_output_tokens`）；config 中废弃项 `disable_response_storage` 每次产生两条 `type:error` 的 item（无害） | 解析层按 kind 归一化，忽略该告警 |
-| `exec resume` 每轮重发整个会话上下文：实测一个两轮任务原始 input 累计 120 万，其中 78–85% 命中缓存 | `token_budget_per_task` 按 Σ(input − cached + output) 计；修复轮次越多越贵，fix 提示词要精简 |
+| `exec resume` 每轮重发整个会话上下文，但绝大部分命中缓存。**`turn.completed.usage` 是整个会话的累计值，不是单轮值**（2026-12-25 用 codex-cli 0.180 的会话文件核实；12 次续跑的累计值都只增不减）。按单轮换算，返工一轮平均约为首轮的 14%（1%～32%） | 计费口径为 input − cached + output。orch 目前把累计值当作单轮值相加，多轮任务会算多，由 O-042 修正。此前“修复轮次越多越贵”的结论由此而来，不成立；返工的主要代价是重跑检查和审查的时间 |
 | Codex 沙箱以另一 Windows 身份运行：它在 `%TEMP%` 下创建的目录（如 pytest 的 `pytest-of-<user>`）普通用户无法访问；工作区内文件双方可正常读写 | 沙箱内产生的临时文件一律放在 worktree 内。反方向同理：编排器要交给沙箱读写的文件不能放在 `tempfile.mkdtemp`/`TemporaryDirectory` 建的目录里——Python 3.13+ 在 Windows 上把其 0o700 变成仅当前用户可访问的 ACL（实测沙箱 Errno 13），用普通 `mkdir` |
 | **沙箱写权限按 Codex home 区分（2026-11-20 查明）**：Windows 沙箱用受限令牌运行命令，写入除普通 ACL 外还要求文件 ACL 授予令牌中的 capability SID；每个 `CODEX_HOME` 有自己的 SID（`<home>/cap_sid`，按 cwd / writable root 分配）。Codex 只在可写根目录上加可继承 ACE，**不传播到已存在的子项**——之后新建/被重写的文件才继承。实测：同一仓库里，桌面版 home 的 SID 缺失的 34/66 个文件恰好全部写入被拒（WinError 5，含在缺失目录下新建文件），换 CLI home 则全部可写。同机两个 Codex 安装（桌面版 + CLI）共用沙箱账户，但 SID 与凭据各自独立 | Worker 一律经配置的 wrapper（固定 `CODEX_HOME`）调用，不回退到其他安装；`orch doctor` 在沙箱内逐个探测已跟踪文件的可写性并给出修复提示（R-04）；R-03 的 `whoami` 预检测不到这类问题 |
 | 真实 C++ 项目源码编码混杂：ASCII 为主，UTF-8 有/无 BOM 并存，另有少量非 UTF-8 历史文件 | 统一按 UTF-8 处理；standing rules 要求保留原 BOM；diff/patch 按字节处理 |
@@ -143,10 +204,10 @@ routing:
 limits:
   max_parallel_workers: 2
   max_fix_rounds: 4               # 编译/测试自动修复上限
-  max_review_rounds: 3            # Claude 打回上限
-  turn_timeout_min: 30
-  task_timeout_min: 180
-  token_budget_per_task: 400000   # 从 --json 事件累计
+  max_review_rounds: 3            # 只限制自动审查；人始终可以再打回
+  turn_timeout_min: 120           # 用来结束卡死的进程
+  task_timeout_min: null          # 不限；等待额度和测试锁的时间不计入
+  token_budget_per_task: null     # 不限
   quota_default_wait_min: 30      # 额度报错里解析不出刷新时间时的等待
   quota_margin_s: 60              # 解析出的刷新时间再加的余量
   quota_max_wait_h: 24            # 单次驱动累计额度等待上限，超过 → failed (worker_quota)
@@ -159,7 +220,7 @@ projects:
     isolation: worktree           # worktree | in-place
     sandbox: workspace-write      # workspace-write | danger-full-access
     forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
-    max_changed_files: 15
+    max_changed_files: 50         # 防失控，不是任务大小的标准
     standing_rules: rules/cpp-app.md # 注入给 Codex 的固定规则（类型别名、不提交、编码等）
     build:
       cmd: >-
@@ -346,7 +407,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。下一批为 MS-real（§15），之后是 O-021 与 0.3.0，再是 MCP。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收。接下来依次是 MS-fixes（O-021、O-042、O-043）、在一个真实项目上试跑、MS-onboard（§17）与 0.3.0，之后是 MCP 和交叉验证（§16）。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -439,9 +500,9 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 ---
 
-## 15. 接入真实项目（MS-real，2026-12-24 定；未实现）
+## 15. 接入真实项目（MS-real，2026-12-25 完成第一批）
 
-完整设计见 [docs/real-projects.md](docs/real-projects.md)，第一批任务为 O-031…O-037。实现后把相应内容写回 §2–§13。
+完整设计见 [docs/real-projects.md](docs/real-projects.md)，第一批任务为 O-031…O-037，均已实现。本节与 §2–§13 不一致时以本节为准。
 
 **原则**：自动化做得更多，底线不放松。不以 Agent 的自述为依据、每轮审计、只有人能合入主分支，这些写死，不可配置。
 
@@ -454,4 +515,24 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 - **有限的自动恢复**（O-035）：审查者的临时错误等待或重试；进程意外退出后由 server 接上一次；主动停下的运行不自动恢复。
 - **放开任意的限制**（O-036、O-037）：调整或取消文件数、时长、token 等默认上限；一个任务卡住时搁置它和依赖它的任务，其余继续。
 
-第一批完成后在一个真实项目上试跑，再决定第二批（可写路径、命名资源、中途提问、在制品上限、Worker 提交）和第三批（适配器自描述）。
+下一步在一个真实项目上试跑，再决定第二批（可写路径、命名资源、中途提问、在制品上限、Worker 提交）和第三批（适配器自描述）。
+
+---
+
+## 16. 交叉验证（草稿，2026-12-25）
+
+草稿见 [docs/cross-review.md](docs/cross-review.md)，待确认，尚无任务说明。
+
+- 现状：代码由 Codex 写、Claude 审，已经换了一家；任务说明和整个里程碑还没有第二家来看。
+- 方向：先补这两处，不给每个任务都加审查者。高风险任务可按标签加第二意见。
+- 已有的试验没有证明两个审查者一起看代码比一个更好，所以先做小试验，再决定是否实现。
+
+---
+
+## 17. 安装与接入（MS-onboard，2026-12-24 定；未实现）
+
+完整设计见 [docs/onboarding.md](docs/onboarding.md)，任务为 O-038…O-041。
+
+- **装上就能用**：一行脚本安装，之后在任何目录直接运行 `orch`；配置在 `~/.orch`。
+- **接入不改项目文件**：Agent 弄清项目情况并提出配置，人批准其中的命令后才会执行。
+- **批准必须由人亲手确认**：Agent 只能请求批准，不能代替。

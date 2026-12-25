@@ -9,18 +9,21 @@ uv run orch --config planning/orch.yaml tui        # press g for the gantt view
 
 Dates are targets, not promises.
 
-## Next: real projects
+What belongs in orch and what does not is on the first page of [DESIGN.md](DESIGN.md) (Chinese).
 
-orch has mostly developed itself so far. This milestone removes what gets in the way of other projects ([design](docs/real-projects.md)), and ends with a trial on one.
+## Next: 0.3.0
 
-- **Prepare commands**: install a project's dependencies in every worktree. A worker's change to them waits for a person.
-- **Less repeated work**: do not run checks again on content that already passed them, except for the last merge of a milestone. Long checks run on request, and an unstable check may run twice and is marked.
-- **Autopilot that explains itself**: check workers and the starting point before a run, and say why a run stopped and what to do.
-- **Limited recovery**: wait out temporary reviewer errors, and restart a run whose process died, once.
-- **Fewer arbitrary limits**: keep principles, shared resources and runaway guards. A stuck task no longer stops independent ones.
+1. **Fixes**: count the tokens of resumed rounds once, use the current configuration and budgets when a run is resumed, never count a hanging test as passed, clean up branches after acceptance, and close the gaps of the automatic restart.
+2. **Trial on a real project**: orch has mostly developed itself so far. The trial decides which of the [remaining ideas](docs/real-projects.md) are needed.
+3. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
 
 ## Done since 0.2.1
 
+- **Prepare commands**: install a project's dependencies in every worktree. A worker's change to them waits for a person.
+- **Less repeated work**: checks do not run again on content that already passed them, except for the last merge of a milestone. Long checks run on request, and an unstable check may run twice and is marked.
+- **Autopilot that explains itself**: it checks workers and the starting point before a run, and says why a run stopped and what to do.
+- **Limited recovery**: temporary reviewer errors are waited out, and a run whose process died is restarted once.
+- **Fewer arbitrary limits**: principles, shared resources and runaway guards stay. A stuck task no longer stops independent ones.
 - **TUI polish**: status animations, agent trend charts, server heartbeat, a compact Settings form, clickable key hints, and the tray focusing an already open TUI.
 - **Review pack**: every reviewer, whether agent or person, gets the same document with the task, rules, results and diff. orch records what was given.
 - **Open issues**: a passing review can leave notes for later tasks, and those tasks receive them.
@@ -44,6 +47,7 @@ orch has mostly developed itself so far. This milestone removes what gets in the
 
 ## Later
 
+- **Cross-checks between vendors** ([draft](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions and whole milestones come next, if a small trial shows a benefit.
 - **Adapters that describe themselves**: capabilities, models and effort levels come from each agent's adapter, so that a new agent needs no change in the core.
 - **Rules per task, as far as the trial shows a need**: writable paths, named resources, questions to a person, a limit on work waiting for a person.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.

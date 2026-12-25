@@ -13,6 +13,8 @@ milestones:
   - { id: MS-neutral, title: "Worker-neutral events and one ordered list of checks", due: 2027-01-05 }
   - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
   - { id: MS-real, title: "Real projects, part 1: prepare commands, less repeated work, preflight", due: 2027-02-08 }
+  - { id: MS-fixes, title: "Fixes before 0.3.0: token counts, autopilot, automatic restart" }
+  - { id: MS-onboard, title: "Install once, and let the agent set up a project" }
   # Shelved on 2026-12-24: more user interface does not help the goal of a small, pluggable core.
   - { id: MS-map, title: "Project map as a Settings tour (shelved)" }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
@@ -43,7 +45,8 @@ tasks:
   - { id: O-019, milestone: MS-ux, title: "Tray: Open TUI focuses the running TUI instead of opening another; Restart server (tray item and orch server restart)", start: 2027-01-05, days: 2 }
   # Found in the MS-polish run (2026-12-15): stale TUI config, resume keeps old budgets, timed-out tests
   # counted as passed by default, planner asking Codex to run the full suite, merged-to-base items = foreign.
-  - { id: O-021, milestone: MS-autopilot2, title: "Autopilot fixes: TUI start/resume reloads config; resume refreshes budgets from config; items already merged to base and contained in the integration branch count as done; planner prompt never asks Codex to run the full suite; tests default to timeout_is_pass false", start: 2027-01-12, days: 2 }
+  # Moved to MS-fixes: O-027 of its old milestone was merged on its own, which would stop an autopilot run there.
+  - { id: O-021, milestone: MS-fixes, title: "Autopilot fixes: current configuration and budgets, finished items, safe test timeouts, branch cleanup" }
   # Found in the MS-neutral run (2026-12-24): O-026 failed verification after its merge and could not be reopened.
   - { id: O-027, milestone: MS-autopilot2, title: "Reopen a task whose approval commit was not merged without a false HEAD moved violation", start: 2027-01-12, days: 1 }
   # Neutral event names first, then one check model behind build and tests. Readers learn the new event and
@@ -65,3 +68,12 @@ tasks:
   - { id: O-035, milestone: MS-real, title: "Limited automatic recovery: wait out temporary reviewer errors, and restart a run whose process died", start: 2027-01-31, days: 2, depends_on: [O-034] }
   - { id: O-036, milestone: MS-real, title: "Fewer arbitrary limits on a task: keep the rules and the runaway guards, drop the rest", start: 2027-02-02, days: 2 }
   - { id: O-037, milestone: MS-real, title: "Autopilot sets a stuck task aside and goes on with independent ones", start: 2027-02-04, days: 2, depends_on: [O-035, O-036] }
+  # Found in the MS-real run (2026-12-25): a task stopped at a token budget that it had not reached.
+  - { id: O-042, milestone: MS-fixes, title: "Count the tokens of resumed Codex rounds once" }
+  # Notes of the MS-real reviews that no later task picked up.
+  - { id: O-043, milestone: MS-fixes, title: "Loose ends of the automatic restart, and three small display and preflight gaps", depends_on: [O-021] }
+  # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
+  - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for" }
+  - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }
+  - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038] }
+  - { id: O-040, milestone: MS-onboard, title: "Onboarding led by the agent: guide, init, propose, and a person's approval of the commands", depends_on: [O-038, O-041] }

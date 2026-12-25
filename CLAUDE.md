@@ -3,7 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目现状
-M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-022…O-030 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置；进度与下一批见 DESIGN.md §10 开头。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
+M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-022…O-037 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置；进度与下一批见 DESIGN.md §10 开头。新功能先对照 DESIGN.md 开头的“定位与取舍”。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
 
 ## 命令
 系统无全局 python，一律经 `uv`（Python 3.14，`src/` 布局，包名 `orch`）：
@@ -18,7 +18,7 @@ M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-022…
 ## 用 orch 处理目标项目任务（Claude 的工作流）
 1. 读目标项目代码 → 写 `tasks/<id>.md`（frontmatter：id/project/title/tags/files_hint/acceptance）。
 2. `uv run orch --config <cfg> submit tasks/<id>.md`，再用 `run_in_background` 执行 `uv run orch --config <cfg> wait <id>`，等通知，不要轮询。
-3. `orch report <id>` / `orch diff <id>` 审查。返工比首轮贵数倍（resume 重发上下文），意见一次写全：`orch review <id> --request-changes <意见.md>`，然后再 wait；通过用 `orch review <id> --pass`（→ `awaiting_human`）。
+3. `orch report <id>` / `orch diff <id>` 审查。返工一轮的 token 平均只有首轮的一成多，但每次都要重跑检查和审查，所以意见一次写全：`orch review <id> --request-changes <意见.md>`，然后再 wait；通过用 `orch review <id> --pass`（→ `awaiting_human`）。
 4. 批准与合入只能由用户执行（`orch approve <id> [--merge]`；R-06 起另有单独的合并子命令）。Claude 被 `.claude/settings.json` 的 deny 规则和其中的 PreToolUse 钩子（`python -m orch.claude_hook`）拦截；钩子按命令文本匹配，命令或 commit 信息里不要出现 "orch" 紧跟 "approve" 或 "merge" 的字样。
 5. 新机器 / 新项目先跑 `orch doctor <project>`，`validation: auto` 据此选 `agent+verify` 或 `orchestrator`。
 

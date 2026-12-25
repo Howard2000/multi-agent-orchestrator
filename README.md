@@ -1,6 +1,6 @@
 # orch
 
-**A deterministic orchestrator for "Claude plans, Codex codes".**
+**Coding agents from different vendors, working together: agents submit work, orch verifies the evidence, people decide.**
 
 [中文说明](README.zh-CN.md) · [Design (Chinese)](DESIGN.md) · [Changelog](CHANGELOG.md)
 

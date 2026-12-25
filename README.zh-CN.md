@@ -1,6 +1,6 @@
 # orch
 
-**为"Claude 规划、Codex 编码"设计的确定性编排器。**
+**让不同厂商的 AI 编码 Agent 协作：Agent 提交成果，orch 核实证据，人做决定。**
 
 [English](README.md) · [设计文档](DESIGN.md) · [更新记录](CHANGELOG.md)
 

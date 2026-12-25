@@ -22,10 +22,6 @@ routing:
     - { tags: [core, concurrency, git], use: deep }
   default: default
 
-limits:
-  # Temporary: resumed Codex rounds are counted more than once (each round reports the total of its session).
-  token_budget_per_task: 1000000
-
 projects:
   orch:
     repo: ..                      # this repository
