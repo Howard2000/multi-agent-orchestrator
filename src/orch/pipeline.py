@@ -18,6 +18,7 @@ from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
+from orch.events import TurnUsage
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import dependency_rule, fix_prompt, initial_prompt, review_prompt
@@ -361,7 +362,7 @@ class _TaskDriver:
             - turn.tokens_cached_in + turn.tokens_out,
         )
         self.record.events.append(
-            "agent_turn", round=self.round, session=self.record.meta["session"],
+            "agent_turn", round=self.round, session=self.record.meta["session"], usage="turn",
             profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
@@ -841,7 +842,10 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     if states and states[-1].get("reason"):
         lines.append(f"- Reason: {states[-1]['reason']}")
     rounds: dict[int, list[dict]] = {}
+    usage = TurnUsage()
     for event in events:
+        if event.get("type") == "agent_turn":
+            event = usage.normalize(event)
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
         elif event["type"] == "check" and event.get("source") == "integration":

@@ -11,6 +11,25 @@ from test_pipeline import pipeline_env
 from test_progress import planning_config, add_record, merge
 
 
+@pytest.mark.parametrize("worker,marked_from,expected", [
+    ("codex", 4, "30/9"),
+    ("codex", 1, "60/18"),
+    ("codex", 3, "50/15"),
+    ("other", 4, "60/18"),
+])
+def test_note_turn_usage(planning_config: Config, worker: str, marked_from: int, expected: str) -> None:
+    record = add_record(planning_config, "T1", "milestone: M1")
+    merge(record)
+    record.update(round=3)
+    for n in range(1, 4):
+        marker = {"usage": "turn"} if n >= marked_from else {}
+        record.events.append("agent_turn", session="demo", worker=worker,
+                             tokens_in=10 * n, tokens_out=3 * n, **marker)
+    path = write_task_note(planning_config, record, diffstat="")
+    assert path is not None
+    assert f"tokens in/out: {expected};" in path.read_text(encoding="utf-8")
+
+
 def test_note_sections_and_preservation(planning_config: Config) -> None:
     config = planning_config
     record = add_record(config, "T1", "milestone: M1")

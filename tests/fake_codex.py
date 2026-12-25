@@ -117,10 +117,19 @@ def main() -> int:
             print("Sandbox users missing or incompatible", file=sys.stderr, flush=True)
         time.sleep(60)
         return 1
+
+    def complete(**counts: int) -> None:
+        # Like Codex, report the session total even when a round is retried.
+        path = args.o.parent / "fake-usage.json"
+        sessions = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        total = sessions.setdefault(session, {})
+        for key, value in counts.items():
+            total[key] = total.get(key, 0) + value
+        path.write_text(json.dumps(sessions), encoding="utf-8")
+        emit({"type": "turn.completed", "usage": total})
+
     if mode in {"unavailable", "unavailable_without_session"}:
-        emit({"type": "turn.completed", "usage": {
-            "input_tokens": 5, "cached_input_tokens": 1, "output_tokens": 2,
-        }})
+        complete(input_tokens=5, cached_input_tokens=1, output_tokens=2)
         for _ in range(6):
             emit({"type": "error", "message": "Reconnecting... 1/5 (Selected model is at capacity...)"})
         time.sleep(60)
@@ -177,10 +186,8 @@ def main() -> int:
     }})
     if mode == "garbage":
         print('{"truncated":', flush=True)
-    emit({"type": "turn.completed", "usage": {
-        "input_tokens": 101, "cached_input_tokens": 11, "cache_write_input_tokens": 7,
-        "output_tokens": 13, "reasoning_output_tokens": 3,
-    }})
+    complete(input_tokens=101, cached_input_tokens=11, cache_write_input_tokens=7,
+             output_tokens=13, reasoning_output_tokens=3)
     args.o.write_text(message, encoding="utf-8")
     return 0
 

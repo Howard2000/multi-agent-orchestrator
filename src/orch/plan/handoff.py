@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from orch.config import Config
+from orch.events import TurnUsage
 from orch.plan.progress import ProjectProgress
 from orch.states import TERMINAL
 from orch.store import TaskRecord, TaskStore
@@ -20,7 +21,8 @@ def write_task_note(config: Config, record: TaskRecord, *, diffstat: str) -> Pat
     events = record.events.read()
     approval: dict[str, Any] = next((e for e in reversed(events)
                                     if e.get("type") == "human" and e.get("action") in {"approve", "mark_merged"}), {})
-    turns = [e for e in events if e.get("type") == "agent_turn"]
+    usage = TurnUsage()
+    turns = [usage.normalize(e) for e in events if e.get("type") == "agent_turn"]
     tokens_in = sum(e.get("tokens_in", 0) for e in turns)
     tokens_out = sum(e.get("tokens_out", 0) for e in turns)
     fix_rounds = sum(e.get("type") == "state" and e.get("to") == "fixing" for e in events)

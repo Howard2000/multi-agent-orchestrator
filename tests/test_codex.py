@@ -394,10 +394,10 @@ def test_zero_exit_status_and_turn_totals(
     assert turn.ok is (event_type != "turn.failed")
     assert turn.errors == ["reported error"]
     assert turn.final_message == "Final from file"
-    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (20, 4, 8, 2)
+    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (10, 2, 4, 1)
 
 
-def test_parser_usage_summed() -> None:
+def test_parser_keeps_last_usage() -> None:
     parser = EventParser()
     event = {"type": "turn.completed", "usage": {
         "input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 4, "reasoning_output_tokens": 1,
@@ -405,7 +405,85 @@ def test_parser_usage_summed() -> None:
     for _ in range(2):
         assert parser.feed(json.dumps(event)) == {"kind": "usage", "tokens_in": 10,
             "tokens_cached_in": 2, "tokens_out": 4, "tokens_reasoning_out": 1}
-    assert (parser.tokens_in, parser.tokens_cached_in, parser.tokens_out, parser.tokens_reasoning_out) == (20, 4, 8, 2)
+    assert (parser.tokens_in, parser.tokens_cached_in, parser.tokens_out, parser.tokens_reasoning_out) == (10, 2, 4, 1)
+
+
+def attempt(
+    codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    number: int, *totals: tuple[int, int, int, int],
+    session: str = "demo", resume: str | None = "demo",
+) -> tuple[int, int, int, int]:
+    """Stream session totals, or simulate a timeout before completion if there are none."""
+    def stream(args: list[str], **kwargs: Any) -> ProcResult:
+        feed = kwargs["on_stdout_line"]
+        feed(json.dumps({"type": "thread.started", "thread_id": session}) + "\n")
+        for inputs, cached, outputs, reasoning in totals:
+            feed(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": inputs, "cached_input_tokens": cached,
+                "output_tokens": outputs, "reasoning_output_tokens": reasoning,
+            }}) + "\n")
+        return ProcResult(0 if totals else None, not totals, False, 0.1)
+
+    monkeypatch.setattr("orch.workers.codex.run_streaming", stream)
+    turn = run_turn(codex, PROFILE, "demo", cwd=tmp_path, sandbox="workspace-write",
+                    out_dir=tmp_path / "rounds", round=number, resume_session=resume)
+    return turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out
+
+
+def test_resumed_session_totals(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rounds = [
+        attempt(codex, tmp_path, monkeypatch, 1, (150000, 10000, 4011, 200), resume=None),
+        attempt(codex, tmp_path, monkeypatch, 2, (153000, 12000, 4667, 250)),
+        attempt(codex, tmp_path, monkeypatch, 3, (155000, 13000, 5379, 300)),
+    ]
+    assert [i - c + o for i, c, o, _ in rounds] == [144011, 1656, 1712]
+    assert rounds[1:] == [(3000, 2000, 656, 50), (2000, 1000, 712, 50)]
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_repeated_attempt(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                          completed: bool) -> None:
+    attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), resume=None)
+    totals = [(15, 3, 6, 2), (20, 4, 8, 3)] if completed else []
+    first = attempt(codex, tmp_path, monkeypatch, 2, *totals)
+    assert first == ((10, 2, 4, 2) if completed else (0, 0, 0, 0))
+    path = tmp_path / "rounds/r2.codex.jsonl"
+    original = path.read_bytes()
+    retry = attempt(codex, tmp_path, monkeypatch, 2, (25, 5, 10, 4))
+    assert path.read_bytes() == original and path.with_name("r2.2.codex.jsonl").is_file()
+    assert retry == ((5, 1, 2, 1) if completed else (15, 3, 6, 3))
+    assert attempt(codex, tmp_path, monkeypatch, 3, (30, 6, 12, 5)) == (5, 1, 2, 1)
+
+
+def test_prior_total_skips_other_sessions_and_later_rounds(
+    codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempt(codex, tmp_path, monkeypatch, 9, (10, 2, 4, 1), resume=None)
+    attempt(codex, tmp_path, monkeypatch, 10, (20, 4, 8, 2))
+    attempt(codex, tmp_path, monkeypatch, 11, (25, 5, 9, 2), session="other", resume=None)
+    attempt(codex, tmp_path, monkeypatch, 13, (40, 8, 16, 4))
+    assert attempt(codex, tmp_path, monkeypatch, 12, (30, 6, 12, 3)) == (10, 2, 4, 1)
+
+
+def test_interrupted_round(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), resume=None)
+    killed = attempt(codex, tmp_path, monkeypatch, 2)
+    last = attempt(codex, tmp_path, monkeypatch, 3, (30, 6, 12, 3))
+    assert killed == (0, 0, 0, 0)
+    assert tuple(map(sum, zip(first, killed, last))) == (30, 6, 12, 3)
+
+
+@pytest.mark.parametrize("prior,session,total", [
+    (None, "demo", (20, 4, 8, 2)),
+    ("other", "demo", (20, 4, 8, 2)),
+    ("demo", "other", (20, 4, 8, 2)),
+    ("demo", "demo", (20, 4, 8, 0)),  # Only reasoning restarted.
+])
+def test_use_reported_total(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                            prior: str | None, session: str, total: tuple[int, int, int, int]) -> None:
+    if prior:
+        attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), session=prior, resume=None)
+    assert attempt(codex, tmp_path, monkeypatch, 2, total, session=session) == total
 
 
 @pytest.mark.parametrize("line", [

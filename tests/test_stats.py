@@ -83,6 +83,41 @@ def test_task_stats(tmp_path: Path) -> None:
     assert result.wall_s == 245
 
 
+@pytest.mark.parametrize("worker,marked_from,expected", [
+    ("codex", 4, (30, 9, 33)),  # Legacy totals
+    ("codex", 1, (60, 18, 66)),
+    ("codex", 3, (50, 15, 55)),
+    ("other", 4, (60, 18, 66)),
+])
+def test_turn_usage(tmp_path: Path, worker: str, marked_from: int, expected: tuple[int, int, int]) -> None:
+    record = make_task(TaskStore(tmp_path), "T1")
+    record.update(tokens_billable=66)
+    for n in range(1, 4):
+        marker = {"usage": "turn"} if n >= marked_from else {}
+        record.events.append("agent_turn", session="demo", worker=worker, tokens_in=10 * n,
+                             tokens_cached_in=2 * n, tokens_out=3 * n, **marker)
+    original = record.events.path.read_bytes()
+    result = task_stats(record)
+    assert (result.tokens_in, result.tokens_out, result.tokens_billable) == expected
+    assert record.events.path.read_bytes() == original and record.meta["tokens_billable"] == 66
+
+
+def test_legacy_sessions_and_counter_restart(tmp_path: Path) -> None:
+    record = make_task(TaskStore(tmp_path), "T1")
+    for session, inputs, cached in [
+        ("demo", 20, 4), ("other", 30, 5), ("demo", 0, 0), ("demo", 40, 6),
+        ("other", 35, 2), ("other", 40, 3),
+    ]:
+        record.events.append("agent_turn", session=session, tokens_in=inputs, tokens_cached_in=cached)
+    # The interrupted turn has no total. A smaller cache count resets both counters.
+    result = task_stats(record)
+    assert result.tokens_in == 40 + 30 + 40
+    assert result.tokens_billable == 34 + 25 + 37
+    record.events.append("agent_turn", session="demo", tokens_in=0, tokens_cached_in=0, ok=True)
+    record.events.append("agent_turn", session="demo", tokens_in=50, tokens_cached_in=10)
+    assert task_stats(record).tokens_billable == result.tokens_billable + 40
+
+
 def test_legacy_build_stats(tmp_path: Path) -> None:
     legacy = make_task(TaskStore(tmp_path / "old"), "T1")
     current = make_task(TaskStore(tmp_path / "new"), "T1")
