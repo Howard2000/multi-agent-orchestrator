@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Task limits and reviews**
+- Default limits are now 50 changed files and 120 minutes per worker turn. Per-task token and time limits default to `null` (unlimited). Waiting for a project test lock no longer consumes task time.
+- Review packs flag files outside `files_hint` and changes to line endings. Workers receive review comments in full. Only headless reviewers are subject to the review round limit.
+- Headless reviews retain the verdict and log warnings for unknown or missing rejection categories, unusable lessons and invalid or surplus issues. Passing reviews can carry up to 20 issues of 2,000 characters each.
+- Profile settings suggest known effort levels and accept new worker-specific names.
+
 **Autopilot**
 - Autopilot retries temporary planner and reviewer failures within the configured limits. Status, the TUI and the web API show the reason and deadline during a wait.
 - The server can restart a run whose process exited unexpectedly. The default allows one attempt between merges. Set `autopilot.auto_restart` to `0` to disable it.

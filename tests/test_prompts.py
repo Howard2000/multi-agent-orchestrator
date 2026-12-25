@@ -16,9 +16,11 @@ def test_initial_prompt_order_and_verbatim_body() -> None:
                       forbidden_paths=["**/*.sln", "secret/**"], max_changed_files=7)
     prompt = initial_prompt(spec, project, "Standing rule text")
     parts = ["coding worker", "Do not build or compile", "git commit/checkout/reset/stash",
-             "**/*.sln, secret/**", "at most 7 files", "existing encoding and line endings",
+             "**/*.sln, secret/**", "files hint is a starting point, not a limit", "existing encoding and line endings",
              "short report", "Standing rule text", spec.title, body,
              "widget.cpp", "build: pass", "Must work"]
+    assert "7 files" not in prompt and "Change at most" not in prompt
+    assert "Name any files changed outside the hint and explain why" in prompt
     positions = [prompt.index(part) for part in parts]
     assert positions == sorted(positions)
     assert "Standing rules" not in initial_prompt(spec, project, None)
@@ -90,10 +92,10 @@ def test_validation_prompts(mode: str) -> None:
 
 @pytest.mark.parametrize("mode", ["orchestrator", "agent+verify"])
 def test_review_prompt(mode: str) -> None:
-    prompt = review_prompt("Fix the edge case. " + "x" * 14000 + "SECRET_TAIL", mode,
-                           [("check", "D:/wt", "python check.py")])
+    comments = "Fix the edge case. " + "x" * 14000 + "SECRET_TAIL"
+    prompt = review_prompt(comments, mode, [("check", "D:/wt", "python check.py")])
     assert prompt.startswith("The reviewer requested changes:\nFix the edge case.")
-    assert "[truncated]" in prompt and "SECRET_TAIL" not in prompt
+    assert comments in prompt and "[truncated]" not in prompt
     assert "Address every point, keep the original rules" in prompt
     assert ("python check.py" in prompt) == (mode == "agent+verify")
     assert ("Do not build or compile" in prompt) == (mode == "orchestrator")

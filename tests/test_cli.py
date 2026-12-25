@@ -322,7 +322,8 @@ def test_planner_review_cli_apply_launches_rework(planner_env: PipelineEnv, monk
     out = capsys.readouterr().out
     if as_json:
         result = json.loads(out)
-        assert set(result) == {"verdict", "comments", "notes", "usage", "applied"}
+        assert set(result) == {"verdict", "comments", "notes", "usage", "categories", "applied"}
+        assert result["categories"] == ["other"]
         assert result["verdict"] == "changes_requested"
         assert result["comments"] == "Handle the edge case."
         assert result["applied"] == {"id": record.id, "state": "changes_requested", "pid": 123,

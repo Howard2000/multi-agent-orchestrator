@@ -582,6 +582,23 @@ def test_validation_outputs_ignored(pipeline_env: PipelineEnv,
     assert "ignored 1 validation outputs" in build_report(record)
 
 
+def test_unlimited_tokens_still_stops_at_fix_limit(pipeline_env: PipelineEnv,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    env.config.project("demo").build = BuildSpec(env.command)
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        return WorkerTurn("session", 0, "", 500000, 0, 0, 0, 0.1, False, False, [], True)
+
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    record = env.run()
+    assert record.round == 1 + env.config.limits.max_fix_rounds
+    assert record.meta["tokens_billable"] == 500000 * record.round
+    assert record.state == State.FAILED and record.events.tail(1)[0]["reason"] == "max_fix_rounds"
+    assert " / no limit)" in build_report(record)
+
+
 def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     set_acceptance(env, ["check: build"])
@@ -608,6 +625,46 @@ def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) 
     assert len(escalation) == 1
     assert escalation[0]["from"] == "quick" and escalation[0]["to"] == "deep"
     assert escalation[0]["round"] == 2
+
+
+@pytest.mark.parametrize("count", [30, 50, 51])
+def test_default_task_guards(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    env = pipeline_env
+    elapsed = 0
+
+    def turn(profile: Any, prompt: str, **kwargs: Any) -> WorkerTurn:
+        nonlocal elapsed
+        assert kwargs["timeout_s"] == 120 * 60
+        elapsed += 100 * 60
+        cwd = kwargs["cwd"]
+        for index in range(count - 1):
+            (cwd / f"demo-{index}.txt").write_bytes(b"demo\n")
+        (cwd / "answer.txt").write_bytes(b"broken\n" if elapsed == 6000 else b"fixed\n")
+        return WorkerTurn("session", 0, "", 500000, 0, 0, 0, 6000, False, False, [], True)
+
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(pipeline, "get_worker", lambda config, profile:
+                        SimpleNamespace(name=profile.worker, run_turn=turn))
+    env.config.project("demo").build = BuildSpec(env.command)
+    record = env.run()
+    assert record.state == State.AWAITING_REVIEW
+    audit = record.events.read({"audit"})[-1]
+    assert len(audit["changed"]) == count
+    assert audit["too_many"] == (count > 50)
+    if count > 50:
+        assert record.events.tail(1)[0]["reason"] == "audit_violation"
+        assert audit["violations"] == ["Changed 51 files; maximum is 50"]
+    else:
+        assert not audit["violations"] and record.round == 2
+        assert record.meta["tokens_billable"] == 1000000
+        assert not record.events.tail(1)[0].get("over_budget")
+        if count == 30:
+            meta = record.meta
+            wt = open_worktree(env.config.project("demo").repo, Path(meta["worktree"]),
+                               meta["branch"], meta["base_commit"])
+            pack = packs.review_pack(env.config, record, wt)
+            outside = pack.text.split("### Outside the files hint", 1)[1].partition("\n##")[0]
+            assert outside.count("- demo-") == count - 1 and "answer.txt" not in outside
 
 
 def test_audit_violation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1000,6 +1057,8 @@ def test_rework_budget_base(pipeline_env: PipelineEnv, monkeypatch: pytest.Monke
     record = env.run()
     comments = env.root / "comments.md"
     comments.write_text("Fix this.", encoding="utf-8")
+    # A task submitted with a numeric budget retains it under the new defaults.
+    env.config.limits.token_budget_per_task = None
     record.update(review_comments_path=str(comments), driver_recoveries=1)
     record.transition(State.CHANGES_REQUESTED)
     env.config.project("demo").build = BuildSpec(env.command)
@@ -1259,13 +1318,16 @@ def test_agent_validation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyP
     assert "build.obj" not in build_report(record)
 
 
-@pytest.mark.parametrize("outcome", ["release", "abort", "timeout"])
+@pytest.mark.parametrize("outcome", ["release", "abort"])
 def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                               outcome: str) -> None:
     from orch.locks import FileLock, test_lock_path
 
     env = pipeline_env
     project = env.config.project("demo")
+    env.config.limits.task_timeout_min = 1
+    elapsed = 0
+    monkeypatch.setattr(pipeline, "time", SimpleNamespace(monotonic=lambda: elapsed))
     project.exclusive_tests = True
     project.build = BuildSpec(env.command)
     project.tests = [CommandTest("smoke", env.command, timeout_sec=0.1)]
@@ -1298,16 +1360,16 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
     holder = FileLock(path, timeout=1)
     with holder:
         def control() -> None:
+            nonlocal elapsed
             if not waiting.wait(10):
                 abort.set()
                 return
             observed.append(env.store.load("T1").state == State.CHECKING)
-            # Waiting exceeds the test's timeout; its configured timeout stays intact.
+            # Wait through several lock attempts, past both the task and check timeouts.
+            elapsed += 120
             time.sleep(0.2)
             if outcome == "abort":
                 abort.set()
-            elif outcome == "timeout":
-                env.config.limits.task_timeout_min = 0.0001
             else:
                 release.set()
                 holder.__exit__(None, None, None)
@@ -1325,11 +1387,11 @@ def test_exclusive_tests_wait(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
         assert record.state == State.AWAITING_REVIEW
         assert called == [0.1]
         locks = record.events.read({"lock"})
-        assert len(locks) == 1 and locks[0]["waited_s"] >= 0.2
+        assert len(locks) == 1 and locks[0]["waited_s"] == 120
     else:
         assert not called and not record.events.read({"lock"})
-        assert record.state == (State.ABANDONED if outcome == "abort" else State.FAILED)
-        assert record.events.tail(1)[0]["reason"] == ("aborted" if outcome == "abort" else "task_timeout")
+        assert record.state == State.ABANDONED
+        assert record.events.tail(1)[0]["reason"] == "aborted"
 
 
 

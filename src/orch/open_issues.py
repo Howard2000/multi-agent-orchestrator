@@ -10,6 +10,8 @@ from orch.states import State
 from orch.store import StoreError, TaskStore
 
 
+MAX_ISSUES = 20
+MAX_TEXT = 2000
 _TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -30,18 +32,27 @@ def _fields(item: object, label: str) -> tuple[str | None, str]:
     if target is not None and (not isinstance(target, str) or not _TASK_ID.fullmatch(target)):
         raise ValueError(f"{label}.for must be a task id or null")
     text = item["text"]
-    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 500:
-        raise ValueError(f"{label}.text must be a nonempty string of at most 500 characters")
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
+        raise ValueError(f"{label}.text must be a nonempty string of at most {MAX_TEXT} characters")
     text.encode("utf-8")
     return target, text.strip()
 
 
-def normalize(value: object) -> list[dict[str, str | None]]:
-    if not isinstance(value, list) or len(value) > 10:
-        raise ValueError("open_issues must be a list of at most 10 items")
+def normalize(value: object, *, warnings: list[str] | None = None) -> list[dict[str, str | None]]:
+    if not isinstance(value, list) or (warnings is None and len(value) > MAX_ISSUES):
+        raise ValueError(f"open_issues must be a list of at most {MAX_ISSUES} items")
     result: list[dict[str, str | None]] = []
     for index, item in enumerate(value):
-        target, text = _fields(item, f"open_issues[{index}]")
+        if warnings is not None and len(result) == MAX_ISSUES:
+            warnings.append(f"Dropped {len(value) - index} surplus open_issues after {MAX_ISSUES} valid entries")
+            break
+        try:
+            target, text = _fields(item, f"open_issues[{index}]")
+        except ValueError as exc:
+            if warnings is None:
+                raise
+            warnings.append(f"Dropped invalid entry: {exc}")
+            continue
         result.append({"for": target, "text": text})
     return result
 
@@ -94,7 +105,7 @@ def from_pack(events: list[dict]) -> list[CarriedIssue]:
         if not isinstance(items, list):
             continue
         result = []
-        # A snapshot can aggregate more than ten notes across multiple reviews.
+        # A snapshot can aggregate more than MAX_ISSUES notes across multiple reviews.
         for item in items:
             if not isinstance(item, dict):
                 continue

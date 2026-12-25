@@ -200,6 +200,7 @@ class _TaskDriver:
         self.opts = opts
         self.started = time.monotonic()
         self.quota_waited = 0.0
+        self.lock_waited = 0.0
         self.rework = record.state == State.CHANGES_REQUESTED
         self.resume_mode = record.meta.get("resume_mode") if record.state == State.QUEUED else None
         self.verify_only = self.resume_mode == "verify"
@@ -254,10 +255,8 @@ class _TaskDriver:
         self._transition(State.FAILED, reason="sandbox_unavailable")
 
     def _over_budget(self) -> bool:
-        return (
-            self.record.meta["tokens_billable"] - self.record.meta["budget_base"]
-            > self.config.limits.token_budget_per_task
-        )
+        limit = self.record.meta["token_budget_per_task"]
+        return limit is not None and self.record.meta["tokens_billable"] - self.record.meta["budget_base"] > limit
 
     def _review_ready(self, **fields: object) -> None:
         if self._over_budget():
@@ -281,7 +280,11 @@ class _TaskDriver:
         return True
 
     def _task_time_remaining(self) -> float:
-        return self.config.limits.task_timeout_min * 60 - (time.monotonic() - self.started - self.quota_waited)
+        limit = self.config.limits.task_timeout_min
+        if limit is None:
+            return float("inf")
+        elapsed = time.monotonic() - self.started - self.quota_waited - self.lock_waited
+        return limit * 60 - elapsed
 
     def _expired(self) -> bool:
         if self._task_time_remaining() > 0:
@@ -518,17 +521,21 @@ class _TaskDriver:
         if not exclusive:
             yield True
             return
+        if self._cancelled() or self._expired():
+            yield False
+            return
         waiting_since = time.monotonic()
         path = test_lock_path(self.config.server.data_dir, self.project.name)
-        while not (self._cancelled() or self._expired()):
+        while not self._cancelled():
             with FileLock(path, timeout=0.05, abort=self.abort) as lock:
                 if not lock.acquired:
                     continue
+                waited = time.monotonic() - waiting_since
+                self.lock_waited += waited
                 if self._cancelled() or self._expired():
                     break
                 self.record.events.append(
-                    "lock", round=self.round, name=f"{self.project.name}.tests",
-                    waited_s=time.monotonic() - waiting_since,
+                    "lock", round=self.round, name=f"{self.project.name}.tests", waited_s=waited,
                 )
                 yield True
                 return
@@ -697,13 +704,17 @@ class _TaskDriver:
                 self.config, self.project, self.profile.worker
             )
             self.record.update(validation_mode=self.validation_mode, artifact_paths=list(self.project.artifact_paths))
+            # An explicit budget still applies on rework. A new unlimited default must not erase an older limit.
+            budget = self.config.limits.token_budget_per_task
+            if budget is None:
+                budget = self.record.meta.get("token_budget_per_task")
             self.record.update(
                 pid=os.getpid(), pid_created=process_created(os.getpid()), children=[],
                 driver_recoveries=0 if self.rework else self.record.meta.get("driver_recoveries", 0),
                 tokens_billable=self.record.meta.get("tokens_billable", 0),
                 validation_outputs=sorted(self.validation_outputs),
                 budget_base=self.record.meta.get("tokens_billable", 0),
-                token_budget_per_task=self.config.limits.token_budget_per_task,
+                token_budget_per_task=budget,
             )
             self.watcher.start()
             if self._cancelled():
@@ -806,6 +817,8 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     total = meta.get("tokens_billable", 0)
     cycle = total - meta.get("budget_base", 0)
     limit = meta.get("token_budget_per_task", "unknown")
+    if limit is None:
+        limit = "no limit"
     lines.append(f"- Billable tokens: {total} (this cycle: {cycle} / {limit})")
     lines.append(f"- Review rounds: {meta.get('review_rounds', 0)}")
     base = meta.get("base_branch")

@@ -54,10 +54,10 @@ routing:
 limits:
   max_parallel_workers: 2
   max_fix_rounds: 4
-  max_review_rounds: 3
-  turn_timeout_min: 30
-  task_timeout_min: 180
-  token_budget_per_task: 400000
+  max_review_rounds: 3  # Headless reviewer only.
+  turn_timeout_min: 120
+  task_timeout_min: null  # No limit. Excludes quota waits and project test lock waits.
+  token_budget_per_task: null  # No limit. Set a positive integer to cap each cycle.
   # unavailable_retries: 2  # Per worker, planner or reviewer call.
   # unavailable_backoff_s: [60, 300]
   # quota_default_wait_min: 30  # Wait when the error does not give a reset time.
@@ -102,7 +102,7 @@ projects:
     isolation: worktree
     sandbox: workspace-write
     forbidden_paths: ["**/*.sln", "**/*.vcxproj", "**/*.props", "third_party/**"]
-    max_changed_files: 15
+    max_changed_files: 50  # Audit guard against runaway changes.
     standing_rules: rules/example.md
     # Install dependencies outside the sandbox in each worktree. List all files that affect installation.
     # prepare:

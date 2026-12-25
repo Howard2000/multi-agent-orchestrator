@@ -171,6 +171,14 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 - `orch.yaml`：Worker、模型**档案**（任务引用档案名而不是模型名）、按标签的**路由**及失败升级梯度、各种限制（并发、超时、token 预算、恢复）和项目。真实项目的配置建议放在私有规划仓库里，用 `--config` 或 `ORCH_CONFIG` 指向它。
 - 数据：`~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}`，文件即数据库。
 
+### 任务限制
+
+Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` 和 `limits.token_budget_per_task` 设为正整数，分别限制每个任务周期的时长和 token 用量。两项默认均为 `null`，表示不限。等待额度恢复和项目测试锁的时间不计入任务超时。修复轮次和里程碑预算仍然生效。
+
+改动文件数超过 `projects.<name>.max_changed_files`（默认 50）时，审计会报告违规。`files_hint` 提示 Worker 从哪些文件入手。审查资料包会列出提示范围外的改动和换行符发生变化的文件。`limits.max_review_rounds` 仅限制自动审查，人工仍可用 `orch review` 继续要求修改。
+
+模型档案的 `effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
+
 ## 这个项目是怎么开发的
 
 orch 本身就按它支持的方式开发：每个改动由 Claude Code 先写任务说明（见 [`specs/`](specs/)，共同约定在 [`specs/_conventions.md`](specs/_conventions.md)），交给 Codex 实现，Claude 审查 diff 并跑完整测试后再提交。设计文档见 [DESIGN.md](DESIGN.md)。

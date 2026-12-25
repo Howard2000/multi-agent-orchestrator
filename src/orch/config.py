@@ -199,9 +199,9 @@ class Limits:
     max_parallel_workers: int = 2
     max_fix_rounds: int = 4
     max_review_rounds: int = 3
-    turn_timeout_min: int = 30
-    task_timeout_min: int = 180
-    token_budget_per_task: int = 400000
+    turn_timeout_min: int = 120
+    task_timeout_min: int | None = None
+    token_budget_per_task: int | None = None
     auto_recover_driver: int = 1
     unavailable_retries: int = 2
     unavailable_backoff_s: list[int] = field(default_factory=lambda: [60, 300])
@@ -281,7 +281,7 @@ class Project:
     isolation: str = "worktree"
     sandbox: str = "workspace-write"
     forbidden_paths: list[str] = field(default_factory=list)
-    max_changed_files: int = 15
+    max_changed_files: int = 50
     standing_rules: Path | None = None
     build: BuildSpec | None = None
     tests: list[TestSpec] = field(default_factory=list)
@@ -719,7 +719,10 @@ def parse_config(data: dict, source: Path) -> Config:
         worker = item.string("worker", "codex")
         if worker not in workers:
             item.fail("worker", f"references unknown worker {worker!r}")
-        profiles[name] = Profile(name, item.string("model"), item.choice("effort", EFFORTS), worker)
+        effort = item.string("effort")
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", effort):
+            item.fail("effort", "must match [a-z][a-z0-9_-]*")
+        profiles[name] = Profile(name, item.string("model"), effort, worker)
 
     roles_reader = root.section("roles")
     roles_reader.reject_unknown({"reviewer"})
@@ -760,7 +763,8 @@ def parse_config(data: dict, source: Path) -> Config:
     limits = Limits(
         **{key: lim.integer(key, value,
                             allow_zero=key in {"auto_recover_driver", "unavailable_retries", "quota_margin_s"})
-           for key, value in limit_defaults.items() if key != backoff_key},
+           for key, value in limit_defaults.items()
+           if key != backoff_key and (value is not None or lim.data.get(key) is not None)},
         unavailable_backoff_s=list(backoff),
     )
 
@@ -802,7 +806,7 @@ def parse_config(data: dict, source: Path) -> Config:
             name, item.path("repo"), item.string("base_branch"), item.path("worktree_root"),
             item.choice("isolation", ("worktree", "in-place"), "worktree"),
             item.choice("sandbox", SANDBOXES, "workspace-write"), item.strings("forbidden_paths"),
-            item.integer("max_changed_files", 15),
+            item.integer("max_changed_files", Project.max_changed_files),
             item.path("standing_rules") if item.data.get("standing_rules") is not None else None,
             build, tests, item.choice("worker_temp", ("worktree", "inherit"), "worktree"),
             item.choice("validation", ("orchestrator", "agent+verify", "auto"), "auto"),
