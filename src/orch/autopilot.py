@@ -20,7 +20,7 @@ from orch.autopilot_help import explain
 from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, resolve_profile
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver
-from orch.locks import FileLock, read_text_with_retry
+from orch.locks import FileLock, LockError, read_text_with_retry
 from orch.plan.model import PlanItem, load_plan
 from orch.proc import process_created
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, driver_alive, schedule
@@ -132,18 +132,43 @@ def _read(path: Path) -> dict:
         raise AutopilotError(f"{path}: {exc}") from exc
 
 
-def _restart_block(config: Config, directory: Path, data: dict) -> str | None:
-    if data["status"] != "running" or (directory / "STOP").exists():
+def _restart_block(config: Config, directory: Path, data: dict,
+                   abort: threading.Event | None = None) -> str | None:
+    project = data.get("project")
+    if not isinstance(project, str) or project not in config.projects:
+        return "missing_project"
+    branch = data.get("branch")
+    if isinstance(branch, str):
+        try:
+            entry = integration.get(config, project, branch, abort=abort)
+        except (integration.IntegrationError, LockError):
+            return "invalid_registry"
+        if entry and entry.state == "closed":
+            return "closed"
+    try:
+        state = RunState(**data)
+    except TypeError:
+        return "invalid_state"
+    if (not isinstance(state.updated, str) or not isinstance(state.milestone, str)
+            or type(state.restarts) is not int):
+        return "invalid_state"
+    if state.status != "running" or (directory / "STOP").exists():
         return "stop_requested"
     if not config.autopilot.auto_restart:
         return "disabled"
-    if data.get("restarts", 0) >= config.autopilot.auto_restart:
+    if state.restarts >= config.autopilot.auto_restart:
         return "limit"
+    try:
+        if directory != run_directory(config, project, state.milestone):
+            return "invalid_state"
+    except (AutopilotError, integration.IntegrationError):
+        return "invalid_branch"
     return None
 
 
-def _restart_status(config: Config, directory: Path, data: dict) -> str:
-    block = _restart_block(config, directory, data)
+def _restart_status(config: Config, directory: Path, data: dict,
+                    abort: threading.Event | None = None) -> str:
+    block = _restart_block(config, directory, data, abort)
     if block and block != "limit":
         return block
     try:
@@ -151,8 +176,7 @@ def _restart_status(config: Config, directory: Path, data: dict) -> str:
     except OSError:
         server = None
     if server and server.schedule_interval != 0:
-        # A preflight reserves the attempt before spawning. Don't notify the
-        # tray that the last attempt failed while the server still owns it.
+        # Don't notify the tray about the last attempt while the server still owns it.
         lock = directory.parent.with_name(directory.parent.name + ".lock")
         try:
             if int(lock.read_text(encoding="utf-8-sig")) == server.pid:
@@ -164,16 +188,24 @@ def _restart_status(config: Config, directory: Path, data: dict) -> str:
 
 
 def list_runs(config: Config, project: str | None = None, *,
-              include_events: bool = False, explain_stops: bool = False) -> list[dict[str, Any]]:
+              include_events: bool = False, explain_stops: bool = False,
+              abort: threading.Event | None = None) -> list[dict[str, Any]]:
     paths = (_project_dir(config, project).glob("*/state.json") if project is not None else
              (config.server.data_dir / "autopilot").glob("*/*/state.json"))
     runs = []
     for path in sorted(paths):
+        if abort is not None and abort.is_set():
+            break
         data = _read(path)
-        data["dead"] = _active(data) and not _alive(data)
-        # The scheduler needs the saved update timestamp to claim a restart.
-        if data["dead"] and isinstance(data.get("updated"), str):
-            data["restart_status"] = _restart_status(config, path.parent, data)
+        dead = _active(data) and not _alive(data)
+        if dead:
+            status = _restart_status(config, path.parent, data, abort)
+            if status == "closed":
+                data["status"] = "closed"
+                dead = False
+            else:
+                data["restart_status"] = status
+        data["dead"] = dead
         if include_events:
             try:
                 data["events"] = EventLog(path.with_name("events.jsonl"), data["milestone"]).tail(20)
@@ -216,10 +248,11 @@ def stop(config: Config, project: str, *, milestone: str | None = None) -> Path:
 
 
 @contextmanager
-def _ownership(config: Config, project: str, *, handoff: bool = False) -> Iterator[None]:
+def _ownership(config: Config, project: str, *, handoff: bool = False,
+               abort: threading.Event | None = None) -> Iterator[None]:
     project_dir = _project_dir(config, project)
     path = project_dir.with_name(project_dir.name + ".lock")
-    with _RunLock(path, timeout=10 if handoff else 0.2) as lock:
+    with _RunLock(path, timeout=10 if handoff else 0.2, abort=abort) as lock:
         if not lock.acquired:
             raise AutopilotError(f"{project}: autopilot already running ({path})")
         yield
@@ -235,19 +268,30 @@ def _milestone_plan(config: Config, project: str, milestone: str) -> tuple[str, 
     return goal.title, items
 
 
-def _start_lock(config: Config, project: str, milestone: str) -> FileLock:
+def _start_lock(config: Config, project: str, milestone: str, abort: threading.Event | None = None) -> FileLock:
     settings = config.project(project)
-    return integration._branch_lock(config, settings, integration.branch_for(settings, milestone))
+    return integration._branch_lock(config, settings, integration.branch_for(settings, milestone), abort=abort)
 
 
-def _preflight(config: Config, state: RunState, items: list[PlanItem]) -> None:
+def _check_abort(abort: threading.Event | None) -> None:
+    if abort is not None and abort.is_set():
+        raise AutopilotError("Autopilot start interrupted")
+
+
+def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: threading.Event | None = None) -> None:
+    _check_abort(abort)
     project = config.project(state.project)
     store = TaskStore(config.server.data_dir)
     reviewer = config.roles.reviewer
     needs_planner = reviewer is None
     problems: list[str] = []
+    if project.prepare:
+        status, detail = doctor.probe_prepare_git(project)
+        if status != "ok":
+            problems.append(detail)
     profiles: dict[str, Profile] = {}
     for item in items:
+        _check_abort(abort)
         try:
             record = store.load(item.id) if store.exists(item.id) else None
             if record and record.state == State.MERGED:
@@ -273,6 +317,7 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem]) -> None:
         profiles[profile.worker] = profile
 
     for name, profile in profiles.items():
+        _check_abort(abort)
         worker = get_worker(config, profile)
         settings = config.workers[name]
         # The parsed config folds these alternative keys into the same field.
@@ -295,38 +340,43 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem]) -> None:
             status, detail = "fail", str(exc)
         if status != "ok" or not detail:
             problems.append(f"{label}: --version failed ({detail})")
+        _check_abort(abort)
         if isinstance(settings, CodexConfig) and settings.sandbox_preflight:
             try:
                 status, detail = doctor.probe_sandbox(worker, settings, project, config.server.data_dir,
-                                                      threading.Event())
+                                                      abort or threading.Event())
             except Exception as exc:
                 status, detail = "fail", str(exc)
             if status != "ok":
                 hint = doctor.sandbox_repair_hint(settings)
                 problems.append(f"{label}: sandbox preflight failed ({detail}) {hint}".rstrip())
 
+    _check_abort(abort)
     program = config.planner.executable
     if needs_planner and not _version(program, "utf-8", config.planner.env):
         problems.append(f"planner.executable ({program}): --version failed")
+    _check_abort(abort)
     if problems:
         raise AutopilotError("Autopilot preflight failed:\n- " + "\n- ".join(problems))
 
 
-def _prepare(config: Config, project: str, milestone: str, mode: str
-             ) -> tuple[Path, RunState, str]:
+def _prepare(config: Config, project: str, milestone: str, mode: str,
+             abort: threading.Event | None = None) -> tuple[Path, RunState, str]:
     _, items = _milestone_plan(config, project, milestone)
     settings = config.project(project)
     branch = integration.branch_for(settings, milestone)
     directory = _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
     path = directory / "state.json"
-    entry = integration.get(config, settings, branch)
+    entry = integration.get(config, settings, branch, abort=abort)
     if entry and (entry.state == "closed" or entry.milestone != milestone):
         raise AutopilotError(f"{project}/{branch}: integration branch is closed or belongs to another milestone")
     previous = _read(path) if path.exists() else None
     if previous and (previous["project"], previous["milestone"]) != (project, milestone):
         raise AutopilotError(f"{path}: milestone directory already in use")
-    for data in list_runs(config, project):
-        if _active(data) and not data["dead"]:
+    for other in _project_dir(config, project).glob("*/state.json"):
+        _check_abort(abort)
+        data = _read(other)
+        if _active(data) and _alive(data):
             raise AutopilotError(f"{project}: autopilot already running for {data['milestone']}")
     if mode == "restart" and (not previous or previous["status"] != "running" or (directory / "STOP").exists()):
         raise AutopilotError(f"{project}/{milestone}: run is no longer running")
@@ -351,7 +401,7 @@ def _prepare(config: Config, project: str, milestone: str, mode: str
                          dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
                          asdict(config.autopilot), base_branch=settings.base_branch)
     state.budgets.pop("auto_restart", None)
-    _preflight(config, state, items)
+    _preflight(config, state, items, abort)
     directory.mkdir(parents=True, exist_ok=True)
     if resume and mode != "restart" and previous and previous["budgets"] != state.budgets:
         EventLog(directory / "events.jsonl", milestone).append(
@@ -369,25 +419,22 @@ def _begin(directory: Path, state: RunState, step: str, pid: int) -> None:
     EventLog(directory / "events.jsonl", state.milestone).append("autopilot", step=step)
 
 
-def _reserve_restart(config: Config, project: str, milestone: str, updated: str) -> Path:
-    directory = run_directory(config, project, milestone)
-    with _RunLock(directory / "state.lock", timeout=None):
-        data = _read(directory / "state.json")
-        if ((data["project"], data["milestone"], data["updated"]) != (project, milestone, updated)
-                or _alive(data) or _restart_block(config, directory, data)):
-            raise AutopilotError(f"{project}/{milestone}: run no longer eligible for restart")
-        state = RunState(**data)
-        state.restarts += 1
-        _write(directory, state)
-    return directory
+def _reserve_restart(directory: Path, original: RunState, abort: threading.Event | None) -> int:
+    # The project and branch locks exclude other starters during preflight.
+    # Charge a completed attempt (including a real failure) only after that cancellable work.
+    with _RunLock(directory / "state.lock", timeout=None, abort=abort) as lock:
+        if not lock.acquired or _read(directory / "state.json")["updated"] != original.updated:
+            raise AutopilotError(f"{directory}: restart interrupted or run changed")
+        _check_abort(abort)
+        original.restarts += 1
+        _write(directory, original)
+        return original.restarts
 
 
-def _launch(config: Config, project: str, milestone: str, mode: str) -> tuple[Path, RunState]:
-    directory, state, step = _prepare(config, project, milestone, mode)
-    if mode == "restart":
-        if (directory / "STOP").exists():
-            raise AutopilotError(f"{project}/{milestone}: stop requested during preflight")
-        step = "auto_restarted"
+def _launch(config: Config, directory: Path, state: RunState, step: str) -> tuple[Path, RunState]:
+    project, milestone = state.project, state.milestone
+    if step == "auto_restarted" and (directory / "STOP").exists():
+        raise AutopilotError(f"{project}/{milestone}: stop requested during preflight")
     try:
         with (directory / "autopilot.log").open("ab") as log:
             child = subprocess.Popen(
@@ -396,7 +443,7 @@ def _launch(config: Config, project: str, milestone: str, mode: str) -> tuple[Pa
                 stderr=log, **background_options(),
             )
     except OSError as exc:
-        if mode != "restart":
+        if step != "auto_restarted":
             _begin(directory, state, step, os.getpid())
             state.status, state.stop_reason = "stopped", "launch_error"
             _save(directory, state)
@@ -408,34 +455,55 @@ def _launch(config: Config, project: str, milestone: str, mode: str) -> tuple[Pa
     return directory, state
 
 
+def _restart_failure(directory: Path, milestone: str, exc: Exception) -> AutopilotError:
+    EventLog(directory / "events.jsonl", milestone).append(
+        "autopilot", step="auto_restart_failed", message=str(exc),
+    )
+    return AutopilotError(f"{directory}: automatic restart failed: {exc}")
+
+
 def launch_background(config: Config, project: str, milestone: str, *,
-                      resume: bool = False, restart_updated: str | None = None) -> tuple[Path, RunState]:
-    with _ownership(config, project), _start_lock(config, project, milestone):
+                      resume: bool = False, restart_updated: str | None = None,
+                      abort: threading.Event | None = None) -> tuple[Path, RunState]:
+    with _ownership(config, project, abort=abort), _start_lock(config, project, milestone, abort) as lock:
+        if not lock.acquired:
+            raise AutopilotError(f"{project}/{milestone}: start interrupted")
         if restart_updated is None:
-            return _launch(config, project, milestone, "resume" if resume else "start")
-        directory = _reserve_restart(config, project, milestone, restart_updated)
+            mode = "resume" if resume else "start"
+            return _launch(config, *_prepare(config, project, milestone, mode, abort))
+
+        directory = run_directory(config, project, milestone)
+        data = _read(directory / "state.json")
+        if ((data["project"], data["milestone"], data["updated"]) != (project, milestone, restart_updated)
+                or _alive(data) or _restart_block(config, directory, data, abort)):
+            raise AutopilotError(f"{project}/{milestone}: run no longer eligible for restart")
+        original = RunState(**data)
         try:
-            return _launch(config, project, milestone, "restart")
+            _, state, _ = _prepare(config, project, milestone, "restart", abort)
         except Exception as exc:
-            EventLog(directory / "events.jsonl", milestone).append(
-                "autopilot", step="auto_restart_failed", message=str(exc),
-            )
-            raise AutopilotError(f"{directory}: automatic restart failed: {exc}") from exc
+            _reserve_restart(directory, original, abort)
+            raise _restart_failure(directory, milestone, exc) from exc
+        state.restarts = _reserve_restart(directory, original, abort)
+        try:
+            return _launch(config, directory, state, "auto_restarted")
+        except Exception as exc:
+            raise _restart_failure(directory, milestone, exc) from exc
 
 
-def restart_dead_runs(config: Config) -> None:
+def restart_dead_runs(config: Config, *, abort: threading.Event | None = None) -> None:
     """Run one server scan, serially, outside the scheduler thread."""
     if not config.autopilot.auto_restart:
         return
     for path in sorted((config.server.data_dir / "autopilot").glob("*/*/state.json")):
+        if abort is not None and abort.is_set():
+            return
         try:
             data = _read(path)
-            if (_restart_block(config, path.parent, data) or _alive(data)
-                    or data["project"] not in config.projects or not isinstance(data["updated"], str)):
+            if not _active(data) or _alive(data) or _restart_block(config, path.parent, data, abort):
                 continue
             launch_background(config, data["project"], data["milestone"], resume=True,
-                              restart_updated=data["updated"])
-        except (AutopilotError, ConfigError, integration.IntegrationError, KeyError, TypeError, OSError):
+                              restart_updated=data["updated"], abort=abort)
+        except (AutopilotError, ConfigError, integration.IntegrationError, LockError, KeyError, TypeError, OSError):
             # A competing owner can win the race. After reservation the
             # launcher records failures in this run's log. Keep scanning.
             continue
@@ -630,10 +698,13 @@ class _Loop:
                     backoffs = limits.unavailable_backoff_s
                     until = now + timedelta(seconds=backoffs[min(attempt - 1, len(backoffs) - 1)])
                 else:
-                    until = (exc.reset_at + timedelta(seconds=limits.quota_margin_s)
-                             if exc.reset_at else now + timedelta(minutes=limits.quota_default_wait_min))
+                    default = now + timedelta(minutes=limits.quota_default_wait_min)
+                    until = exc.reset_at + timedelta(seconds=limits.quota_margin_s) if exc.reset_at else default
+                    if until <= now:
+                        # A stale reset can justify one immediate retry per planner call.
+                        until = default if quota_attempt else now
                     delay = (until - now).total_seconds()
-                    if delay <= 0 or state.quota_wait_s + delay > limits.quota_max_wait_h * 3600:
+                    if state.quota_wait_s + delay > limits.quota_max_wait_h * 3600:
                         raise
                     # Reserve once. A resumed wait keeps this deadline and reservation.
                     state.quota_wait_s += delay

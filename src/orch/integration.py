@@ -130,10 +130,12 @@ def _decode(project: Project, key: str, value: dict) -> IntegrationBranch:
 
 
 @contextmanager
-def _registry(config: Config, project: Project, branch: str = "*",
-              ) -> Iterator[tuple[Path, dict[str, IntegrationBranch]]]:
+def _registry(config: Config, project: Project, branch: str = "*", *,
+              abort: threading.Event | None = None) -> Iterator[tuple[Path, dict[str, IntegrationBranch]]]:
     path = _registry_path(config, project)
-    with FileLock(path.with_suffix(".lock"), timeout=None):
+    with FileLock(path.with_suffix(".lock"), timeout=None, abort=abort) as lock:
+        if not lock.acquired:
+            raise IntegrationError(f"{project.name}/{branch}: registry lookup aborted")
         try:
             try:
                 contents = read_text_with_retry(path)
@@ -184,8 +186,9 @@ def create(config: Config, project_name: str, milestone: str, *, by: str) -> Int
         return entry
 
 
-def get(config: Config, project: str | Project, branch: str) -> IntegrationBranch | None:
-    with _registry(config, _project(config, project), branch) as (_, branches):
+def get(config: Config, project: str | Project, branch: str, *,
+        abort: threading.Event | None = None) -> IntegrationBranch | None:
+    with _registry(config, _project(config, project), branch, abort=abort) as (_, branches):
         return branches.get(branch)
 
 

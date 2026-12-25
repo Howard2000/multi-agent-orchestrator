@@ -253,6 +253,20 @@ def test_restart_explanation(tmp_path: Path, status: str, phrase: str, resume: b
     assert any(" resume " in item.command for item in result.commands) == resume
 
 
+@pytest.mark.parametrize(("status", "reason", "action"), [
+    ("missing_project", "Project 'demo' is missing", "Restore its configuration"),
+    ("invalid_state", "incompatible fields", "Restore a compatible state.json"),
+    ("invalid_branch", "branch could not be resolved", "Check the repository"),
+    ("invalid_registry", "registry could not be read", "Repair the project registry"),
+])
+def test_unrestartable_run_explanation(tmp_path: Path, status: str, reason: str, action: str) -> None:
+    run = run_data("") | dict(status="running", dead=True, restart_status=status)
+    result = explain(run, TaskStore(tmp_path))
+    assert "cannot restart" in result.summary and reason in result.summary and action in result.summary
+    assert_commands(result)
+    assert not any(" resume " in item.command for item in result.commands)
+
+
 def test_retry_limit_explanations(tmp_path: Path) -> None:
     store = TaskStore(tmp_path)
     run = run_data("planner_error:T-7")

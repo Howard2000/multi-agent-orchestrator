@@ -44,7 +44,8 @@ def overview_phases(config: Config, task: Row, detail: Row | None) -> tuple[Cont
     project = config.projects.get(task["project"])
     verify = meta.get("validation_mode") == "agent+verify" or (project and project.validation == "agent+verify")
     phases = ("prepare", "code", "verify" if verify else "check", "review")
-    skip_checks = current != 2 and project is not None and not project.check_list()
+    requested = detail.get("requested_checks", []) if detail else []
+    skip_checks = current != 2 and project is not None and not project.checks_for(requested)
     ascii_mode = config.tui.glyphs == "ascii"
     done, active, future, skipped = ("v", "*", "o", "-") if ascii_mode else ("✓", "●", "○", "–")
     separator = Content(" -- " if ascii_mode else " ── ")

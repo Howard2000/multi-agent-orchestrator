@@ -105,6 +105,17 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         last = f" while handling {task}" if task else ""
         inspect = Command(f"orch status {task}") if task else progress
         status = data.get("restart_status", "no_server")
+        blocked = {
+            "missing_project": f"Project {project!r} is missing from the configuration. Restore its configuration.",
+            "invalid_state": "The saved run state has missing, unknown or incompatible fields. "
+                             "Restore a compatible state.json or use the orch version that wrote it.",
+            "invalid_registry": "The integration registry could not be read. Repair the project registry.",
+            "invalid_branch": "The integration branch could not be resolved. Check the repository and branch prefix.",
+        }
+        if status in blocked:
+            return Explanation(f"The Autopilot process exited unexpectedly{last}. "
+                               f"The server cannot restart this run. {blocked[status]}",
+                               log, [inspect if task else Command("orch autopilot status")])
         recovery = {
             "pending": "The server will restart this run on a scheduler tick.",
             "restarting": "The server is restarting this run.",

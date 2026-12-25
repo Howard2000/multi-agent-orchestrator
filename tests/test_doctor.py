@@ -19,7 +19,7 @@ from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capab
 from orch.pipeline import resolve_validation_mode
 from orch.proc import ProcResult
 from orch.workers.codex import CodexWorker
-from orch.worktree import ORCH_TMP, git, open_worktree, remove_worktree
+from orch.worktree import ORCH_TMP, WorktreeError, git, open_worktree, remove_worktree
 from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
@@ -583,6 +583,31 @@ def test_cli_sigint_cleans_up(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
     assert all(check["status"] == "skip" for check in report["checks"][1:])
     assert signal.getsignal(signal.SIGINT) == previous
     assert_removed(env)
+
+
+@pytest.mark.parametrize("prepare", [True, False])
+def test_git_without_attr_source(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, prepare: bool) -> None:
+    project = env.config.project("demo")
+    if prepare:
+        project.prepare = [PrepareSpec("demo")]
+    probes: list[str] = []
+
+    def old_git(args: list[str], cwd: Path) -> str:
+        if args[0].startswith("--attr-source="):
+            probes.append(args[0])
+            raise WorktreeError("unknown option")
+        return git(args, cwd)
+
+    monkeypatch.setattr(doctor, "git", old_git)
+    report = run_doctor(env.config, "demo", build=False)
+    repo = next(entry for entry in report.checks if entry.name == "repo")
+    if prepare:
+        assert probes == ["--attr-source=HEAD"]
+        assert repo.status == "fail" and "prepare requires Git" in repo.detail
+        assert "--attr-source" in repo.detail and "Upgrade Git" in repo.detail
+    else:
+        assert repo.status == "ok" and not probes
+        assert all(entry.status != "fail" for entry in report.checks)
 
 
 @pytest.mark.parametrize("mode", ["ok", "fail", "legacy", "disabled"])

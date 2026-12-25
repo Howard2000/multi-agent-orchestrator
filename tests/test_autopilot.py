@@ -25,6 +25,7 @@ from orch.quota import block_worker, worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
+from orch.tray import NotificationTracker
 from orch.workers import WorkerTurn
 from orch.workers.claude_code import ClaudeCodeWorker
 from orch.worktree import WorktreeError, create_worktree, git
@@ -818,6 +819,17 @@ def test_interrupt_running_planner(scenario: Scenario, job: str, signal: str) ->
     assert not any(e["step"] == "error" for e in s.events.read())
 
 
+def test_preflight_requires_attr_source_only_for_prepare(scenario: Scenario) -> None:
+    config = scenario.env.config
+    with patch.object(autopilot.doctor, "git", side_effect=WorktreeError("unknown option")) as git_probe:
+        autopilot._prepare(config, "demo", "M1", "start")
+        git_probe.assert_not_called()
+        config.project("demo").prepare = [PrepareSpec("demo")]
+        with pytest.raises(autopilot.AutopilotError, match="prepare requires Git.*--attr-source"):
+            autopilot._prepare(config, "demo", "M1", "start")
+        git_probe.assert_called_once()
+
+
 @pytest.mark.parametrize("resume", [False, True])
 def test_preflight_reports_all_errors_without_starting(scenario: Scenario, resume: bool) -> None:
     s = scenario
@@ -1016,6 +1028,26 @@ def test_unavailable_stops_at_budget_or_retry_limit(scenario: Scenario, budget: 
     assert sleep.call_count == (0 if budget == 12 else 1)
     assert state.usage["planner_tokens"] == 12 * (sleep.call_count + 1)
     assert not s.launches
+
+
+def test_past_quota_reset_retries_once_then_reserves_default_wait(scenario: Scenario) -> None:
+    s = scenario
+    limits = s.env.config.limits
+    limits.quota_margin_s = 60
+    limits.quota_default_wait_min = 40
+    limits.quota_max_wait_h = 1
+    reset = datetime.now().astimezone() - timedelta(minutes=2)
+    s.planner.review_task.side_effect = [planner.ReviewerQuotaError("quota", s.usage, reset_at=reset) for _ in range(3)]
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        assert s.planner.review_task.call_count == 2
+        waits.append(seconds)
+
+    state = s.run(sleep=sleep)
+    assert waits == pytest.approx([2400], abs=3)
+    assert state.quota_wait_s == 2400 and state.stop_reason == "reviewer_quota:A"
+    assert s.planner.review_task.call_count == 3
 
 
 def test_quota_deadlines_and_cumulative_limit(scenario: Scenario) -> None:
@@ -1230,6 +1262,45 @@ def test_restart_failure_consumes_attempt(scenario: Scenario, failure: str) -> N
     run, = autopilot.list_runs(config, explain_stops=True)
     assert run["dead"] and run["restarts"] == 1
     assert "limit" in run["explanation"]["summary"]
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("removed", "missing_project"), ("unknown", "invalid_state"), ("missing_updated", "invalid_state"),
+    ("closed", "closed"),
+])
+def test_unrestartable_run(scenario: Scenario, case: str, reason: str) -> None:
+    s = scenario
+    config = s.env.config
+    state = dead_run(s)
+    if case == "removed":
+        del config.projects["demo"]
+    elif case == "closed":
+        integration.create(config, "demo", "M1", by="demo")
+        integration.close(config, "demo", state.branch, by="demo")
+    else:
+        data = asdict(state)
+        if case == "unknown":
+            data["unknown"] = True
+        else:
+            del data["updated"]
+        (s.directory / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    server = SimpleNamespace(schedule_interval=5, pid=os.getpid())
+    with patch.object(autopilot, "read_state", return_value=server), patch.object(autopilot, "launch_background") as launch:
+        autopilot.restart_dead_runs(config)
+        launch.assert_not_called()
+        run, = autopilot.list_runs(config, explain_stops=True)
+    assert run["restarts"] == 0 and run.get("restart_status") != "pending"
+    tracker = NotificationTracker(config.server.data_dir / "notify-state.json", ["autopilot"])
+    tracker.update([], [])
+    notices = tracker.update([], [], [run])
+    if reason == "closed":
+        assert not run["dead"] and run["status"] == "closed" and not notices
+    else:
+        assert run["dead"] and run["restart_status"] == reason
+        assert "cannot restart" in run["explanation"]["summary"]
+        assert len(notices) == 1 and notices[0].title == "Autopilot M1 dead"
+        assert not tracker.update([], [], [run])
 
 
 def test_dead_run_restart_status(scenario: Scenario) -> None:

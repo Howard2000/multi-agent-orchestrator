@@ -1,6 +1,7 @@
 """Per-directory server discovery, lifecycle, and CLI integration."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 import http.client
 from http.server import ThreadingHTTPServer
@@ -17,13 +18,16 @@ from unittest.mock import patch
 import psutil
 import pytest
 
-from orch import cli, tray
+from orch import autopilot, cli, doctor, integration, tray
 from orch.config import Config, load_config
+from orch.locks import FileLock
 from orch.server_state import ServerState, read_state, write_state
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import server
+from test_autopilot import Scenario, dead_run, scenario
+from test_pipeline import pipeline_env
 
 
 @pytest.fixture
@@ -152,6 +156,55 @@ def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.Monke
     assert not thread.is_alive()
     for name in ("server.json", "server.stop", "server.lock"):
         assert not (data_dir / name).exists()
+
+
+@pytest.mark.parametrize("waiting_for", ["branch", "registry", "state", "probe"])
+def test_close_interrupts_restart(scenario: Scenario, waiting_for: str) -> None:
+    config = scenario.env.config
+    original = dead_run(scenario)
+    started = threading.Event()
+    if waiting_for == "registry":
+        path = integration._registry_path(config, config.project("demo")).with_suffix(".lock")
+    elif waiting_for == "state":
+        path = scenario.directory / "state.lock"
+    else:
+        path = autopilot._start_lock(config, "demo", "M1").path
+    held = FileLock(path, timeout=1)
+    remove_stale = FileLock._remove_stale
+
+    def contended(lock: FileLock) -> None:
+        if lock.path == held.path:
+            started.set()
+        remove_stale(lock)
+
+    def probe(worker: Any, settings: Any, project: Any, data_dir: Path, abort: threading.Event) -> tuple[str, str]:
+        if waiting_for != "probe":
+            return "ok", "passed"
+        started.set()
+        abort.wait(8)
+        return "fail", "aborted"
+
+    with patch.object(autopilot, "subprocess") as processes:
+        with (nullcontext() if waiting_for == "probe" else held,
+              patch.object(FileLock, "_remove_stale", contended),
+              patch.object(doctor, "probe_sandbox", probe)):
+            instance = server.make_server(config, host="127.0.0.1", port=0, schedule_interval=60)
+            try:
+                instance.restart_scan.set()
+                assert started.wait(5)
+            finally:
+                before = time.monotonic()
+                instance.server_close()
+            assert time.monotonic() - before < 3
+            assert instance.restarter and not instance.restarter.is_alive()
+        processes.Popen.assert_not_called()
+        assert autopilot._read(scenario.directory / "state.json") == asdict(original)
+        assert not scenario.events.read()
+
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+        assert autopilot.list_runs(config)[0]["restarts"] == 1
 
 
 def test_detached_cli(config: Config) -> None:

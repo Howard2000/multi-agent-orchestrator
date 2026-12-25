@@ -298,6 +298,8 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
                 continue
             if kind == "check":
                 status = check_status(event)
+                if event.get("source") == "integration":
+                    status += " (integration)"
             else:
                 status = event.get("warning") or ", ".join(event.get("violations", []))
                 status = status or ("passed" if event.get("ok", True) else "failed")

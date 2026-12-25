@@ -39,7 +39,7 @@
 
 ## 前置条件
 
-- Windows 10/11、[git](https://git-scm.com/)、[uv](https://docs.astral.sh/uv/)（用来提供 Python 3.11+）
+- Windows 10/11、[Git](https://git-scm.com/)（使用 `prepare` 的项目需要 Git 2.41 起提供的全局选项 `--attr-source`）、[uv](https://docs.astral.sh/uv/)（用来提供 Python 3.11+）
 - [Codex CLI](https://github.com/openai/codex)，并已登录。支持自定义 wrapper 脚本（`workers.codex.wrapper` 或环境变量 `ORCH_CODEX_WRAPPER`）。
 - 可选：[Claude Code](https://claude.com/claude-code)，作为规划者。
 
@@ -136,9 +136,9 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 
 将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
 
-规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。
+规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。如果刷新时间加上缓冲时间后仍已过期，Autopilot 会立即重试一次。再次收到过期的刷新时间时，按默认时长等待。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。
 
-保持 `orch server` 运行并启用调度，服务器就能在 Autopilot 进程意外退出后尝试重启。默认在两次任务合入之间最多尝试一次，预检失败也计入次数。合入任务或手动恢复后，计数归零。将 `autopilot.auto_restart` 设为 `0` 可关闭自动重启。服务器不会重启正在停止或已经停止的运行。
+保持 `orch server` 运行并启用调度，服务器就能在 Autopilot 进程意外退出后尝试重启。默认在两次任务合入之间最多尝试一次，预检失败也计入次数。等待锁或预检期间关闭服务器不会消耗重启次数。合入任务或手动恢复后，计数归零。将 `autopilot.auto_restart` 设为 `0` 可关闭自动重启。服务器不会重启正在停止或已经停止的运行。
 
 1. 从小里程碑开始。确保 Claude Code 可用，并在项目规划目录下的 `plans/cpp-app.yaml` 中定义仅含一个任务的里程碑 `demo`，然后在 `my-orch.yaml` 中设定较低的预算并启动。
 
