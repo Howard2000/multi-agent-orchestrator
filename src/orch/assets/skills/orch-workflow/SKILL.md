@@ -41,7 +41,7 @@ description: Delegate a code change in project "{{PROJECT}}" to Codex through th
 
    - worktree 基于 base 分支的**已提交**内容，看不到用户未提交的改动；说明以已提交代码为准。
    - 任务要基于非默认分支（例如某个主题分支）时，在 frontmatter 写 `base_branch`，或提交时加 `--base <分支>`；**不要**为此去改项目配置。
-   - 写清楚、写具体：首轮说明越准，返工越少。返工会重发整个会话上下文，比首轮贵数倍。
+   - 写清楚、写具体：首轮说明越准，返工越少。每轮返工通常比首轮少用很多 token，但每次都要重新检查和审查，所以请一次提全所有意见。
 2. **提交**：`orch submit {{TASKS_DIR}}/<id>.md`
 3. **后台等待**：用 `run_in_background` 执行 `orch wait <id>`，等完成通知，**不要轮询**。编译/测试可能很久。
    - worker 额度耗尽时，任务可能在 `coding`/`fixing` 暂停至额度刷新。用 `orch quota` 查看；`orch wait` 会继续等待，请勿因此中止或重开任务。

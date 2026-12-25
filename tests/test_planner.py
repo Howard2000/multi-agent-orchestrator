@@ -417,6 +417,10 @@ def test_codex_review_retry(pipeline_env: PipelineEnv, mode: str) -> None:
     assert (run / "r2.final.md").is_file()
     started = json.loads((run / "r1.codex.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert started["thread_id"] == usage.session
+    total = json.loads((run / "r2.codex.jsonl").read_text(encoding="utf-8").splitlines()[-1])["usage"]
+    assert usage.tokens_in + usage.tokens_cached_in == total["input_tokens"]
+    assert usage.tokens_cached_in == total["cached_input_tokens"]
+    assert usage.tokens_out == total["output_tokens"]
     event, = record.events.read({"planner"})
     assert event["tokens_in"] == 180 and event["ok"] is (mode == "review-retry")
 

@@ -35,6 +35,35 @@ def canonical_event(event: dict) -> dict:
     return mapped
 
 
+def usage_delta(total: dict[str, int], previous: dict[str, int]) -> dict[str, int]:
+    """A decrease in any counter means the whole set of counters restarted."""
+    if any(value < previous.get(key, 0) for key, value in total.items()):
+        return total
+    return {key: value - previous.get(key, 0) for key, value in total.items()}
+
+
+class TurnUsage:
+    """Convert legacy Codex totals in event order, keeping one baseline per session."""
+
+    def __init__(self) -> None:
+        self._totals: dict[str, dict[str, int]] = {}
+
+    def normalize(self, event: dict) -> dict:
+        session = event.get("session")
+        if (event.get("usage") == "turn" or event.get("worker", "codex") != "codex"
+                or not isinstance(session, str) or not session):
+            return event
+        total = {}
+        for key in ("tokens_in", "tokens_cached_in", "tokens_out", "tokens_reasoning_out"):
+            value = event.get(key)
+            total[key] = value if type(value) is int and value >= 0 else 0
+        previous = self._totals.get(session, {})
+        # Interrupted turns without a completion recorded zeroes, not a new baseline.
+        if any(total.values()) or event.get("ok") is True:
+            self._totals[session] = total
+        return {**event, **usage_delta(total, previous)}
+
+
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 

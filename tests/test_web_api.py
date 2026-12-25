@@ -344,6 +344,28 @@ def test_agents_and_access_denied(config: Config, monkeypatch: pytest.MonkeyPatc
     assert api.list_agents(config, store)[0]["started"] is None
 
 
+@pytest.mark.parametrize("worker,marked_from,expected", [
+    ("codex", 4, [11, 11, 11]),
+    ("codex", 1, [11, 22, 33]),
+    ("codex", 3, [11, 11, 33]),
+    ("other", 4, [11, 22, 33]),
+])
+def test_cached_turn_usage(tmp_path: Path, worker: str, marked_from: int, expected: list[int]) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path, "T1")
+    with api._turn_lock:
+        for n in range(1, 4):
+            marker = {"usage": "turn"} if n >= marked_from else {}
+            log.append("agent_turn", round=n, session="demo", worker=worker,
+                       tokens_in=10 * n, tokens_cached_in=2 * n, tokens_out=3 * n, **marker)
+            if n == 1:
+                assert api._read_turns(path)[0]["tokens"] == 11
+        incremental = api._read_turns(path)
+        api._turn_cache.pop(path)
+        assert api._read_turns(path) == incremental
+        assert [turn["tokens"] for turn in incremental] == expected
+
+
 def test_agent_turn_history(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     store = TaskStore(config.server.data_dir)
     record = create_task(store)

@@ -1,13 +1,14 @@
 """Worker-neutral turn results and adapter selection."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import subprocess
 import threading
-from typing import Mapping, Protocol
+from typing import Mapping, Protocol, TextIO
 
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile
 from orch.proc import ProcResult
@@ -15,6 +16,8 @@ from orch.proc import ProcResult
 
 @dataclass
 class WorkerTurn:
+    """Token counts cover this turn only. Adapters convert session totals to per-turn counts."""
+
     session_id: str | None
     exit_code: int | None
     final_message: str
@@ -36,6 +39,31 @@ class WorkerTurn:
     quota: bool = False
     quota_message: str | None = None
     quota_reset_at: datetime | None = None
+
+
+def _open_attempt_log(out_dir: Path, round: int, worker: str) -> tuple[TextIO, int]:
+    """Keep earlier attempts available as baselines when a round is retried."""
+    attempt = 1
+    while True:
+        suffix = "" if attempt == 1 else f".{attempt}"
+        path = out_dir / f"r{round}{suffix}.{worker}.jsonl"
+        try:
+            return path.open("x", encoding="utf-8", newline=""), attempt
+        except FileExistsError:
+            attempt += 1
+
+
+def _earlier_logs(out_dir: Path, worker: str, before: tuple[int, int]) -> Iterator[Path]:
+    """Yield logs by descending round and attempt number."""
+    pattern = re.compile(rf"r(\d+)(?:\.(\d+))?\.{re.escape(worker)}\.jsonl")
+    candidates = []
+    for path in out_dir.glob(f"r*.{worker}.jsonl"):
+        if match := pattern.fullmatch(path.name):
+            attempt = (int(match[1]), int(match[2] or 1))
+            if attempt < before:
+                candidates.append((attempt, path))
+    for _, path in sorted(candidates, reverse=True):
+        yield path
 
 
 class Worker(Protocol):

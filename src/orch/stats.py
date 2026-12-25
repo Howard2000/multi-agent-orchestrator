@@ -8,6 +8,7 @@ import math
 from statistics import mean
 from typing import TypedDict, TypeVar
 
+from orch.events import TurnUsage
 from orch.rejections import CATEGORIES, UNCATEGORIZED
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -104,7 +105,8 @@ def _rejection_event(event: dict) -> RejectionEvent:
 
 def task_stats(record: TaskRecord) -> TaskStats:
     events = record.events.read()
-    turns = [event for event in events if event.get("type") == "agent_turn"]
+    usage = TurnUsage()
+    turns = [usage.normalize(event) for event in events if event.get("type") == "agent_turn"]
     reviews = [event for event in events if event.get("type") == "review"]
     rejections = [_rejection_event(event) for event in reviews if event.get("verdict") == "changes_requested"]
     builds = [event for event in events if event.get("type") == "check" and event.get("name") == "build"

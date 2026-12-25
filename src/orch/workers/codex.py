@@ -13,9 +13,10 @@ import threading
 from orch.config import (
     CodexConfig, Profile, _DEFAULT_SANDBOX_ERROR_PATTERNS, _DEFAULT_UNAVAILABLE_PATTERNS,
 )
+from orch.events import usage_delta
 from orch.proc import ProcResult, run_streaming
 from orch.quota import BUILTIN_QUOTA_PATTERNS, match_quota, parse_reset
-from orch.workers import WorkerTurn, _version, merge_env
+from orch.workers import WorkerTurn, _earlier_logs, _open_attempt_log, _version, merge_env
 
 
 class CodexError(Exception):
@@ -89,6 +90,51 @@ def display_command(cmd: str) -> str:
     return inner.replace("\\\\", "\\")
 
 
+def _decode_event(line: str) -> dict | None:
+    try:
+        event = json.loads(line.lstrip("\ufeff"))
+    except (ValueError, RecursionError):
+        return None
+    return event if isinstance(event, dict) and isinstance(event.get("type"), str) else None
+
+
+def _usage(usage: dict) -> dict[str, int]:
+    counts = {}
+    for target, source in (
+        ("tokens_in", "input_tokens"),
+        ("tokens_cached_in", "cached_input_tokens"),
+        ("tokens_out", "output_tokens"),
+        ("tokens_reasoning_out", "reasoning_output_tokens"),
+    ):
+        value = usage.get(source, 0)
+        counts[target] = value if type(value) is int and value >= 0 else 0
+    return counts
+
+
+def _prior_session_usage(out_dir: Path, session: str, before: tuple[int, int]) -> dict[str, int]:
+    """Find the last completed total, skipping interrupted attempts and other threads."""
+    for path in _earlier_logs(out_dir, "codex", before):
+        total = None
+        thread = None
+        try:
+            with path.open(encoding="utf-8-sig", errors="replace") as stream:
+                for line in stream:
+                    event = _decode_event(line)
+                    if event is None:
+                        continue
+                    if event["type"] == "thread.started":
+                        thread = event.get("thread_id")
+                        if thread != session:
+                            break
+                    elif event["type"] == "turn.completed" and isinstance(event.get("usage"), dict):
+                        total = _usage(event["usage"])
+        except OSError:
+            continue
+        if thread == session and total is not None:
+            return total
+    return {}
+
+
 @dataclass
 class EventParser:
     session_id: str | None = None
@@ -113,6 +159,8 @@ class EventParser:
     ))
     quota_streak: int = 0
     last_quota_message: str | None = None
+    resume_session: str | None = None
+    prior_usage: dict[str, int] = field(default_factory=dict)
 
     def detect_sandbox_error(self, message: str) -> bool:
         if self.sandbox_error is not None:
@@ -156,11 +204,8 @@ class EventParser:
         return event
 
     def _parse(self, line: str) -> dict | None:
-        try:
-            event = json.loads(line.lstrip("\ufeff"))
-        except (ValueError, RecursionError):
-            return None
-        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        event = _decode_event(line)
+        if event is None:
             return None
         kind = event["type"]
         if kind in ("item.started", "item.updated"):
@@ -175,16 +220,12 @@ class EventParser:
             usage = event.get("usage")
             if not isinstance(usage, dict):
                 return None
-            counts = {}
-            for target, source in (
-                ("tokens_in", "input_tokens"),
-                ("tokens_cached_in", "cached_input_tokens"),
-                ("tokens_out", "output_tokens"),
-                ("tokens_reasoning_out", "reasoning_output_tokens"),
-            ):
-                value = usage.get(source, 0)
-                counts[target] = value if type(value) is int and value >= 0 else 0
-                setattr(self, target, getattr(self, target) + counts[target])
+            counts = _usage(usage)
+            if self.prior_usage and self.session_id == self.resume_session:
+                counts = usage_delta(counts, self.prior_usage)
+            # Each completion replaces the previous snapshot in this attempt.
+            for key, count in counts.items():
+                setattr(self, key, count)
             return {"kind": "usage", **counts}
         if kind in ("turn.failed", "error"):
             failure = kind == "turn.failed"
@@ -272,6 +313,7 @@ def run_turn(
     stderr_path = out_dir / f"r{round}.codex.stderr.txt"
     builtins = BUILTIN_QUOTA_PATTERNS if codex.quota_builtin_patterns else ()
     parser = EventParser(
+        resume_session=resume_session,
         quota_patterns=tuple(re.compile(pattern, re.IGNORECASE)
                              for pattern in (*builtins, *codex.quota_patterns)),
         unavailable_patterns=tuple(re.compile(pattern, re.IGNORECASE)
@@ -313,7 +355,11 @@ def run_turn(
         out_dir.mkdir(parents=True, exist_ok=True)
         # Retrying a round must not return a previous invocation's final message.
         final_path.unlink(missing_ok=True)
-        with (out_dir / f"r{round}.codex.jsonl").open("w", encoding="utf-8", newline="") as log:
+        log, attempt = _open_attempt_log(out_dir, round, "codex")
+        with log:
+            if resume_session is not None:
+                parser.prior_usage = _prior_session_usage(out_dir, resume_session, (round, attempt))
+
             def stdout_line(line: str) -> None:
                 nonlocal quota_abort_message
                 log.write(line)
