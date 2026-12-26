@@ -99,7 +99,7 @@
 | **根因（2026-11-06 复现）**：Windows 沙箱命令以独立本地账户 `CodexSandboxOffline` 运行，但 `TEMP/TMP` 仍指向当前用户目录，沙箱账户无权写入。最小 C++ 工程：默认 TEMP → MSB4018；**把 TEMP/TMP 指到工作区内 → 沙箱内编译成功**；以此环境启动的真实 `codex exec` 轮次也能自行编译成功。`codex sandbox -- <cmd>` 可零 token 复现沙箱环境 | 编排器启动 Worker 时把 TEMP/TMP 设到 worktree 内的临时目录；"谁来编译"做成可配置（见 §3），用 `codex sandbox` 做零成本环境探测 |
 | Claude Code auto mode 会拦截"创建以 danger-full-access 运行的 agent"的脚本（Create Unsafe Agents） | 默认保持沙箱；Claude Code 只调用编排器 CLI，并为其加显式权限规则 |
 | `--json` 事件：首条 `thread.started.thread_id` 即 session id；token 在 `turn.completed.usage`（`input_tokens/cached_input_tokens/output_tokens/reasoning_output_tokens`）；config 中废弃项 `disable_response_storage` 每次产生两条 `type:error` 的 item（无害） | 解析层按 kind 归一化，忽略该告警 |
-| `exec resume` 每轮重发整个会话上下文，但绝大部分命中缓存。**`turn.completed.usage` 是整个会话的累计值，不是单轮值**（2026-12-25 用 codex-cli 0.180 的会话文件核实；12 次续跑的累计值都只增不减）。按单轮换算，返工一轮平均约为首轮的 14%（1%～32%） | 计费口径为 input − cached + output。orch 目前把累计值当作单轮值相加，多轮任务会算多，由 O-042 修正。此前“修复轮次越多越贵”的结论由此而来，不成立；返工的主要代价是重跑检查和审查的时间 |
+| `exec resume` 每轮重发整个会话上下文，但绝大部分命中缓存。**`turn.completed.usage` 是整个会话的累计值，不是单轮值**（2026-12-25 用 codex-cli 0.180 的会话文件核实；12 次续跑的累计值都只增不减）。按单轮换算，返工一轮平均约为首轮的 14%（1%～32%） | 计费口径为 input − cached + output。O-042 起每轮只计入比上一轮多出的部分；此前的记录在统计和报告里按同样方法换算，不改写。此前“修复轮次越多越贵”的结论由此而来，不成立；返工的主要代价是重跑检查和审查的时间 |
 | Codex 沙箱以另一 Windows 身份运行：它在 `%TEMP%` 下创建的目录（如 pytest 的 `pytest-of-<user>`）普通用户无法访问；工作区内文件双方可正常读写 | 沙箱内产生的临时文件一律放在 worktree 内。反方向同理：编排器要交给沙箱读写的文件不能放在 `tempfile.mkdtemp`/`TemporaryDirectory` 建的目录里——Python 3.13+ 在 Windows 上把其 0o700 变成仅当前用户可访问的 ACL（实测沙箱 Errno 13），用普通 `mkdir` |
 | **沙箱写权限按 Codex home 区分（2026-11-20 查明）**：Windows 沙箱用受限令牌运行命令，写入除普通 ACL 外还要求文件 ACL 授予令牌中的 capability SID；每个 `CODEX_HOME` 有自己的 SID（`<home>/cap_sid`，按 cwd / writable root 分配）。Codex 只在可写根目录上加可继承 ACE，**不传播到已存在的子项**——之后新建/被重写的文件才继承。实测：同一仓库里，桌面版 home 的 SID 缺失的 34/66 个文件恰好全部写入被拒（WinError 5，含在缺失目录下新建文件），换 CLI home 则全部可写。同机两个 Codex 安装（桌面版 + CLI）共用沙箱账户，但 SID 与凭据各自独立 | Worker 一律经配置的 wrapper（固定 `CODEX_HOME`）调用，不回退到其他安装；`orch doctor` 在沙箱内逐个探测已跟踪文件的可写性并给出修复提示（R-04）；R-03 的 `whoami` 预检测不到这类问题 |
 | 真实 C++ 项目源码编码混杂：ASCII 为主，UTF-8 有/无 BOM 并存，另有少量非 UTF-8 历史文件 | 统一按 UTF-8 处理；standing rules 要求保留原 BOM；diff/patch 按字节处理 |
@@ -157,6 +157,8 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► che
 
 **驱动死亡与恢复（R-01）**：meta 记录驱动 `pid` + `pid_created`（防 PID 复用）、Worker 一产生 session 即落盘、驱动启动的子进程记入 `children`。`reconcile` 在每次调度前运行（驱动退出、submit、`orch serve` 定时、`orch wait`）：运行态但驱动已死 → 按身份校验杀掉残留子进程 → `failed (driver_died)`；每周期最多自动 reopen `limits.auto_recover_driver` 次（默认 1，走原地复核，记 `recovery` 事件），再死则停在 `failed` 等人处理。
 
+**不使用付费额度（O-049）**：账号有 credits 时，Codex 在窗口用满后不报错，直接改扣 credits。因此每轮开始前和运行中每两分钟，orch 用 `codex app-server` 查询一次用量（不花 token）；窗口用满就按下面 O-001 的方式暂停，刷新后继续同一会话。`workers.<name>.use_credits: true` 才允许使用 credits，`quota_limits.short/long` 可提前暂停。查不到用量时照常运行，由 `orch doctor` 和 autopilot 启动时提醒。运行中的那一轮最多约两分钟后停下，期间仍可能扣少量 credits；别的程序使用同一账号，orch 管不到。
+
 **额度窗口暂停与续跑（O-001）**：Worker 的错误事件命中额度规则（内置：`usage limit`、`insufficient_quota`、`rate limit`、`too many requests`、`429`、`额度/配额/限额/限流/余额不足` 等；`workers.<name>.quota_patterns` 追加，`quota_builtin_patterns: false` 关闭内置）时，该轮算作额度轮而非失败/不可用：从报错中尽量解析刷新时间（`try again at 3:05 PM`、`in 2h 30m`、`Retry-After`、ISO/epoch、`3小时后` 等），解析不到则等 `limits.quota_default_wait_min`。编排器写 `<data_dir>/workers/<worker>.quota.json` 屏蔽该 worker（调度器不再给它派新任务），驱动原地等待（状态保持 `coding`/`fixing`，记 `quota` wait/resume 事件，等待不计入 `task_timeout_min`），刷新后 resume 同一会话继续；累计等待超过 `quota_max_wait_h` 才 `failed (worker_quota)`。`orch quota` 查看、`--clear <worker>` 手动解除。
 
 ---
@@ -168,7 +170,7 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► che
    - ⚠ 每个 worktree 首次全量编译耗时较长；可考虑 `/p:OutDir` 共享或预热。
 2. **Codex 默认 `sandbox_mode=workspace-write`**，`--cd` 指向 worktree。`danger-full-access` 仅作为 profile 级开关，默认关闭。
 3. **编译/测试在编排器进程中执行**（沙箱外），命令来自配置文件的白名单，不由 Agent 生成。
-4. **审计**：每轮前后记录 HEAD 与所有 dirty 文件哈希；检测到 HEAD 移动、改了 `forbidden_paths`、改动超出 `max_changed_files` → 标记违规并停在 awaiting_review。
+4. **审计**：每轮前后记录 HEAD 与所有 dirty 文件哈希；检测到 HEAD 移动、改了 `forbidden_paths`、改动超出 `max_changed_files` → 标记违规并停在 awaiting_review。审查通过不等于放行：只有人批准时才能放行列出的违规，放行绑定到具体内容（O-047）。
 5. **从不自动合入**：`merged` 只能由人在看板或 CLI `orch approve` 触发；合入方式默认"生成 patch / 分支，由人 merge"。
 6. **Claude Code 权限**：在新项目 `.claude/settings.json` 中只放行 `orch *` 命令；Claude 不直接拼 Codex 命令行。
 
@@ -195,6 +197,8 @@ codex:
   quota_patterns: []           # 可选：额度错误正则，追加到内置规则（§2）
   quota_builtin_patterns: true
   quota_after: 2               # 连续多少条额度错误（中间无进展）即结束本轮
+  use_credits: false           # 窗口用满时等待刷新，不使用付费额度（§2）
+  quota_limits: { short: 100, long: 100 }   # 用到百分之几就不再开始新一轮；短窗口指不足一天
 
 # 模型档案：任务说明里引用 profile 名，而不是直接写模型
 profiles:
@@ -250,7 +254,7 @@ projects:
       - name: smoke
         cwd: Code/Data           # 工作目录必须是 Data/（以实际目录为准）
         cmd: ../Build/x64/Debug/App.exe --headless
-        timeout_sec: 120         # 超时视为"跑满"，非失败；崩溃/异常退出码视为失败
+        timeout_sec: 120         # 默认超时即失败；不会自己退出的程序设 timeout_is_pass: true
         pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
 ```
 
@@ -263,7 +267,7 @@ projects:
       - { name: unit, cmd: npm.cmd test, exclusive: true }
 ```
 
-- 字段：`name`（项目内唯一，`[A-Za-z0-9][A-Za-z0-9._-]*`）、`cmd`、`cwd`、`timeout_sec`（默认 600）、`parser`、`pattern`、`warning_baseline`、`timeout_is_pass`（默认 `false`，与 `tests` 的默认 `true` 不同）、`pass_if`、`exclusive`。
+- 字段：`name`（项目内唯一，`[A-Za-z0-9][A-Za-z0-9._-]*`）、`cmd`、`cwd`、`timeout_sec`（默认 600）、`parser`、`pattern`、`warning_baseline`、`timeout_is_pass`（默认 `false`，O-021 起 `tests` 也是）、`pass_if`、`exclusive`。
 - `parser`：`none`（默认）、`msbuild`、`tsc`、`eslint-json`、`regex`。`regex` 须给出 `pattern`，命名组 `file`、`msg` 必填，`line`、`col`、`severity`、`code` 可选。解析出 error 即失败，即使退出码为 0。
 - 回灌内容：有解析出的错误时给前 20 条；否则依次给结果摘要、新增 warning、stderr 末尾、日志末尾。
 - 集成分支合入后的验证执行同一列表，同样在第一个失败处停止。
@@ -342,7 +346,7 @@ acceptance:
 
 **项目级并发与测试锁（M2-04）**：`projects.<p>.max_parallel_tasks` 限制同一项目同时运行的任务数（目标程序有全局单实例互斥等共享资源时设 1）；`exclusive_tests: true`（或检查项的 `exclusive: true`）只串行化编排器执行的检查，相邻的 exclusive 检查共用一次加锁（覆盖不到 Worker 在自己回合里启动的程序）。
 
-**预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。任务已批准但没能合入（冲突或合入后验证失败）时，`reopen` 先撤回该批准提交并删除旧补丁，文件内容不变（O-027）；只有其父提交是任务原来的起点或已在目标分支上时才撤回，否则保持原样，由审计报告 HEAD 移动。
+**预算与恢复（M2-04）**：`tokens_billable` 始终累计真实用量（统计不区分环境/代码原因——编排器不做此判断）；`token_budget_per_task` 按周期限额（每次 submit / 返工 / reopen 重新起算），且只阻止"再花一轮"：超预算但编排器验证通过的回合照常进入 `awaiting_review`（标 `over_budget`）。`orch reopen <id>` 把 `failed` 任务（worktree 与会话仍在）放回队列，先不调用 Worker 直接复核当前 worktree，再按正常循环继续；是否属于环境原因由审查者判断。任务已批准但没能合入（冲突或合入前的检查失败）时，`reopen` 先撤回该批准提交并删除旧补丁，文件内容不变（O-027）；只有其父提交是任务原来的起点或已在目标分支上时才撤回，否则保持原样，由审计报告 HEAD 移动。
 
 ### 7.1 orchestrator server（M5 定稿，2026-11-20）
 
@@ -424,7 +428,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收。接下来依次是 MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）、在一个真实项目上试跑（此前不加新功能）、MS-onboard（§17）与 0.3.0，之后是 MCP 和交叉验证（§16）。O-046（遗留问题的跟踪）与 O-048（返工和安装中断后的恢复）推迟，由试跑决定是否需要。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收，MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）于 2026-12-26 完成并验收。接下来依次是 MS-fixes2（O-051，补上 MS-fixes 整体审查发现的五个小缺口）、在一个真实项目上试跑（此前不加新功能）、MS-onboard（§17）与 0.3.0，之后是 MCP 和交叉验证（§16）。O-046（遗留问题的跟踪）与 O-048（返工和安装中断后的恢复）推迟，由试跑决定是否需要。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -435,7 +439,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 | R 可靠性 | R-06 新状态 `approved`（已批准、未合入；依赖方仍等待 `merged`），单独的人工合并步骤（CLI `merge` 子命令 / TUI `m`，与 approve 同为 L2：hook 与 deny 规则拦截、无 HTTP 路由），每次合并记 `merge` 事件，server 调度时自动识别手工合并（`merged_via: detected`）并迁移旧的 `merged`+`merged: false` 记录；TUI 批准对话框在合并目标就绪时默认勾选合并。R-05 任务级 base 分支（frontmatter / `submit --base`，提交时记录并锁定，合入按记录的分支）、项目级 `merge_method`（merge-commit/squash/rebase/ff-only）、`branch_name` 模板、`delete_branch_after_merge`；推送/PR/多目标合并暂不做（合入由人在本地完成）；R-01 驱动死亡检测/清理/自动恢复；R-02 禁止按名杀进程（提示词 + 审计留痕）、模型容量类错误提前结束并退避/升级；R-03 开工前零 token 沙箱预检（`<wrapper> sandbox -- whoami`）与回合内沙箱失效识别；R-04 doctor 沙箱内逐文件可写性探测（capability SID 缺失，见 §0） | 杀掉驱动、模型满载、沙箱凭据失效三种场景都不需要人手工改 meta，且不空耗一整轮 |
 | M4 评测 | 统计视图（按 profile × tag：审查打回率、每合入任务 token/墙钟、自编译次数）、打回意见归类回填 standing rules、routing 升级；同任务多 profile 并行 A/B 降为可选（成本高、样本小） | 得出各模型/强度的对比表，回填 `profiles/routing` |
 | M5 orchestrator server | 见 §7.1。① server 骨架：单实例、`server.json`、`--headless`、定时调度+reconcile ② 操作层 + `/api/v1` L1 写接口 ③ TUI（监控、操作、配置、approve）④ 托盘 + 通知 + TUI 窗口、登录自启 | server 不在时编排照常；常驻时驱动死亡秒级发现；日常操作与配置不离开托盘/TUI |
-| M6 Autopilot | 见 §13：规划者适配器（无界面 Claude Code）、集成分支策略（只自动合入登记的集成分支、合入后验证与撤销）、autopilot 循环与停止条件、TUI 面板与里程碑验收；路线图 `planning/plans/orch.yaml` O-003…O-006 | 选定一个里程碑后无人值守完成；主分支只经人合入 |
+| M6 Autopilot | 见 §13：规划者适配器（无界面 Claude Code）、集成分支策略（只自动合入登记的集成分支，检查通过后才移动分支）、autopilot 循环与停止条件、TUI 面板与里程碑验收；路线图 `planning/plans/orch.yaml` O-003…O-006 | 选定一个里程碑后无人值守完成；主分支只经人合入 |
 | 之后按需 | 丰富 Web `orch-web`（同仓库独立包，预构建静态文件：可编辑甘特、项目接入向导、审查视图、统计图表） | — |
 
 ---
@@ -495,13 +499,13 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 目标：人选定一个里程碑后离开；orch 依计划逐个完成其中的任务，把审查通过的改动合入**为该里程碑创建的集成分支**，人最后验收整个里程碑并合入主分支。路线图见 `ROADMAP.md`、`planning/plans/orch.yaml`（O-003…O-006）。
 
-**流程**：`orch autopilot start <project> --goal <milestone>` → 从 `base_branch` 拉出集成分支 `dev/<milestone>`（登记在任务数据里）→ 循环：选下一个 ready 任务（依赖已合入集成分支）→ 无任务说明则由规划者编写（`base_branch` = 集成分支）→ 提交，照常走 Worker / 编译测试 / 审计 → 规划者审查（打回有上限）→ 通过后**编排器**合入集成分支 → 在集成分支上跑完整 build/test，失败则撤销这次合并、任务记 failed 并按策略暂停 → 下一个。里程碑完成或触发停止条件即通知人；人查看里程碑汇总（各任务改动、审查记录、测试，集成分支相对主分支的完整 diff）后**亲自**把集成分支合入主分支。
+**流程**：`orch autopilot start <project> --goal <milestone>` → 从 `base_branch` 拉出集成分支 `dev/<milestone>`（登记在任务数据里）→ 循环：选下一个 ready 任务（依赖已合入集成分支）→ 无任务说明则由规划者编写（`base_branch` = 集成分支）→ 提交，照常走 Worker / 编译测试 / 审计 → 规划者审查（打回有上限）→ 通过后**编排器**先在集成分支的工作目录里做出合并结果并检查，全部通过才移动分支（O-044）；没通过则分支不动，任务记 failed 并搁置 → 下一个。全部合入后，分支的最终内容必须通过当前的检查，里程碑才算完成。里程碑完成或触发停止条件即通知人；人查看里程碑汇总（各任务改动、审查记录、测试，集成分支相对主分支的完整 diff）后**亲自**把集成分支合入主分支。
 
 **规划者**：orch 按需调用无界面的 Claude Code（`claude -p`，一次一件事：写某任务的说明 / 审查某任务），输入为任务上下文，输出为结构化 JSON（说明正文或审查结论 + 意见）；不依赖交互会话，上下文不累积。审查者是可替换的角色，默认仍是 `claude -p`（§14）。规划者在 autopilot 中仍不能 approve/merge——合入集成分支是编排器依策略执行的确定性动作。
 
 **合入原则的细化**：原则"从不自动合入"细化为——**自动合入只允许进入 autopilot 创建并登记的集成分支**；该分支不得是任何项目的 `base_branch`/受保护分支；合入主分支（或任何其他分支）仍只由人执行（L2，CLI/TUI）。
 
-**安全阀**：里程碑 token 预算（Worker + 规划者分别计）、连续失败上限、任务数上限、审计违规即停、合并冲突即停、合入后验证失败即撤销并暂停、额度窗口用尽则暂停并在刷新后继续（O-001）、人随时可在 CLI/TUI 停止。每一步记事件（新事件类型 `autopilot`），TUI 显示目标、进度、花费、停止原因；托盘通知（M5-05）。
+**安全阀**：里程碑 token 预算（Worker + 规划者分别计）、搁置任务数上限、任务数上限；审计违规、合并冲突或合并前检查失败时搁置该任务及依赖它的任务，其余继续（O-037）；额度窗口用尽则暂停并在刷新后继续（O-001）、人随时可在 CLI/TUI 停止。每一步记事件（新事件类型 `autopilot`），TUI 显示目标、进度、花费、停止原因；托盘通知（M5-05）。
 
 ---
 
@@ -544,6 +548,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 - 方向：先补这两处，不给每个任务都加审查者。高风险任务可按标签加第二意见。
 - 已有的试验没有证明两个审查者一起看**单个任务**比一个更好。
 - 对**整个里程碑**的首次试验（MS-real，2026-12-25）结果明显：Claude 与 Codex 各找出 8 个问题，只有 2 个重合，合计 14 个，都属实。修复见 O-044…O-048，其中 O-046、O-048 推迟到试跑之后再定。
+- 第二次（MS-fixes，2026-12-26）：Claude 4 个、Codex 7 个，没有重合，都属实，但没有一个妨碍验收。值得现在修的写成 O-051。
 - 对**任务说明**的首次试验（O-044…O-046 的初稿）同样有效：Codex 指出的漏洞使合并方案从“先合并、失败再撤销”改为“先检查、最后才移动分支”。
 
 ---

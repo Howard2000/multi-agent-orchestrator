@@ -3,14 +3,16 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目现状
-M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-022…O-037 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置；进度与下一批见 DESIGN.md §10 开头。新功能先对照 DESIGN.md 开头的“定位与取舍”。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
+M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-021…O-037、O-042…O-045、O-047、O-049、O-050 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置，O-046、O-048 推迟；进度与下一批见 DESIGN.md §10 开头。新功能先对照 DESIGN.md 开头的“定位与取舍”。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
 
 ## 命令
 系统无全局 python，一律经 `uv`（Python 3.14，`src/` 布局，包名 `orch`）：
 - `uv sync` — 安装依赖
 - `uv run python scripts/lint.py src tests` / `uv run mypy src/orch` — 代码检查与静态类型检查（本地遇透明加密自动回退 stdin 传字节给 ruff）
 - `uv run pytest -m "not slow" -q` — 快速纯单测子集（约十余秒）
-- `uv run pytest` / `uv run pytest tests/test_x.py::test_y` — 全部 / 单个测试
+- `uv run pytest` / `uv run pytest tests/test_x.py::test_y` — 全部（6 个进程并行，约 5～6 分钟）/ 单个测试；加 `-n 0` 用单进程，便于调试
+- 参数化测试的 id 在每个进程里必须相同：不能含进程号、当前时间或临时路径，否则并行时无法启动
+- 更新依赖（`uv sync`，或依赖变化后的第一次 `uv run`）前先关掉 TUI 和 server：运行中的 `orch.exe` 无法替换
 - `uv run orch ...` — 运行 CLI
 - 端到端验收（真实 Codex，约 1~2 分钟）：`uv run python examples/toy/setup_toy.py`（重建 `~/orch-toy`，会清掉能力文件）→ `uv run orch --config examples/toy/orch.yaml doctor toy`（零 token）→ `uv run orch --config examples/toy/orch.yaml run examples/toy/tasks/T-0001.md`。有能力文件时 `auto` 选 `agent+verify`：Codex 一轮内自行编译修好 stamp（实测 ~4.4k 计费 token）；不跑 doctor 则走 `orchestrator` 模式：首轮编译失败 → 自动回灌 → 第二轮修好（~5 万 token）。两者都应停在 `awaiting_review`。不含 Codex 的快速自检：`uv run python examples/toy/probe_toy.py`
 - pytest 临时目录固定在仓库内（`pyproject.toml` 的 addopts）：Codex 沙箱以另一 Windows 身份运行，它在 `%TEMP%` 下建的目录普通用户无权访问。Codex 侧必须用 `--basetemp=.pytest-tmp-codex`。

@@ -14,6 +14,7 @@ milestones:
   - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
   - { id: MS-real, title: "Real projects, part 1: prepare commands, less repeated work, preflight", due: 2027-02-08 }
   - { id: MS-fixes, title: "Fixes before 0.3.0: token counts, safe merges, recovery, no paid credits" }
+  - { id: MS-fixes2, title: "Small gaps found by reviewing MS-fixes, before the trial" }
   - { id: MS-onboard, title: "Install once, and let the agent set up a project" }
   # Postponed on 2026-12-25: real gaps, but nobody has met them in use. The trial on a real project decides.
   - { id: MS-postponed, title: "Postponed until a real project shows the need" }
@@ -84,6 +85,8 @@ tasks:
   - { id: O-049, milestone: MS-fixes, title: "Wait for the usage window instead of spending paid credits", depends_on: [O-042] }
   # Every round waits for the full suite, which grew from 12 to 22 minutes (2026-12-25). The start date puts it first.
   - { id: O-050, milestone: MS-fixes, title: "Run the test suite in parallel", start: 2026-12-25, days: 1 }
+  # Found by reviewing MS-fixes as a whole, by Claude and Codex independently, and by one real stop (2026-12-26).
+  - { id: O-051, milestone: MS-fixes2, title: "Five small gaps found by reviewing MS-fixes as a whole", start: 2026-12-26, days: 1 }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
   - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for" }
   - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }

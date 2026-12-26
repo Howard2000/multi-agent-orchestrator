@@ -4,7 +4,7 @@ You are implementing part of `orch`, a deterministic multi-agent orchestrator (d
 
 ## Code
 - Package lives in `src/orch/`, tests in `tests/`. Python >= 3.11 syntax (runtime is 3.14). Type hints everywhere; prefer `dataclasses`.
-- Runtime dependencies allowed: stdlib, `pyyaml`, `psutil`; `textual` only inside `src/orch/tui/`; `ruamel.yaml` only inside `src/orch/tui/` and `src/orch/config_doc.py` (imported lazily there) (optional extra `orch[tui]`, never imported by other modules). Test dependency: `pytest`. Do not add others.
+- Runtime dependencies allowed: stdlib, `pyyaml`, `psutil`; `textual` only inside `src/orch/tui/`; `ruamel.yaml` only inside `src/orch/tui/` and `src/orch/config_doc.py` (imported lazily there) (optional extra `orch[tui]`, never imported by other modules). Test dependencies: `pytest`, `pytest-xdist`. Do not add others.
 - Windows is the primary platform. Use `pathlib`. Always pass `encoding="utf-8"` when reading/writing text; tolerate a UTF-8 BOM when reading.
 - Raise module-specific exceptions (e.g. `ConfigError`) with messages that name the offending file/field.
 - No network access in code or tests. Tests must not depend on Codex, MSBuild or the user's home directory; use `tmp_path` and fake scripts.
