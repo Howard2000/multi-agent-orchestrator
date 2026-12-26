@@ -1,21 +1,27 @@
 """Invoke Codex workers and normalize their version-dependent JSONL events."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from codecs import getincrementaldecoder
 from dataclasses import dataclass, field
 from datetime import date, datetime
 import json
+import math
+import queue
 import tempfile
 from pathlib import Path
 import re
 import threading
 
+from orch import __version__
 from orch.config import (
     CodexConfig, Profile, _DEFAULT_SANDBOX_ERROR_PATTERNS, _DEFAULT_UNAVAILABLE_PATTERNS,
 )
 from orch.events import usage_delta
-from orch.proc import ProcResult, run_streaming
-from orch.quota import BUILTIN_QUOTA_PATTERNS, match_quota, parse_reset
+from orch.proc import ProcError, ProcResult, run_streaming
+from orch.quota import (
+    BUILTIN_QUOTA_PATTERNS, Credits, QuotaPause, QuotaWindow, RemainingQuota, match_quota, parse_reset, quota_pause,
+)
 from orch.workers import WorkerTurn, _earlier_logs, _open_attempt_log, _version, merge_env
 
 
@@ -280,6 +286,89 @@ def build_args(
     return args
 
 
+_QUOTA_TIMEOUT_S = 20.0
+_QUOTA_INTERVAL_S = 120.0
+
+
+def _rate_limits(result: dict) -> RemainingQuota | None:
+    """Keep only the documented usage fields from the experimental account response."""
+    limits = result.get("rateLimits")
+    if not isinstance(limits, dict) or not {"primary", "secondary", "credits"}.intersection(limits):
+        return None
+    if any(value is not None and not isinstance(value, dict)
+           for value in (limits.get("primary"), limits.get("secondary"), limits.get("credits"))):
+        return None
+    windows = []
+    for name in ("primary", "secondary"):
+        window = limits.get(name)
+        if not isinstance(window, dict):
+            continue
+        used = window.get("usedPercent")
+        minutes = window.get("windowDurationMins")
+        epoch = window.get("resetsAt")
+        reset = None
+        if type(epoch) is int:
+            try:
+                reset = datetime.fromtimestamp(epoch).astimezone()
+            except (ValueError, OverflowError, OSError):
+                pass
+        if not isinstance(used, (int, float)) or isinstance(used, bool) or not math.isfinite(used) or used < 0:
+            used = None
+        windows.append(QuotaWindow(name, used, minutes if type(minutes) is int and minutes > 0 else None, reset))
+    credits = None
+    account = limits.get("credits")
+    if isinstance(account, dict):
+        has = account.get("hasCredits")
+        unlimited = account.get("unlimited")
+        balance = account.get("balance")
+        credits = Credits(has if isinstance(has, bool) else None,
+                          unlimited if isinstance(unlimited, bool) else None,
+                          balance if isinstance(balance, str) else None)
+    return RemainingQuota(tuple(windows), credits)
+
+
+def _remaining_quota(codex: CodexConfig, abort: threading.Event | None) -> RemainingQuota | None:
+    if abort is not None and abort.is_set():
+        return None
+    requests: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+    expected = 1
+    quota: RemainingQuota | None = None
+
+    def send(**message: object) -> None:
+        requests.put(json.dumps(message) + "\n")
+
+    def receive(line: str) -> None:
+        nonlocal expected, quota
+        if expected == 0:
+            return
+        reply = json.loads(line.lstrip("\ufeff"))
+        if not isinstance(reply, dict) or reply.get("id") != expected:  # Ignore unrelated server notifications.
+            return
+        result = reply.get("result")
+        if isinstance(result, dict) and "error" not in reply:
+            if expected == 1:
+                expected = 2
+                send(method="initialized")
+                send(id=2, method="account/rateLimits/read")
+                return
+            quota = _rate_limits(result)
+        expected = 0
+        requests.put(None)  # EOF shuts the server down only after it has answered.
+
+    send(id=1, method="initialize", params={"clientInfo": {"name": "orch", "version": __version__}})
+    try:
+        result = run_streaming(
+            [str(codex.wrapper), "app-server"], cwd=Path.cwd(), stdin_text=requests,
+            on_stdout_line=receive, env=merge_env(codex.env), abort=abort, timeout_s=_QUOTA_TIMEOUT_S,
+        )
+    except (ProcError, OSError, ValueError):
+        return None
+    # A valid reply survives a nonzero exit or a timeout while closing the server.
+    if result.aborted or (abort is not None and abort.is_set()):
+        return None
+    return quota
+
+
 class _TurnAbort(threading.Event):
     """Combine the turn's internal stop signal with the caller's abort."""
 
@@ -288,6 +377,7 @@ class _TurnAbort(threading.Event):
         self.caller = caller
         self.poll_stderr = poll_stderr
         self.user_aborted = False
+        self.pause: QuotaPause | None = None
 
     def is_set(self) -> bool:
         self.user_aborted |= self.caller is not None and self.caller.is_set()
@@ -297,6 +387,34 @@ class _TurnAbort(threading.Event):
 
     def stopped_internally(self) -> bool:
         return super().is_set()
+
+
+@contextmanager
+def _monitor_quota(codex: CodexConfig, stop: _TurnAbort) -> Iterator[None]:
+    if codex.use_credits:
+        yield
+        return
+    finished = threading.Event()
+
+    def monitor() -> None:
+        while not finished.wait(_QUOTA_INTERVAL_S):
+            if stop.stopped_internally():
+                return
+            quota = _remaining_quota(codex, finished)
+            pause = quota_pause(quota, datetime.now().astimezone())
+            if pause and not finished.is_set() and not stop.stopped_internally():
+                stop.pause = pause
+                stop.set()
+                return
+
+    thread = threading.Thread(target=monitor, name="codex-quota", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        # Cancel a pending account read on every exit, including abort and timeout.
+        finished.set()
+        thread.join()
 
 
 def run_turn(
@@ -356,7 +474,7 @@ def run_turn(
         # Retrying a round must not return a previous invocation's final message.
         final_path.unlink(missing_ok=True)
         log, attempt = _open_attempt_log(out_dir, round, "codex")
-        with log:
+        with log, _monitor_quota(codex, turn_abort):
             if resume_session is not None:
                 parser.prior_usage = _prior_session_usage(out_dir, resume_session, (round, attempt))
 
@@ -391,14 +509,19 @@ def run_turn(
         raise CodexError(f"{out_dir} (round {round}): {exc}") from exc
     aborted = turn_abort.user_aborted or (abort is not None and abort.is_set())
     sandbox_broken = parser.sandbox_error is not None and not aborted
+    # The monitor can finish during pipe cleanup, after the process exited normally.
+    pause = turn_abort.pause if result.aborted else None
     quota_message = None
     if not sandbox_broken and not aborted and not result.timed_out:
-        quota_message = quota_abort_message
+        quota_message = pause.message if pause else quota_abort_message
         if quota_message is None and (result.exit_code != 0 or parser.turn_failed) and parser.quota_streak:
             quota_message = parser.last_quota_message
     quota = quota_message is not None
-    unavailable = (turn_abort.stopped_internally() and not quota and not sandbox_broken
-                   and not aborted and not result.timed_out)
+    reset = None
+    if quota_message:
+        reset = pause.reset_at if pause else parse_reset(quota_message, datetime.now().astimezone())
+    unavailable = (turn_abort.stopped_internally() and turn_abort.pause is None
+                   and not quota and not sandbox_broken and not aborted and not result.timed_out)
     return CodexTurn(
         session_id=parser.session_id, exit_code=result.exit_code,
         final_message=final_message, tokens_in=parser.tokens_in,
@@ -410,7 +533,7 @@ def run_turn(
         sandbox_broken=sandbox_broken,
         sandbox_error=parser.sandbox_error if sandbox_broken else None,
         quota=quota, quota_message=quota_message,
-        quota_reset_at=parse_reset(quota_message, datetime.now().astimezone()) if quota_message else None,
+        quota_reset_at=reset, quota_window_full=quota and pause is not None,
         ok=(result.exit_code == 0 and not result.timed_out and not aborted
             and not quota and not unavailable and not sandbox_broken and not parser.turn_failed),
     )
@@ -434,6 +557,9 @@ class CodexWorker:
                         out_dir=out_dir, round=round, resume_session=resume_session,
                         timeout_s=timeout_s, on_event=on_event, abort=abort, env=env,
                         on_spawn=on_spawn)
+
+    def remaining_quota(self, *, abort: threading.Event | None = None) -> RemainingQuota | None:
+        return _remaining_quota(self.config, abort)
 
     def version(self) -> str | None:
         return _version(str(self.config.wrapper), self.config.encoding, self.config.env)

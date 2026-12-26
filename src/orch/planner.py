@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import math
 from pathlib import Path, PureWindowsPath
@@ -17,11 +17,11 @@ from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerCo
 from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
-from orch.quota import FailureKind, claude_failure
+from orch.quota import FailureKind, block_worker, claude_failure
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
-from orch.workers import Worker, WorkerTurn, get_worker, merge_env
+from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker, merge_env
 from orch.workers.claude_code import ClaudeCodeWorker, result_errors
 from orch.worktree import Worktree, WorktreeError, audit, open_worktree, snapshot
 
@@ -68,7 +68,7 @@ class PlannerError(Exception):
 
 
 class ReviewerQuotaError(PlannerError):
-    """A reviewer has exhausted its quota. Coding jobs remain independent."""
+    """A reviewer must wait for its quota to reset."""
 
     def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
                  reset_at: datetime | None = None) -> None:
@@ -443,7 +443,15 @@ def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Wor
     before = snapshot(wt)
     usage = PlannerUsage()
     try:
+        margin = timedelta(seconds=config.limits.quota_margin_s)
         for attempt in range(2):
+            block = check_worker_quota(config, worker, record.id, datetime.now, abort)
+            if abort is not None and abort.is_set():
+                raise PlannerError("reviewer aborted", usage)
+            if block:
+                # planner_call adds the margin once. A pre-turn check costs nothing.
+                raise ReviewerQuotaError(block.message, usage if attempt else PlannerUsage(cost_usd=0),
+                                         reset_at=block.until - margin)
             try:
                 turn = worker.run_turn(
                     profile, prompt, cwd=wt.path, sandbox="read-only", out_dir=out,
@@ -460,6 +468,9 @@ def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Wor
             )
             usage = usage.plus(attempt_usage) if attempt else attempt_usage
             if not turn.ok:
+                if turn.quota_window_full and turn.quota_reset_at and turn.quota_message:
+                    block_worker(config.server.data_dir, worker.name, turn.quota_reset_at + margin,
+                                 turn.quota_message, record.id)
                 raise _turn_error(turn, usage)
             try:
                 return _validated_answer(turn.final_message, validate_review), usage

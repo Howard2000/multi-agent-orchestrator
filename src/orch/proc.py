@@ -69,7 +69,7 @@ def kill_tree(pid: int, *, created: float | None = None) -> bool:
 
 
 def run_streaming(
-    args: list[str], *, cwd: Path, stdin_text: str | None,
+    args: list[str], *, cwd: Path, stdin_text: str | queue.SimpleQueue[str | None] | None,
     encoding: str = "utf-8", timeout_s: float | None,
     on_stdout_line: Callable[[str], Any] | None = None,
     stderr_path: Path | None = None, abort: threading.Event | None = None,
@@ -78,6 +78,7 @@ def run_streaming(
 ) -> ProcResult:
     """Deliver decoded stdout lines (including newlines); send stdin as UTF-8.
 
+    For interactive programs, enqueue text as replies arrive and None to close stdin.
     Both pipes run in threads so a child that stops reading stdin cannot block
     timeout/abort handling. Callbacks run on the calling thread. Callback failures
     stop the child and raise ProcError.
@@ -188,7 +189,11 @@ def run_streaming(
             def write_stdin() -> None:
                 try:
                     with proc_stdin as stream:
-                        if stdin_text is not None:
+                        if isinstance(stdin_text, queue.SimpleQueue):
+                            while (chunk := stdin_text.get()) is not None:
+                                stream.write(chunk.encode("utf-8"))
+                                stream.flush()
+                        elif stdin_text is not None:
                             stream.write(stdin_text.encode("utf-8"))
                 except BrokenPipeError:
                     pass  # The child may exit without consuming the prompt.
@@ -222,6 +227,8 @@ def run_streaming(
                         break
                     output_ready.wait(0.2)
             finally:
+                if isinstance(stdin_text, queue.SimpleQueue):
+                    stdin_text.put(None)
                 remember_descendants()
                 if process.poll() is None:
                     kill_tree(process.pid)

@@ -22,7 +22,7 @@ from orch.config import (
 )
 from orch.events import EventLog
 from orch.proc import ProcResult
-from orch.quota import block_worker, worker_block
+from orch.quota import block_worker, clear_worker, worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
@@ -673,6 +673,99 @@ def test_reviewer_quota_resume_and_token_budget(scenario: Scenario) -> None:
     assert s.planner.review_task.call_count == 2 and not s.launches
     assert [e["ok"] for e in record.events.read({"planner"})] == [False, True]
     assert (record.dir / "review-runs" / f"r{record.round}.2" / "r1.final.md").is_file()
+
+
+def test_full_window_waits_before_review(scenario: Scenario) -> None:
+    s = scenario
+    record = prepare_review(s)
+    config = s.env.config
+    config.roles.reviewer = ReviewerConfig("deep")
+    reset = datetime.now().astimezone().replace(microsecond=0) + timedelta(minutes=10)
+    config.codex.env.update(FAKE_CODEX_MODE="review-pass", FAKE_CODEX_RATE_LIMITS=json.dumps({
+        "primary": {"usedPercent": 100, "windowDurationMins": 180, "resetsAt": int(reset.timestamp())},
+    }))
+
+    def renew(seconds: float) -> None:
+        assert len(s.env.history()) == 1
+        assert seconds == pytest.approx(600 + config.limits.quota_margin_s, abs=15)
+        assert clear_worker(config.server.data_dir, "codex")
+        config.codex.env.pop("FAKE_CODEX_RATE_LIMITS")
+
+    state = s.run(sleep=renew)
+    assert state.status == "completed" and len(s.env.history()) == 2
+    assert [event["ok"] for event in record.events.read({"planner"})] == [False, True]
+    wait, = [event for event in s.events.read() if event["step"] == "waiting"]
+    assert wait["reason"] == "quota"
+    assert wait["until"] == (reset + timedelta(seconds=config.limits.quota_margin_s)).isoformat()
+
+
+def test_long_worker_block_stops_before_submission(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    config.workers["toy"] = replace(config.codex, name="toy")
+    config.profiles["toy"] = Profile("toy", "demo", "low", "toy")
+    config.routing.rules = [RoutingRule(["demo"], "toy")]
+    path = planner.spec_path(config, "demo", "A")
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nid: A\nproject: demo\ntitle: demo\ntags: [demo]\n---\nWork.\n", encoding="utf-8")
+    until = datetime.now().astimezone() + timedelta(days=4)
+    block_worker(config.server.data_dir, "toy", until, "secondary window", "demo")
+    state = s.stopped("worker_quota:toy")
+    assert not s.launches and not s.env.store.exists("A") and state.counters["tasks_submitted"] == 0
+    assert until.isoformat() in s.events.tail(1)[0]["message"]
+    # Expire the shared block so both Autopilot and the scheduler see the reset.
+    assert clear_worker(config.server.data_dir, "toy", expired_at=until)
+    resumed = s.run(mode="resume")
+    assert resumed.status == "completed" and s.launches == ["A"]
+
+
+def test_full_weekly_window_stops_before_first_submission(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    reset = datetime.now().astimezone().replace(microsecond=0) + timedelta(days=4)
+    until = reset + timedelta(seconds=config.limits.quota_margin_s)
+    config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": int(reset.timestamp())},
+    })
+    assert worker_block(config.server.data_dir, "codex", datetime.now().astimezone()) is None
+    state = s.stopped("worker_quota:codex")
+    assert not s.launches and not s.env.store.exists("A") and state.counters["tasks_submitted"] == 0
+    message = s.events.tail(1)[0]["message"]
+    assert reset.isoformat() in message and until.isoformat() in message
+    block = worker_block(config.server.data_dir, "codex", datetime.now().astimezone())
+    assert block and block.until == until and block.task == "A"
+
+    assert clear_worker(config.server.data_dir, "codex", expired_at=until)
+    config.codex.env["FAKE_CODEX_RATE_LIMITS"] = '{"secondary":{"usedPercent":0}}'
+    resumed = s.run(mode="resume")
+    assert resumed.status == "completed" and s.launches == ["A"]
+
+
+def test_abort_during_submission_quota_check(scenario: Scenario) -> None:
+    def cancel(*, abort: threading.Event) -> None:
+        abort.set()
+
+    with patch("orch.workers.codex.CodexWorker.remaining_quota", side_effect=cancel):
+        state = scenario.stopped("stop_requested")
+    assert not scenario.launches and not scenario.env.store.exists("A")
+    assert state.counters["tasks_submitted"] == 0
+
+
+def test_short_window_allows_submission(scenario: Scenario) -> None:
+    s = scenario
+    config = s.env.config
+    reset = datetime.now().astimezone() + timedelta(minutes=15)
+    config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "primary": {"usedPercent": 100, "windowDurationMins": 240, "resetsAt": int(reset.timestamp())},
+    })
+
+    def renew(seconds: float) -> None:
+        assert not s.launches and s.env.store.load("A").state == State.QUEUED
+        assert clear_worker(config.server.data_dir, "codex")
+        config.codex.env.pop("FAKE_CODEX_RATE_LIMITS")
+
+    state = s.run(sleep=renew)
+    assert state.status == "completed" and s.launches == ["A"] and state.submitted_ids == ["A"]
 
 
 def test_blocked_dependency(scenario: Scenario) -> None:

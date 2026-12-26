@@ -300,6 +300,20 @@ def probe_version(worker: Worker) -> tuple[str, str]:
     return ("ok", version) if version is not None else ("fail", f"{worker.name}: version unavailable")
 
 
+def probe_quota(worker: Worker, abort: threading.Event | None = None) -> tuple[str, str]:
+    try:
+        quota = worker.remaining_quota(abort=abort)
+    except Exception:
+        quota = None
+    if quota and quota.windows and all(window.used_percent is not None and window.resets_at is not None
+                                      for window in quota.windows):
+        return "ok", f"{worker.name} remaining quota is readable"
+    if worker.type == "codex":
+        detail = "unknown" if quota is None else "incomplete" if quota.windows else "unavailable (no windows)"
+        return "warn", f"{worker.name} remaining quota is {detail}. Codex credits may be spent."
+    return "skip", f"{worker.name} remaining quota is unknown"
+
+
 def probe_sandbox(worker: Worker, config: CodexConfig, project: Project, data_dir: Path,
                   abort: threading.Event) -> tuple[str, str]:
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -573,6 +587,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             if tests.status != "skip" and not abort.is_set():
                 report.capabilities["sandbox_tests"] = tests.status == "ok"
         check("artifacts", artifacts, unavailable)
+        check("remaining_quota", lambda: probe_quota(worker, abort))
     finally:
         if wt is not None and not keep_worktree:
             try:

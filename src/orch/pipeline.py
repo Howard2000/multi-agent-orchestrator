@@ -15,14 +15,14 @@ import psutil
 
 from orch import open_issues, prepare, verified
 from orch.audit_rules import kill_by_name
-from orch.workers import Worker, WorkerTurn, get_worker
+from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
 from orch.events import TurnUsage
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import dependency_rule, fix_prompt, initial_prompt, review_prompt
-from orch.quota import block_worker, clear_worker, worker_block
+from orch.quota import block_worker, clear_worker
 from orch.runner import (
     CheckResult, check_groups, check_status, expand, format_issues, log_tail, run_check, run_with_retry, split_command,
 )
@@ -313,8 +313,9 @@ class _TaskDriver:
         waiting = False
         try:
             while not self._cancelled():
-                now = datetime.now().astimezone()
-                block = worker_block(self.config.server.data_dir, worker_name, now)
+                block = check_worker_quota(self.config, self.worker, self.record.id, datetime.now, self.abort)
+                if self._cancelled():
+                    return False
                 if block is None:
                     if waiting:
                         self.record.events.append(
@@ -322,7 +323,9 @@ class _TaskDriver:
                             waited_s=time.monotonic() - wait_started,
                         )
                     return True
-                delay = (block.until - now).total_seconds()
+                delay = (block.until - datetime.now().astimezone()).total_seconds()
+                if delay <= 0:
+                    continue
                 waited_so_far = time.monotonic() - wait_started if waiting else 0.0
                 if self.quota_waited + waited_so_far + delay > self.config.limits.quota_max_wait_h * 3600:
                     self.record.events.append(

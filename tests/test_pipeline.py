@@ -984,6 +984,71 @@ def test_quota_wait_stops_at_limit_or_abort(pipeline_env: PipelineEnv, monkeypat
     assert [event["phase"] for event in record.events.read({"quota"})] == (["wait"] if abort_wait else [])
 
 
+def test_window_full_before_first_turn(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    data_dir = env.config.server.data_dir
+    reset = int(time.time()) + 600
+    log = env.root / "requests.jsonl"
+    env.config.codex.env.update(FAKE_CODEX_APP_LOG=str(log), FAKE_CODEX_RATE_LIMITS=json.dumps({
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset},
+    }))
+    waits = []
+
+    class ResetWindow(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout == 60 and not (env.root / "history.jsonl").exists()
+            block = worker_block(data_dir, "codex", datetime.now().astimezone())
+            assert block and block.until.timestamp() == reset + env.config.limits.quota_margin_s
+            assert block.task == "T1" and "primary" in block.message
+            waits.append(timeout)
+            assert len(waits) <= 3
+            if len(waits) >= 2:
+                assert clear_worker(data_dir, "codex")
+            if len(waits) == 3:
+                # Clearing a block without a reset led to another pause.
+                env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = '{"primary":{"usedPercent":0}}'
+            return False
+
+    record = env.run(RunOptions(abort=ResetWindow()))
+    assert record.state == State.AWAITING_REVIEW and len(env.history()) == 1
+    assert waits == [60, 60, 60] and log.read_text(encoding="utf-8").count("account/rateLimits/read") == 3
+    assert [event["phase"] for event in record.events.read({"quota"})] == ["wait", "resume"]
+
+
+def test_mid_turn_window_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    sequence(env, monkeypatch, "hang,fixed")
+    reset = int(time.time()) + 600
+    monkeypatch.setattr("orch.workers.codex._QUOTA_INTERVAL_S", 0.3)
+    # The window fills only after the first turn starts.
+    env.config.codex.env["FAKE_CODEX_APP_MODE"] = "after-start"
+    env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": reset},
+    })
+
+    class Renew(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert len(env.history()) == 1
+            env.config.codex.env.pop("FAKE_CODEX_RATE_LIMITS")
+            assert clear_worker(env.config.server.data_dir, "codex")
+            return False
+
+    record = env.run(RunOptions(abort=Renew()))
+    assert record.state == State.AWAITING_REVIEW
+    first, second = record.events.read({"agent_turn"})
+    assert first["quota"] and not second["quota"] and first["session"] == second["session"]
+    assert env.history()[1]["argv"][-2] == first["session"]
+    error, = record.events.read({"error"})
+    assert datetime.fromisoformat(error["until"]).timestamp() == reset + env.config.limits.quota_margin_s
+
+
+def test_unknown_quota_runs_normally(pipeline_env: PipelineEnv) -> None:
+    pipeline_env.config.codex.env["FAKE_CODEX_APP_MODE"] = "error"
+    record = pipeline_env.run()
+    assert record.state == State.AWAITING_REVIEW and len(pipeline_env.history()) == 1
+    assert not record.events.read({"quota"})
+
+
 def test_existing_quota_wait_before_first_turn(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     data_dir = env.config.server.data_dir

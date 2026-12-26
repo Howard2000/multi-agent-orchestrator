@@ -32,7 +32,7 @@ from orch.server_state import read_state
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore, _replace_with_retry
 from orch.taskspec import TaskSpecError, parse_task
-from orch.workers import _version, get_worker
+from orch.workers import _version, check_worker_quota, get_worker
 
 
 _Answer = TypeVar("_Answer", bound=planner.SpecDraft | planner.PlannerReview)
@@ -334,7 +334,8 @@ def _check_abort(abort: threading.Event | None) -> None:
         raise AutopilotError("Autopilot start interrupted")
 
 
-def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: threading.Event | None = None) -> None:
+def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: threading.Event | None = None,
+               report_quota: bool = False) -> None:
     _check_abort(abort)
     project = config.project(state.project)
     store = TaskStore(config.server.data_dir)
@@ -397,6 +398,10 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: th
         if status != "ok" or not detail:
             problems.append(f"{label}: --version failed ({detail})")
         _check_abort(abort)
+        if report_quota:
+            status, detail = doctor.probe_quota(worker, abort)
+            print(f"remaining_quota\t{status}\t{detail}", file=sys.stderr, flush=True)
+            _check_abort(abort)
         if isinstance(settings, CodexConfig) and settings.sandbox_preflight:
             try:
                 status, detail = doctor.probe_sandbox(worker, settings, project, config.server.data_dir,
@@ -461,7 +466,7 @@ def _prepare(config: Config, project: str, milestone: str, mode: str,
                          dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
                          asdict(config.autopilot), base_branch=settings.base_branch)
     state.budgets.pop("auto_restart", None)
-    _preflight(config, state, items, abort)
+    _preflight(config, state, items, abort, mode in {"start", "resume"})
     directory.mkdir(parents=True, exist_ok=True)
     if resume and mode != "restart" and previous and previous["budgets"] != state.budgets:
         EventLog(directory / "events.jsonl", milestone).append(
@@ -1000,6 +1005,16 @@ class _Loop:
         if (spec.project, spec.id) != (state.project, item.id):
             raise AutopilotError(f"{path}: expected {state.project}/{item.id}")
         self.checkpoint(new_task=True)
+        profile = resolve_profile(self.config, spec.tags, spec.profile)
+        worker = get_worker(self.config, profile)
+        block = check_worker_quota(self.config, worker, item.id, datetime.now, self.abort)
+        self.checkpoint(new_task=True)
+        now = datetime.now().astimezone()
+        if block and block.until - now > timedelta(hours=self.config.limits.quota_max_wait_h):
+            reset = block.until - timedelta(seconds=self.config.limits.quota_margin_s)
+            raise _Stop(f"worker_quota:{worker.name}",
+                        message=f"{worker.name} quota is expected to reset at {reset.isoformat()}. "
+                                f"Resume after {block.until.isoformat()} to allow for the safety margin.")
         state.pending_action = "submitted"
         self.save()
         ops.submit(self.config, self.store, path, base_branch=state.branch, by="autopilot", launch=self.launch)

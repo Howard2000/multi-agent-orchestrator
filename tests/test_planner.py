@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from orch.config import (
     AntigravityConfig, CheckSpec, ClaudeCodeConfig, PlannerConfig, Profile, ReviewerConfig, load_config,
 )
 from orch.proc import ProcResult, run_streaming
-from orch.quota import claude_failure
+from orch.quota import claude_failure, worker_block
 from orch.states import State
 from orch.taskspec import parse_task
 from orch.workers import codex
@@ -468,6 +469,8 @@ def test_codex_review_retry(pipeline_env: PipelineEnv, mode: str) -> None:
 
 def short_review_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     def run_with_short_timeout(*args: Any, **kwargs: Any) -> ProcResult:
+        if args[0][1] == "app-server":
+            return run_streaming(*args, **kwargs)
         assert kwargs["timeout_s"] == 3 * 60
         kwargs["timeout_s"] = 2
         return run_streaming(*args, **kwargs)
@@ -544,6 +547,22 @@ def test_failed_reviewer_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
     assert not event["ok"] and message in event["error"] and event["worker"] == "codex"
     if mode == "unavailable":
         assert event["tokens_in"] == error.value.usage.tokens_in == 4
+
+
+def test_reviewer_checks_quota_before_turn(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    reset = datetime.now().astimezone().replace(microsecond=0) + timedelta(minutes=9)
+    env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "primary": {"usedPercent": 100, "resetsAt": int(reset.timestamp())},
+    })
+    with pytest.raises(planner.ReviewerQuotaError, match="primary") as error:
+        planner.review_task(env.config, env.store, record.id)
+    assert error.value.reset_at == reset and error.value.usage.cost_usd == 0
+    block = worker_block(env.config.server.data_dir, "codex", datetime.now().astimezone())
+    assert block and block.until == reset + timedelta(seconds=env.config.limits.quota_margin_s)
+    assert len(env.history()) == 1 and env.store.load(record.id).state == State.AWAITING_REVIEW
 
 
 def test_changed_review_waits_for_busy_queue(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:

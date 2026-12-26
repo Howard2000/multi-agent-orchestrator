@@ -3,6 +3,7 @@
 ## Unreleased
 
 **Configuration changes**
+- orch no longer uses Codex credits unless you set `use_credits: true` for the worker. This protection depends on Codex reporting its usage windows. Checks during a turn run every two minutes. If quota is unreadable, orch continues and warns in `orch doctor` and at Autopilot start or resume.
 - Tests in `tests` now fail on timeout by default, just like `checks`. For programs that never exit on their own, set `timeout_is_pass: true` explicitly. This applies to existing configurations too.
 - By default, orch deletes standalone task branches after merging into the recorded base, including a custom base. Tasks merged into a registered integration branch by a person or by Autopilot keep their branches until acceptance. At acceptance, orch also removes the integration branch if no unfinished task needs it. Set `delete_branch_after_merge: false` to keep all branches.
   默认情况下，独立任务合入其记录的基准分支（包括自定义分支）后，orch 会删除任务分支。人工或 Autopilot 合入已登记集成分支的任务会保留分支，直到里程碑验收。验收时，如无未完成的任务依赖该集成分支，orch 也会删除它。设置 `delete_branch_after_merge: false` 可保留所有分支。
