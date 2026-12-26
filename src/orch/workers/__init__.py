@@ -141,9 +141,10 @@ def check_worker_quota(config: Config, worker: Worker, task: str, clock: Callabl
         pause = quota_pause(quota, now, use_credits=settings.use_credits, limits=settings.quota_limits)
         if pause is not None:
             until = pause.reset_at + timedelta(seconds=config.limits.quota_margin_s)
-            block_worker(directory, worker.name, until, pause.message, task)
+            until = block_worker(directory, worker.name, until, pause.message, task)
+            block = WorkerBlock(worker.name, until, pause.message, task)
     # Another driver may have discovered a later reset during the query.
-    return worker_block(directory, worker.name, now)
+    return worker_block(directory, worker.name, now) or block
 
 
 def merge_env(*layers: Mapping[str, str] | None) -> dict[str, str] | None:

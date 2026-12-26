@@ -727,7 +727,7 @@ def test_claude_review_classification(planner_env: PipelineEnv, role: bool, mess
 
 @pytest.mark.parametrize("message", [
     "overloaded_error", "529", "500", "502", "503", "504", "Connection reset by peer",
-    "connection refused", "Connection timed out", "network is unreachable",
+    "connection refused", "Connection timed out", "network is unreachable", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH",
 ])
 def test_unavailable_diagnostics(tmp_path: Path, message: str) -> None:
     kind, reset, _ = claude_failure([message], tmp_path / "demo.stderr")

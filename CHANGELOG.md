@@ -16,6 +16,9 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Merges respect `orch approve --keep-worktree` and warn when they keep a worktree with changes made after approval.
+- Before installing dependencies, Autopilot checks approved commits against the current `prepare` inputs and sets aside tasks with unapproved changes.
+- Autopilot retries temporary DNS and host reachability failures reported by Claude.
 - Passing review grants no exceptions. Autopilot checks the merged paths and each installer's inputs before installation. Only a person can permit the findings shown at approval. Resume to check and merge the approved commit. If new findings appear after approval, review them and use `orch merge`.
 - Submissions now appear in the queue with their full history. Autopilot counts each submission once after interruption and recovers dead drivers and interrupted review passes even without a server.
 - The server picks up changes to `autopilot.auto_restart` on the next scan. An invalid configuration or a changed `server.data_dir` blocks automatic restarts.

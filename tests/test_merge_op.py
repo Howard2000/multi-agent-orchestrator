@@ -9,7 +9,7 @@ from orch.config import MERGE_METHODS
 from orch.states import State
 from orch.store import StoreError
 from orch.worktree import git
-from test_approve import invoke, pipeline_env, ready
+from test_approve import integration_ready, invoke, pipeline_env, ready
 
 
 @pytest.mark.parametrize("linked", [False, True])
@@ -55,6 +55,29 @@ def test_merge(ready: tuple, method: str, linked: bool, monkeypatch: pytest.Monk
     with pytest.raises(ops.OpsError, match="cannot merge state merged"):
         ops.merge(env.config, env.store, record.id, by="tui")
     assert len(record.events.read({"merge"})) == 1
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("edited", [False, True])
+def test_merge_retained_worktree(integration_ready: tuple, keep: bool, edited: bool) -> None:
+    env, record, wt = integration_ready
+    args = env.config, env.store, record.id
+    ops.approve(*args, by="cli", keep_worktree=keep)
+    # The fixture already has validation output and an artifact.
+    (wt.path / ".orch-tmp").mkdir(exist_ok=True)
+    (wt.path / ".orch-tmp/demo").write_bytes(b"temporary")
+    if edited:
+        (wt.path / "answer.txt").write_bytes(b"later")
+        (wt.path / "new.txt").write_bytes(b"new")
+    result = ops.merge(*args, by="cli")
+    assert (Path(result.merge_dir) / "answer.txt").read_bytes() == b"approved\n"
+    assert not (Path(result.merge_dir) / "new.txt").exists()
+    assert wt.path.exists() == (keep or edited)
+    if edited:
+        assert (wt.path / "answer.txt").read_bytes() == b"later"
+        assert (wt.path / "new.txt").read_bytes() == b"new"
+        if not keep:
+            assert record.events.read({"error"})[-1]["reason"] == "worktree_kept"
 
 
 def test_rebase_conflict(ready: tuple) -> None:

@@ -22,7 +22,7 @@ from orch.config import (
 )
 from orch.events import EventLog
 from orch.proc import ProcResult
-from orch.quota import block_worker, clear_worker, worker_block
+from orch.quota import block_worker, claude_failure, clear_worker, worker_block
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import parse_task
@@ -1223,8 +1223,12 @@ def test_unavailable_retries_account_all_attempts(scenario: Scenario) -> None:
     limits = s.env.config.limits
     limits.unavailable_retries = 2
     limits.unavailable_backoff_s = [30, 90]
+    message = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
+    kind, _, _ = claude_failure([message], s.env.root / "demo.stderr")
+    assert kind == "unavailable"
+    offline = planner.PlannerError(message, s.usage, kind=kind)
     busy = planner.PlannerError("overloaded", s.usage, kind="unavailable")
-    s.planner.review_task.side_effect = [busy, busy, planner.PlannerReview("pass", "", "ok", s.usage)]
+    s.planner.review_task.side_effect = [offline, busy, planner.PlannerReview("pass", "", "ok", s.usage)]
     waits = []
 
     def sleep(seconds: float) -> None:
