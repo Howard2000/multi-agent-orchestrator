@@ -16,7 +16,7 @@ import psutil
 
 from orch import __version__, autopilot, integration
 from orch.config import CodexConfig, Config
-from orch.events import canonical_event, canonical_types
+from orch.events import TurnUsage, canonical_event, canonical_types
 from orch.plan import gantt
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
@@ -377,6 +377,7 @@ def _last_activity(record: TaskRecord) -> dict[str, Any] | None:
 class _TurnHistory:
     identity: tuple[int, int]
     offset: int = 0
+    usage: TurnUsage = field(default_factory=TurnUsage)
     turns: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=MAX_TURNS))
 
 
@@ -418,6 +419,7 @@ def _read_turns(path: Path) -> list[dict[str, Any]]:
                     continue
                 event = canonical_event(event)
                 if event.get("type") == "agent_turn":
+                    event = history.usage.normalize(event)
                     tokens = _count(event.get("tokens_in")) - _count(event.get("tokens_cached_in"))
                     ok = event.get("ok")
                     history.turns.append({"round": _count(event.get("round")),

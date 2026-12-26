@@ -29,12 +29,17 @@ class Record:
 def key(tree: str, checks: list[CheckSpec], prepare_digest: str) -> str:
     # A merge verifies only the always checks, even when the task ran extra checks.
     required = [asdict(check) for check in checks if check.run == "always"]
-    payload = [tree, required, prepare_digest, platform.node()]
+    payload = [2, tree, required, prepare_digest, platform.node()]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 def _path(data_dir: Path, project: str, tree: str, checks: list[CheckSpec], prepare_digest: str) -> Path:
     return data_dir / "verified" / quote(project, safe="") / f"{key(tree, checks, prepare_digest)}.json"
+
+
+def invalidate(data_dir: Path, project: str, tree: str, checks: list[CheckSpec], prepare_digest: str) -> None:
+    """Discard even a concurrent success for content that failed verification."""
+    _path(data_dir, project, tree, checks, prepare_digest).unlink(missing_ok=True)
 
 
 def _read(path: Path) -> Record | None:

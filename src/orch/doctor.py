@@ -21,7 +21,7 @@ from orch.config import CheckSpec, CodexConfig, Config, Project, WorkerConfig, r
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
 from orch.workers import Worker, get_worker
-from orch.worktree import ORCH_TMP, Worktree, _untracked, create_worktree, git, remove_worktree
+from orch.worktree import ORCH_TMP, Worktree, WorktreeError, _untracked, create_worktree, git, remove_worktree
 
 
 _SANDBOX_REPAIR_HINT = (
@@ -286,9 +286,32 @@ def _probe_sandbox_write(worker: Worker, *, cwd: Path, sandbox: str, env: dict[s
             probe_root.rmdir()
 
 
+def probe_prepare_git(project: Project) -> tuple[str, str]:
+    try:
+        git(["--attr-source=HEAD", "--version"], project.repo)
+    except WorktreeError as exc:
+        return "fail", (f"{project.name}: prepare requires Git with the global --attr-source option "
+                        f"(Git 2.41 or later). Upgrade Git and run orch doctor {project.name} again. {exc}")
+    return "ok", "Git supports --attr-source"
+
+
 def probe_version(worker: Worker) -> tuple[str, str]:
     version = worker.version()
     return ("ok", version) if version is not None else ("fail", f"{worker.name}: version unavailable")
+
+
+def probe_quota(worker: Worker, abort: threading.Event | None = None) -> tuple[str, str]:
+    try:
+        quota = worker.remaining_quota(abort=abort)
+    except Exception:
+        quota = None
+    if quota and quota.windows and all(window.used_percent is not None and window.resets_at is not None
+                                      for window in quota.windows):
+        return "ok", f"{worker.name} remaining quota is readable"
+    if worker.type == "codex":
+        detail = "unknown" if quota is None else "incomplete" if quota.windows else "unavailable (no windows)"
+        return "warn", f"{worker.name} remaining quota is {detail}. Codex credits may be spent."
+    return "skip", f"{worker.name} remaining quota is unknown"
 
 
 def probe_sandbox(worker: Worker, config: CodexConfig, project: Project, data_dir: Path,
@@ -353,6 +376,10 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
     def repo() -> tuple[str, str]:
         git(["rev-parse", "--git-dir"], project.repo)
         commit = git(["rev-parse", "--verify", f"{project.base_branch}^{{commit}}"], project.repo)
+        if project.prepare:
+            status, detail = probe_prepare_git(project)
+            if status != "ok":
+                return status, detail
         return "ok", f"{project.repo}: {project.base_branch} ({commit.strip()})"
 
     def worktree() -> tuple[str, str]:
@@ -560,6 +587,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             if tests.status != "skip" and not abort.is_set():
                 report.capabilities["sandbox_tests"] = tests.status == "ok"
         check("artifacts", artifacts, unavailable)
+        check("remaining_quota", lambda: probe_quota(worker, abort))
     finally:
         if wt is not None and not keep_worktree:
             try:

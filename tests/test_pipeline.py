@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
@@ -13,7 +14,7 @@ import psutil
 import pytest
 import yaml
 
-from orch import packs, pipeline, planner, prepare, verified
+from orch import cli, ops, packs, pipeline, planner, prepare, verified
 from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
@@ -115,6 +116,42 @@ def set_acceptance(env: PipelineEnv, items: list) -> None:
     env.spec.write_text(text.replace("[Works]", json.dumps(items)), encoding="utf-8")
 
 
+def test_foreground_waits_for_submission(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    other = env.root / "other.md"
+    other.write_text(env.spec.read_text(encoding="utf-8").replace("id: T1", "id: T2"), encoding="utf-8")
+    env.config.limits.max_parallel_workers = 0
+    staged = threading.Event()
+    contended = threading.Event()
+    transition = TaskRecord.transition
+    remove_stale = pipeline.SchedulerLock._remove_stale
+
+    def queue(record: TaskRecord, dst: State, **fields: Any) -> None:
+        transition(record, dst, **fields)
+        if record.id == "T2" and dst == State.QUEUED:
+            staged.set()
+            assert contended.wait(5)
+            assert env.store.list() == []
+
+    def wait_for_lock(lock: pipeline.SchedulerLock) -> None:
+        contended.set()
+        remove_stale(lock)
+
+    monkeypatch.setattr(TaskRecord, "transition", queue)
+    monkeypatch.setattr(pipeline.SchedulerLock, "_remove_stale", wait_for_lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(ops.submit, env.config, env.store, other, by="cli", launch=lambda _: 0)
+        assert staged.wait(5)
+        record = run_task(env.config, env.spec, cli._ConsoleStore(env.config.server.data_dir))
+        assert pending.result().id == "T2"
+    output = capsys.readouterr().out
+    assert "T1: draft -> queued" in output and "T1: coding -> awaiting_review" in output
+    assert record.state == State.AWAITING_REVIEW
+    assert not record.events.read({"human"})
+    assert env.store.load("T2").state == State.QUEUED
+
+
 def test_happy_path(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     rules = env.root / "rules.md"
@@ -183,11 +220,18 @@ def test_report_for_turn_without_worker(pipeline_env: PipelineEnv) -> None:
     env = pipeline_env
     record = pipeline.start_task(env.config, env.spec, env.store)
     with record.events.path.open("a", encoding="utf-8") as stream:
-        stream.write('{"type":"codex","round":1,"model":"legacy","effort":"low","ok":true,'
+        stream.write('{"type":"codex","round":1,"session":"demo","model":"legacy","effort":"low","ok":true,'
                      '"tokens_in":11,"tokens_cached_in":1,"tokens_out":3,"tokens_reasoning_out":2,'
                      '"duration_s":1.5}\n')
+    record.events.append("agent_turn", round=2, session="demo", worker="codex", model="legacy",
+                         effort="low", ok=True, tokens_in=16, tokens_cached_in=3, tokens_out=6,
+                         tokens_reasoning_out=3, duration_s=1)
+    record.update(tokens_billable=32)
+    report = build_report(record)
     assert ("- Worker turn: legacy / low; ok=True; tokens in=11, cached=1, out=3, reasoning=2; duration=1.50s"
-            in build_report(record).splitlines())
+            in report.splitlines())
+    assert "tokens in=5, cached=2, out=3, reasoning=1" in report
+    assert "Billable tokens: 32 " in report
 
 
 @pytest.mark.parametrize(("exit_code", "timed_out", "enabled", "sandbox", "hint"), [
@@ -613,12 +657,27 @@ def test_max_fixes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -
     assert len(env.history()) == 2 and record.meta["pid"] is None
 
 
-def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("switch_worker", [False, True])
+def test_escalation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, switch_worker: bool) -> None:
     env = pipeline_env
     env.config.project("demo").build = BuildSpec(env.command)
+    env.config.limits.token_budget_per_task = 400
+    if switch_worker:
+        env.config.workers["other"] = replace(env.config.codex, name="other")
+        env.config.profiles["deep"] = replace(env.config.profile("deep"), worker="other")
     sequence(env, monkeypatch, "broken,broken,fixed")
     record = env.run()
     assert record.state == State.AWAITING_REVIEW and record.meta["profile"] == "deep"
+    turns = record.events.read({"agent_turn"})
+    assert turns[0]["session"] == turns[1]["session"]
+    assert (turns[1]["session"] != turns[2]["session"]) == switch_worker
+    assert all(turn["usage"] == "turn" and turn["tokens_in"] == 101 for turn in turns)
+    assert record.meta["tokens_billable"] == 309
+    assert not record.events.tail(1)[0].get("over_budget")
+    raw = record.round_path(3, "codex.jsonl").read_text(encoding="utf-8")
+    total = json.loads(raw.splitlines()[-1])["usage"]
+    billable = total["input_tokens"] - total["cached_input_tokens"] + total["output_tokens"]
+    assert billable == (103 if switch_worker else 309)
     models = [call["argv"][call["argv"].index("-m") + 1] for call in env.history()]
     assert models == ["fake-quick", "fake-quick", "fake-deep"]
     escalation = [event for event in record.events.read({"agent_event"}) if event["kind"] == "escalate"]
@@ -923,6 +982,71 @@ def test_quota_wait_stops_at_limit_or_abort(pipeline_env: PipelineEnv, monkeypat
     assert record.state == (State.ABANDONED if abort_wait else State.FAILED)
     assert record.events.read({"state"})[-1]["reason"] == ("aborted" if abort_wait else "worker_quota")
     assert [event["phase"] for event in record.events.read({"quota"})] == (["wait"] if abort_wait else [])
+
+
+def test_window_full_before_first_turn(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    data_dir = env.config.server.data_dir
+    reset = int(time.time()) + 600
+    log = env.root / "requests.jsonl"
+    env.config.codex.env.update(FAKE_CODEX_APP_LOG=str(log), FAKE_CODEX_RATE_LIMITS=json.dumps({
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset},
+    }))
+    waits = []
+
+    class ResetWindow(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout == 60 and not (env.root / "history.jsonl").exists()
+            block = worker_block(data_dir, "codex", datetime.now().astimezone())
+            assert block and block.until.timestamp() == reset + env.config.limits.quota_margin_s
+            assert block.task == "T1" and "primary" in block.message
+            waits.append(timeout)
+            assert len(waits) <= 3
+            if len(waits) >= 2:
+                assert clear_worker(data_dir, "codex")
+            if len(waits) == 3:
+                # Clearing a block without a reset led to another pause.
+                env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = '{"primary":{"usedPercent":0}}'
+            return False
+
+    record = env.run(RunOptions(abort=ResetWindow()))
+    assert record.state == State.AWAITING_REVIEW and len(env.history()) == 1
+    assert waits == [60, 60, 60] and log.read_text(encoding="utf-8").count("account/rateLimits/read") == 3
+    assert [event["phase"] for event in record.events.read({"quota"})] == ["wait", "resume"]
+
+
+def test_mid_turn_window_resume(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    sequence(env, monkeypatch, "hang,fixed")
+    reset = int(time.time()) + 600
+    monkeypatch.setattr("orch.workers.codex._QUOTA_INTERVAL_S", 0.3)
+    # The window fills only after the first turn starts.
+    env.config.codex.env["FAKE_CODEX_APP_MODE"] = "after-start"
+    env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": reset},
+    })
+
+    class Renew(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert len(env.history()) == 1
+            env.config.codex.env.pop("FAKE_CODEX_RATE_LIMITS")
+            assert clear_worker(env.config.server.data_dir, "codex")
+            return False
+
+    record = env.run(RunOptions(abort=Renew()))
+    assert record.state == State.AWAITING_REVIEW
+    first, second = record.events.read({"agent_turn"})
+    assert first["quota"] and not second["quota"] and first["session"] == second["session"]
+    assert env.history()[1]["argv"][-2] == first["session"]
+    error, = record.events.read({"error"})
+    assert datetime.fromisoformat(error["until"]).timestamp() == reset + env.config.limits.quota_margin_s
+
+
+def test_unknown_quota_runs_normally(pipeline_env: PipelineEnv) -> None:
+    pipeline_env.config.codex.env["FAKE_CODEX_APP_MODE"] = "error"
+    record = pipeline_env.run()
+    assert record.state == State.AWAITING_REVIEW and len(pipeline_env.history()) == 1
+    assert not record.events.read({"quota"})
 
 
 def test_existing_quota_wait_before_first_turn(pipeline_env: PipelineEnv) -> None:
@@ -1509,3 +1633,32 @@ def test_worker_restores_prepare_input(pipeline_env: PipelineEnv, monkeypatch: p
     assert record.state == State.AWAITING_REVIEW and record.events.read({"check"})[-1]["ok"]
     assert len(record.events.read({"prepare"})) == 1
     assert not record.events.read({"human", "error"})
+
+
+def test_failure_invalidates_concurrent_success(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", '{python} -c "raise SystemExit(1)"')]
+    env.config.limits.max_fix_rounds = 0
+    tree_for = pipeline.commit_tree
+    run = pipeline.run_check
+    keys = []
+
+    def seed(*args: Any, **kwargs: Any) -> str:
+        tree = tree_for(*args, **kwargs)
+        key = env.config.server.data_dir, project.name, tree, project.check_list(), prepare.digest([], project.repo)
+        verified.write(*key, task="A", round=1, source="task")
+        keys.append(key)
+        return tree
+
+    def concurrent(*args: Any, **kwargs: Any) -> CheckResult:
+        assert verified.find(*keys[-1]) is None
+        verified.write(*keys[-1], task="B", round=1, source="task")
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "commit_tree", seed)
+    monkeypatch.setattr(pipeline, "run_check", concurrent)
+    record = env.run()
+    assert record.state == State.FAILED
+    failure, = record.events.read({"check"})
+    assert not failure["ok"] and verified.find(*keys[-1]) is None

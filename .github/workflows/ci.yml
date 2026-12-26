@@ -22,7 +22,7 @@ jobs:
       - name: Typecheck
         run: uv run mypy src/orch
       - name: Test
-        run: uv run pytest -q -rfE --junitxml=pytest-report.xml
+        run: uv run pytest -q -n 4 -rfE --junitxml=pytest-report.xml
       - name: Report failures as annotations
         # Annotations are readable without signing in, unlike job logs.
         if: failure()

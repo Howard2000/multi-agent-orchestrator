@@ -39,7 +39,7 @@
 
 ## 前置条件
 
-- Windows 10/11、[git](https://git-scm.com/)、[uv](https://docs.astral.sh/uv/)（用来提供 Python 3.11+）
+- Windows 10/11、[Git](https://git-scm.com/)（使用 `prepare` 的项目需要 Git 2.41 起提供的全局选项 `--attr-source`）、[uv](https://docs.astral.sh/uv/)（用来提供 Python 3.11+）
 - [Codex CLI](https://github.com/openai/codex)，并已登录。支持自定义 wrapper 脚本（`workers.codex.wrapper` 或环境变量 `ORCH_CODEX_WRAPPER`）。
 - 可选：[Claude Code](https://claude.com/claude-code)，作为规划者。
 
@@ -126,19 +126,23 @@ TUI 有五个视图。**Tasks** 提供可筛选的任务列表、状态灯和任
 
 Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
 
+默认情况下，orch 会等待 Codex 的用量窗口重置，以免消耗付费点数。每轮开始前检查一次，执行期间每两分钟检查一次。两次检查之间仍可能超出额度。若 Codex 的实验性查询接口不可用，任务会继续执行，可能消耗点数。`orch doctor demo` 和 Autopilot 启动或恢复时都会提示查询是否可用。用 `orch quota` 查看暂停记录、各窗口的用量、重置时间和点数，加上 `--json` 可获取两部分数据。即使使用 `orch quota --clear codex` 清除暂停记录，下次检查仍会在窗口已满时暂停。
+
+将 `workers.codex.use_credits` 设为 `true` 可允许使用付费点数。每个 worker 都可以设置 `quota_limits.short` 和 `quota_limits.long`，分别适用于不足一天的窗口和一天及以上的窗口。两者均按已用百分比设置，取值为 1 到 100 的整数，默认均为 100。较低的阈值只在每轮开始前生效，即使允许使用点数也会暂停。多个窗口达到阈值时，等待最晚的重置时间加上 `limits.quota_margin_s`。Autopilot 在提交任务前会检查所选 worker 的额度。若该 worker 已暂停，则直接使用已有的暂停记录。若需等待的时间超过 `limits.quota_max_wait_h`，Autopilot 会停止运行，不提交该任务。请在提示的时间之后恢复运行。
+
 ## Autopilot
 
 Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 Claude Code 补写缺失的任务说明，默认也由 Claude Code 审查改动。审查通过后，Autopilot 会把任务合入该里程碑的集成分支并验证。
 
 遇到需要人工处理的任务时，Autopilot 会将它搁置，继续处理其他独立任务。依赖它的任务会等到它合入后再启动。运行 `orch autopilot status` 可查看搁置原因和建议命令。处理完问题后，等运行停止，再用 `orch autopilot resume cpp-app --goal demo` 恢复。手动恢复会重新检查每个任务，自动重启则保留搁置列表。
 
-新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。整次运行的预算仍然有效，恢复时沿用原值。
+新运行默认在搁置 3 个任务后停止，已放弃的任务不计入。将 `autopilot.max_failures` 设为 `null` 可取消这项限制。`autopilot.max_tasks` 默认为 `null`，可处理整个里程碑。通过检查的任务即使超出自身的 token 预算也会继续接受审查。手动恢复时会读取配置文件中的最新预算，保留已用额度和计数。自动重启沿用已保存的预算。TUI 在启动、恢复和验收前都会重新读取配置文件。如果更改了 `server.data_dir`，请重新打开 TUI。
 
 将 `roles.reviewer.profile` 设为 Codex 或 Claude Code 的配置名，即可让该 Worker 以只读模式审查资料包。每次尝试的超时时间默认为 20 分钟，可用 `roles.reviewer.timeout_min` 调整。Codex 不报告费用，因此设置了 `autopilot.planner_cost_budget_usd` 时请选择 Claude Code。如果审查者改动了文件或 HEAD，orch 会丢弃结论并将任务标为失败。请先检查工作树，再运行 `orch reopen <id>`。
 
-规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。
+规划者或审查者暂时不可用时，Autopilot 默认在 60 秒后重试，若仍不可用，再等 300 秒重试一次。额度用尽时，默认等到额度刷新后 1 分钟再试。刷新时间未知时等 30 分钟。如果刷新时间加上缓冲时间后仍已过期，Autopilot 会立即重试一次。再次收到过期的刷新时间时，按默认时长等待。每次运行累计等待额度的时间默认不超过 24 小时。失败调用也计入预算。用 `orch autopilot status` 查看等待原因和重试时间。直接执行 `orch planner spec` 或 `orch planner review` 时会立即报告错误。
 
-保持 `orch server` 运行并启用调度，服务器就能在 Autopilot 进程意外退出后尝试重启。默认在两次任务合入之间最多尝试一次，预检失败也计入次数。合入任务或手动恢复后，计数归零。将 `autopilot.auto_restart` 设为 `0` 可关闭自动重启。服务器不会重启正在停止或已经停止的运行。
+保持 `orch server` 运行并启用调度，服务器就能在 Autopilot 进程意外退出后尝试重启。默认在两次任务合入之间最多尝试一次，预检失败也计入次数。等待锁或预检期间关闭服务器不会消耗重启次数。合入任务或手动恢复后，计数归零。将 `autopilot.auto_restart` 设为 `0` 可关闭自动重启。服务器不会重启正在停止或已经停止的运行。
 
 1. 从小里程碑开始。确保 Claude Code 可用，并在项目规划目录下的 `plans/cpp-app.yaml` 中定义仅含一个任务的里程碑 `demo`，然后在 `my-orch.yaml` 中设定较低的预算并启动。
 
@@ -161,6 +165,8 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
    uv run orch --config my-orch.yaml autopilot accept cpp-app --goal demo
    ```
 
+默认情况下，独立任务合入该任务记录的基准分支后，orch 会删除任务的本地分支，即使该基准分支与项目默认值不同。如果基准分支是已登记的集成分支，无论由人工还是 Autopilot 合并，orch 都会将任务分支保留到里程碑验收时。验收后会列出已删除的分支和警告。如有未完成的任务仍需使用集成分支，orch 会保留该分支。在项目配置中设置 `delete_branch_after_merge: false` 可保留所有分支。清理后仍可用 `orch autopilot show` 查看验收记录。
+
 自动合并仅限已登记的集成分支（默认是 `dev/demo`）。启动、恢复和验收都只能由人执行。[设计文档第 13 节](DESIGN.md)
 
 ## 安全模型
@@ -176,6 +182,8 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 - 数据：`~/.orch/tasks/<id>/{meta.json, events.jsonl, rounds/}`，文件即数据库。
 
 ### 任务限制
+
+在 `tests` 和 `checks` 中，测试超时默认判为失败。对于不会自行退出的程序，请在对应条目中设置 `timeout_is_pass: true`。
 
 Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` 和 `limits.token_budget_per_task` 设为正整数，分别限制每个任务周期的时长和 token 用量。两项默认均为 `null`，表示不限。等待额度恢复和项目测试锁的时间不计入任务超时。修复轮次和里程碑预算仍然生效。
 

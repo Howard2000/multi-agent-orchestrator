@@ -55,7 +55,7 @@ class EventStream:
 
     def _paths(self) -> list[Path]:
         return sorted(path for path in self.tasks_dir.glob("*/events.jsonl")
-                      if TASK_ID.fullmatch(path.parent.name) and path.is_file())
+                      if TASK_ID.fullmatch(path.parent.name) and path.is_file() and path.with_name("meta.json").is_file())
 
     @property
     def token(self) -> str:

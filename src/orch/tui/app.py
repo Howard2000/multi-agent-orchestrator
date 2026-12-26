@@ -23,7 +23,7 @@ from textual.content import Content
 
 from orch import autopilot, integration, ops
 from orch.web import api
-from orch.config import Config, load_config
+from orch.config import Config, ConfigError, load_config
 from orch.states import State, TERMINAL
 from orch.store import TaskStore
 from orch.tray import register_tui, take_tui_request, unregister_tui
@@ -323,6 +323,7 @@ class OrchApp(App[None]):
             if getattr(old, "state", None) != getattr(backend, "state", None):
                 if isinstance(old, ServerBackend):
                     old.stop_stream()
+                backend.config = self.config
                 self.backend = backend
                 self.last_tick_seen = None
                 self.live = False
@@ -745,14 +746,30 @@ class OrchApp(App[None]):
     def action_settings_add_project(self) -> None:
         self.main_screen.query_one(SettingsView).add_project()
 
-    async def project_added(self, name: str | None) -> None:
-        if name is None:
-            return
-        self.config = load_config(self.config.path)
-        self.backend.config = self.config
+    def _reload_config(self, *, project_added: bool = False) -> bool:
+        try:
+            config = load_config(self.config.path)
+        except ConfigError as exc:
+            self.status(str(exc))
+            return False
+        if config.server.data_dir.resolve() != self.config.server.data_dir.resolve():
+            self.status("server.data_dir changed. Please reopen the TUI to use the new task store.")
+            return False
+        self.config = config
+        self.backend.config = config
         panel = self.main_screen.query_one(SettingsView)
-        panel.config = self.config
-        panel.reload()
+        changed = panel.config != config
+        panel.config = config
+        if project_added or (changed and panel.doc and not panel.doc.changed_paths):
+            panel.reload()
+        for table in self.main_screen.query(StatusTable):
+            table.glyphs = config.tui.glyphs
+        return True
+
+    async def project_added(self, name: str | None) -> None:
+        if name is None or not self._reload_config(project_added=True):
+            return
+        panel = self.main_screen.query_one(SettingsView)
         if self.server_info:
             panel.restart_dir = panel.server_dir
             panel.hints()
@@ -792,7 +809,7 @@ class OrchApp(App[None]):
 
     def action_run_launch(self) -> None:
         run = self.run_panel.selected
-        if not run:
+        if not run or not self._reload_config():
             return
         project, milestone = run["project"], run["milestone"]
 
@@ -801,7 +818,7 @@ class OrchApp(App[None]):
             return f"{project}/{milestone} running · pid {state.pid}"
 
         def confirmed(answer: bool | None) -> None:
-            if answer is not None:
+            if answer is not None and self._reload_config():
                 self._execute(launch)
 
         self.push_screen(MilestoneDialog(run, self.store), confirmed)
@@ -809,11 +826,13 @@ class OrchApp(App[None]):
     @work(group="preview", exclusive=True)
     async def action_run_accept(self) -> None:
         run = self.run_panel.selected
-        if not run:
+        if not run or not self._reload_config():
             return
         project, milestone = run["project"], run["milestone"]
         try:
-            view = await asyncio.to_thread(self.backend.acceptance, project, milestone)
+            # A running server may still have the configuration it started with.
+            local = LocalBackend(self.config, self.store)
+            view = await asyncio.to_thread(local.acceptance, project, milestone)
         except Exception as exc:
             self.status(str(exc))
             return
@@ -825,7 +844,7 @@ class OrchApp(App[None]):
             return integration.accept(self.config, self.store, project, branch, by="tui", partial=partial_milestone)
 
         def confirmed(partial_milestone: bool | None) -> None:
-            if partial_milestone is not None:
+            if partial_milestone is not None and self._reload_config():
                 self._execute(partial(merge_milestone, partial_milestone))
 
         current = self.run_panel.selected
@@ -1040,7 +1059,7 @@ class OrchApp(App[None]):
 
         def confirmed(merge: bool | None) -> None:
             if merge is not None:
-                self._execute(partial(self.backend.approve, task_id, merge=merge))
+                self._execute(partial(self.backend.approve, task_id, merge=merge, permits=preview.permits))
 
         if task_id == self.view.selected and self.screen is self.main_screen:
             self.push_screen(ApproveDialog(preview), confirmed)
@@ -1086,7 +1105,11 @@ class OrchApp(App[None]):
                 self.status(f"{result.id} merged · {result.merge_commit} in {result.merge_dir}")
             elif isinstance(result, dict) and "merge_commit" in result:
                 message = f"Merged {result['merge_commit']} in {result['merge_dir']}"
-                self.status(message + (" · " + result["cleanup_warning"] if "cleanup_warning" in result else ""))
+                if deleted := result.get("deleted_branches"):
+                    message += " · Deleted branches " + ", ".join(deleted)
+                for warning in result.get("warnings", []):
+                    message += f" · Warning: {warning}"
+                self.status(message)
             elif isinstance(result, dict):
                 state = "abort requested" if result.get("requested") else result["state"]
                 self.status(f"{result['id']} · {state}")

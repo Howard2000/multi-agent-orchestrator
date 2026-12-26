@@ -19,12 +19,14 @@ CASES = {
     "stop_requested": "left running",
     "interrupted": "interrupted",
     "launch_error": "could not start",
+    "final_check_failed:unit": "final check unit failed",
     "baseline_failed:unit": "starting tree failed unit",
     "budget:worker_token_budget": "autopilot.worker_token_budget (101 used, 100 allowed)",
     "blocked:A,B": "A, B",
     "parked:A,B": "parked tasks",
     "max_failures:A,B": "autopilot.max_failures",
     "audit_violation:T-7": "protected.txt",
+    "dependency_merge:T-7": "unreviewed dependency inputs",
     "task_over_budget:T-7": "limits.token_budget_per_task",
     "review_rounds:T-7": "limits.max_review_rounds",
     "foreign_state:T-7": "another project or branch",
@@ -35,12 +37,22 @@ CASES = {
     "task_failed:T-7:sandbox_unavailable": "sandbox was unavailable",
     "task_failed:T-7:reviewer_changed_worktree": "invalidating the checks",
     "integration_conflict:T-7": "conflicted",
-    "integration_verify_failed:T-7": "failed unit. The merge was undone",
+    "integration_verify_failed:T-7": "failed unit. The merge was not published",
     "integration_error:T-7": "integration branch",
     "reviewer_quota:T-7": "quota",
+    "worker_quota:demo": "Resume after the reset",
     "planner_error:T-7": "review failed",
     "error:T-7": "plan.yaml",
 }
+
+
+def test_worker_quota_explanation(tmp_path: Path) -> None:
+    history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
+    history.append("autopilot", step="stopped", reason="worker_quota:demo",
+                   message="demo quota is blocked until 2099-04-06T08:00:00+00:00. Resume after the reset.")
+    result = explain(run_data("worker_quota:demo"), TaskStore(tmp_path))
+    assert "2099-04-06T08:00:00+00:00" in result.summary and "Resume after" in result.summary
+    assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]
 
 
 def test_every_produced_reason_has_a_case() -> None:
@@ -108,7 +120,6 @@ def assert_commands(result: Explanation) -> None:
         args = cli._parse_args(argv)
         assert args.command
         human = (args.command in {"approve", "merge"}
-                 or (args.command == "review" and args.pass_review)
                  or (args.command == "autopilot" and args.autopilot_command in {"start", "resume", "accept"}))
         assert item.human_only == human
         if hasattr(args, "goal"):
@@ -134,6 +145,7 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
     history.append("autopilot", step="budget", name="worker_token_budget", used=101, limit=100)
     history.append("autopilot", step="blocked", dependencies=["A", "B"])
+    history.append("autopilot", step="final_check", check="unit", ok=False, log="final.log")
     history.append("autopilot", step="baseline", check="unit", ok=False, log="baseline.log")
     history.append("autopilot", step="error", message="plan.yaml could not be read")
     history.append("autopilot", step="stopped", task_left_running=True, reason=reason)
@@ -146,7 +158,7 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     if reason in {"audit_violation:T-7", "task_over_budget:T-7", "review_rounds:T-7"}:
         assert result.commands == [
             Command("orch diff T-7"),
-            Command("orch review T-7 --pass", human_only=True),
+            Command("orch review T-7 --pass"),
             Command("orch autopilot resume demo --goal M1", human_only=True),
         ]
         assert "Pass only if the changes are acceptable" in result.summary
@@ -157,6 +169,8 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     if reason.startswith("integration_verify_failed"):
         assert result.log == "verify.unit.log"
         assert [c.command for c in result.commands] == ["orch reopen T-7", "orch autopilot resume demo --goal M1"]
+    if reason.startswith("final_check_failed"):
+        assert result.log == "final.log" and "Repair or undo" in result.summary and "environment" in result.summary
     if reason.startswith("baseline_failed"):
         assert result.log == "baseline.log"
     if reason.endswith("dependency_change"):
@@ -178,10 +192,29 @@ def test_parked_commands(tmp_path: Path, status: str, reason: str) -> None:
     result = explain(run, TaskStore(tmp_path))
     assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]
     assert list(result.parked) == ["A", "B", "C"]
-    assert result.parked["A"].commands[-1] == Command("orch review A --pass", human_only=True)
+    assert result.parked["A"].commands[-1] == Command("orch review A --pass")
     assert result.parked["B"].commands[-1] == Command("orch approve B --dependencies", human_only=True)
     assert result.parked["C"].commands == [Command("orch reopen C")]
-    assert "undone" in result.parked["C"].summary
+    assert "not published" in result.parked["C"].summary
+
+
+@pytest.mark.parametrize("state,command", [
+    ("awaiting_review", Command("orch review T-7 --pass")),
+    ("awaiting_human", Command("orch approve T-7", human_only=True)),
+    ("approved", Command("orch merge T-7", human_only=True)),
+])
+def test_parked_finding_action(tmp_path: Path, state: str, command: Command) -> None:
+    store = TaskStore(tmp_path)
+    directory = store.tasks_dir / "T-7"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(json.dumps(dict(round=1, state=state)), encoding="utf-8")
+    task = EventLog(directory / "events.jsonl", "T-7")
+    task.append("error", round=1, reason="audit_violation", findings=[dict(key="path", text="protected.txt")])
+    run = run_data("parked:T-7") | dict(parked={"T-7": "audit_violation"})
+    result = explain(run, store).parked["T-7"]
+    assert result.commands[-1] == command and "protected.txt" in result.summary
+    if state == "awaiting_review":
+        assert "--request-changes" in result.summary and "person to approve" in result.summary
 
 
 def test_missing_files_unknown_and_dead(tmp_path: Path) -> None:
@@ -251,6 +284,20 @@ def test_restart_explanation(tmp_path: Path, status: str, phrase: str, resume: b
     result = explain(run, TaskStore(tmp_path))
     assert phrase in result.summary
     assert any(" resume " in item.command for item in result.commands) == resume
+
+
+@pytest.mark.parametrize(("status", "reason", "action"), [
+    ("missing_project", "Project 'demo' is missing", "Restore its configuration"),
+    ("invalid_state", "incompatible fields", "Restore a compatible state.json"),
+    ("invalid_branch", "branch could not be resolved", "Check the repository"),
+    ("invalid_registry", "registry could not be read", "Repair the project registry"),
+])
+def test_unrestartable_run_explanation(tmp_path: Path, status: str, reason: str, action: str) -> None:
+    run = run_data("") | dict(status="running", dead=True, restart_status=status)
+    result = explain(run, TaskStore(tmp_path))
+    assert "cannot restart" in result.summary and reason in result.summary and action in result.summary
+    assert_commands(result)
+    assert not any(" resume " in item.command for item in result.commands)
 
 
 def test_retry_limit_explanations(tmp_path: Path) -> None:

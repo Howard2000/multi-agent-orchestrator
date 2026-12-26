@@ -1,6 +1,7 @@
 """Per-directory server discovery, lifecycle, and CLI integration."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 import http.client
 from http.server import ThreadingHTTPServer
@@ -17,13 +18,16 @@ from unittest.mock import patch
 import psutil
 import pytest
 
-from orch import cli, tray
+from orch import autopilot, cli, doctor, integration, tray
 from orch.config import Config, load_config
+from orch.locks import FileLock
 from orch.server_state import ServerState, read_state, write_state
 from orch.states import State
 from orch.store import TaskRecord, TaskStore
 from orch.taskspec import TaskSpec
 from orch.web import server
+from test_autopilot import Scenario, change_restart_config, dead_run, scenario
+from test_pipeline import pipeline_env
 
 
 @pytest.fixture
@@ -154,6 +158,55 @@ def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.Monke
         assert not (data_dir / name).exists()
 
 
+@pytest.mark.parametrize("waiting_for", ["branch", "registry", "state", "probe"])
+def test_close_interrupts_restart(scenario: Scenario, waiting_for: str) -> None:
+    config = scenario.env.config
+    original = dead_run(scenario)
+    started = threading.Event()
+    if waiting_for == "registry":
+        path = integration._registry_path(config, config.project("demo")).with_suffix(".lock")
+    elif waiting_for == "state":
+        path = scenario.directory / "state.lock"
+    else:
+        path = autopilot._start_lock(config, "demo", "M1").path
+    held = FileLock(path, timeout=1)
+    remove_stale = FileLock._remove_stale
+
+    def contended(lock: FileLock) -> None:
+        if lock.path == held.path:
+            started.set()
+        remove_stale(lock)
+
+    def probe(worker: Any, settings: Any, project: Any, data_dir: Path, abort: threading.Event) -> tuple[str, str]:
+        if waiting_for != "probe":
+            return "ok", "passed"
+        started.set()
+        abort.wait(8)
+        return "fail", "aborted"
+
+    with patch.object(autopilot, "subprocess") as processes:
+        with (nullcontext() if waiting_for == "probe" else held,
+              patch.object(FileLock, "_remove_stale", contended),
+              patch.object(doctor, "probe_sandbox", probe)):
+            instance = server.make_server(config, host="127.0.0.1", port=0, schedule_interval=60)
+            try:
+                instance.restart_scan.set()
+                assert started.wait(5)
+            finally:
+                before = time.monotonic()
+                instance.server_close()
+            assert time.monotonic() - before < 3
+            assert instance.restarter and not instance.restarter.is_alive()
+        processes.Popen.assert_not_called()
+        assert autopilot._read(scenario.directory / "state.json") == asdict(original)
+        assert not scenario.events.read()
+
+        processes.Popen.return_value.pid = os.getpid()
+        autopilot.restart_dead_runs(config)
+        processes.Popen.assert_called_once()
+        assert autopilot.list_runs(config)[0]["restarts"] == 1
+
+
 def test_detached_cli(config: Config) -> None:
     def command(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-m", "orch.cli", "--config", str(config.path),
@@ -187,6 +240,46 @@ def test_detached_cli(config: Config) -> None:
     assert command("status").returncode == 3
     stop = command("stop")
     assert stop.returncode == 0 and "orch server is not running" in stop.stdout
+
+
+def test_restart_scans_use_current_config(scenario: Scenario, capsys: pytest.CaptureFixture[str]) -> None:
+    config = scenario.env.config
+    dead_run(scenario)
+    original = config.path.read_text(encoding="utf-8")
+    change_restart_config(config, 0)
+    instance = server.make_server(load_config(config.path), host="127.0.0.1", port=0, schedule_interval=60)
+
+    def scan() -> None:
+        instance.restart_scan.set()
+        wait_for(lambda: None if instance.restart_scan.is_set() else True)
+
+    try:
+        with (patch.object(autopilot, "launch_background") as launch,
+              patch.object(autopilot, "parse_config", wraps=autopilot.parse_config) as parse):
+            scan()
+            scan()
+            parse.assert_called_once()
+            launch.assert_not_called()
+            change_restart_config(config, 1)
+            scan()
+            launch.assert_called_once()
+            assert launch.call_args.args[0].autopilot.auto_restart == 1
+            change_restart_config(config, 0)
+            scan()
+            launch.assert_called_once()
+            for reason in ("data_dir_changed", "invalid_config"):
+                change_restart_config(config, reason)
+                run, = autopilot.list_runs(config, explain_stops=True)
+                assert run["restart_status"] == reason and "cannot restart" in run["explanation"]["summary"]
+                scan()
+                scan()
+                assert capsys.readouterr().err.count(reason) == 1
+                launch.assert_called_once()
+            config.path.write_text(original, encoding="utf-8")
+            scan()
+            assert launch.call_count == 2
+    finally:
+        instance.server_close()
 
 
 def test_restart_when_stopped(config: Config) -> None:

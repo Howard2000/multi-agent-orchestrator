@@ -1,13 +1,14 @@
 """Run a headless planner through a validated JSON contract."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
 import json
 import math
 from pathlib import Path, PureWindowsPath
 import re
 import threading
+from typing import Literal
 
 import yaml
 
@@ -16,11 +17,11 @@ from orch.config import Config, ConfigError, PLANNER_DISALLOWED_TOOLS, PlannerCo
 from orch.packs import PackError, review_pack
 from orch.plan.model import PlanError, load_plan
 from orch.proc import ProcError, run_streaming
-from orch.quota import FailureKind, claude_failure
+from orch.quota import FailureKind, block_worker, claude_failure
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpecError, parse_task_text
-from orch.workers import Worker, WorkerTurn, get_worker, merge_env
+from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker, merge_env
 from orch.workers.claude_code import ClaudeCodeWorker, result_errors
 from orch.worktree import Worktree, WorktreeError, audit, open_worktree, snapshot
 
@@ -37,19 +38,29 @@ class PlannerUsage:
     partial_cost_usd: float | None = None
 
     def plus(self, other: "PlannerUsage") -> "PlannerUsage":
-        cost = (None if self.cost_usd is None and other.cost_usd is None
-                else (self.cost_usd or 0.0) + (other.cost_usd or 0.0))
+        cost: float | None = None
+        partial: float | None = None
+        if self.cost_usd is not None and other.cost_usd is not None:
+            cost = self.cost_usd + other.cost_usd
+        else:
+            known = [v for v in (self.cost_usd, other.cost_usd, self.partial_cost_usd, other.partial_cost_usd)
+                     if v is not None]
+            if known:
+                partial = sum(known)
         return PlannerUsage(self.tokens_in + other.tokens_in,
                             self.tokens_cached_in + other.tokens_cached_in,
                             self.tokens_out + other.tokens_out, cost,
-                            self.duration_s + other.duration_s, other.session or self.session)
+                            self.duration_s + other.duration_s, other.session or self.session, partial)
+
+
+RetryAllowed = Callable[[PlannerUsage], bool]
 
 
 class PlannerError(Exception):
     """A planner job could not produce a usable result."""
 
     def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
-                 kind: FailureKind = "other", reset_at: datetime | None = None) -> None:
+                 kind: FailureKind | Literal["budget"] = "other", reset_at: datetime | None = None) -> None:
         self.kind = kind
         self.reset_at = reset_at
         super().__init__(message)
@@ -57,7 +68,7 @@ class PlannerError(Exception):
 
 
 class ReviewerQuotaError(PlannerError):
-    """A reviewer has exhausted its quota. Coding jobs remain independent."""
+    """A reviewer must wait for its quota to reset."""
 
     def __init__(self, message: str, usage: PlannerUsage = PlannerUsage(), *,
                  reset_at: datetime | None = None) -> None:
@@ -229,16 +240,19 @@ def _validated_answer(text: str, validate: Callable[[dict], None]) -> dict:
     return answer
 
 
-def _retry_prompt(exc: Exception, attempt: int, out: Path, usage: PlannerUsage) -> str:
+def _retry_prompt(exc: Exception, attempt: int, out: Path, usage: PlannerUsage,
+                  can_retry: RetryAllowed | None) -> str:
     if attempt or not usage.session:
         raise PlannerError(f"{out}: {exc}", usage) from exc
+    if can_retry is not None and not can_retry(usage):
+        raise PlannerError(f"{out}: retry would exceed budget", usage, kind="budget") from exc
     return (f"Your reply was not valid JSON for the required schema: {exc}. "
             "Reply with only the JSON object.")
 
 
 def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd: Path,
          validate: Callable[[dict], None], *, abort: threading.Event | None,
-         on_spawn: Callable[[int], None] | None) -> tuple[dict, PlannerUsage]:
+         on_spawn: Callable[[int], None] | None, can_retry: RetryAllowed | None = None) -> tuple[dict, PlannerUsage]:
     directory = config.server.data_dir / "planner" / project
     usage = PlannerUsage()
     resume = None
@@ -257,6 +271,10 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                 except FileExistsError:
                     continue
             stderr = directory / f"{stem}.stderr.txt"
+            previous = usage
+            if attempt:
+                # A failed second process or unreadable output has no known price.
+                usage = previous.plus(PlannerUsage())
             with log:
                 process = run_streaming(
                     build_args(config.planner, resume), cwd=cwd, stdin_text=prompt,
@@ -271,7 +289,7 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
                 result = {}
                 output_error = str(exc)
             attempt_usage = _usage(result, process.duration_s)
-            usage = usage.plus(attempt_usage)
+            usage = previous.plus(attempt_usage) if attempt else attempt_usage
             if process.aborted:
                 raise PlannerError(f"{out}: planner aborted", usage)
             if process.timed_out:
@@ -290,7 +308,7 @@ def _run(config: Config, project: str, task_id: str, job: str, prompt: str, cwd:
             try:
                 answer = _validated_answer(_string(result, "result"), validate)
             except (ValueError, RecursionError) as exc:
-                prompt = _retry_prompt(exc, attempt, out, usage)
+                prompt = _retry_prompt(exc, attempt, out, usage, can_retry)
                 resume = usage.session
                 continue
             (directory / f"{stem}.answer.json").write_text(
@@ -350,7 +368,10 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
         'Reply with only this JSON object: {"title": str, "tags": [str], "files_hint": [str], '
         '"acceptance": [str], "body": str}. Use repository-relative paths in files_hint. '
         "Write the body in markdown with background, what to change, what not to change, "
-        "and acceptance criteria precise enough that the coding agent needs no follow-up."
+        "and acceptance criteria precise enough that the coding agent needs no follow-up. "
+        "Do not ask the coding agent to run the full test suite or the project's checks. "
+        "The orchestrator runs all checks after every round. You may name individual test files "
+        "that cover the change."
     )
     return "\n\n".join(sections)
 
@@ -358,7 +379,8 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
 def write_spec(config: Config, project: str, task_id: str, *, title: str, milestone: str | None,
                depends_on: list[str], base_branch: str | None, goal: str | None = None,
                cwd: Path | None = None, abort: threading.Event | None = None,
-               on_spawn: Callable[[int], None] | None = None) -> SpecDraft:
+               on_spawn: Callable[[int], None] | None = None,
+               can_retry: RetryAllowed | None = None) -> SpecDraft:
     usage = PlannerUsage()
     try:
         destination = spec_path(config, project, task_id)
@@ -366,7 +388,7 @@ def write_spec(config: Config, project: str, task_id: str, *, title: str, milest
         prompt = build_spec_prompt(config, settings, task_id, title=title, milestone=milestone,
                                    depends_on=depends_on, goal=goal)
         answer, usage = _run(config, project, task_id, "spec", prompt, cwd or settings.repo,
-                             validate_spec, abort=abort, on_spawn=on_spawn)
+                             validate_spec, abort=abort, on_spawn=on_spawn, can_retry=can_retry)
         frontmatter = {"id": task_id, "project": project,
                        "title": answer["title"] if answer["title"].strip() else title,
                        **{key: answer[key] for key in ("tags", "files_hint", "acceptance")}}
@@ -413,14 +435,23 @@ def _turn_error(turn: WorkerTurn, usage: PlannerUsage) -> PlannerError:
 def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Worktree,
                    worker: Worker, profile: Profile, prompt: str, *, timeout_s: int,
                    abort: threading.Event | None,
-                   on_spawn: Callable[[int], None] | None) -> tuple[dict, PlannerUsage]:
+                   on_spawn: Callable[[int], None] | None,
+                   can_retry: RetryAllowed | None = None) -> tuple[dict, PlannerUsage]:
     if isinstance(worker, ClaudeCodeWorker):
         worker.planner = config.planner
     out = _review_directory(record)
     before = snapshot(wt)
     usage = PlannerUsage()
     try:
+        margin = timedelta(seconds=config.limits.quota_margin_s)
         for attempt in range(2):
+            block = check_worker_quota(config, worker, record.id, datetime.now, abort)
+            if abort is not None and abort.is_set():
+                raise PlannerError("reviewer aborted", usage)
+            if block:
+                # planner_call adds the margin once. A pre-turn check costs nothing.
+                raise ReviewerQuotaError(block.message, usage if attempt else PlannerUsage(cost_usd=0),
+                                         reset_at=block.until - margin)
             try:
                 turn = worker.run_turn(
                     profile, prompt, cwd=wt.path, sandbox="read-only", out_dir=out,
@@ -429,21 +460,22 @@ def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Wor
                 )
             except Exception as exc:
                 if attempt:
-                    usage = replace(usage, cost_usd=None, partial_cost_usd=usage.cost_usd)
+                    usage = usage.plus(PlannerUsage())
                 raise PlannerError(f"{out}: {exc}", usage) from exc
-            previous = usage
-            usage = previous.plus(PlannerUsage(
+            attempt_usage = PlannerUsage(
                 max(0, turn.tokens_in - turn.tokens_cached_in), turn.tokens_cached_in,
                 turn.tokens_out, turn.cost_usd, turn.duration_s, turn.session_id,
-            ))
-            if attempt and (previous.cost_usd is None or turn.cost_usd is None):
-                usage = replace(usage, cost_usd=None, partial_cost_usd=usage.cost_usd)
+            )
+            usage = usage.plus(attempt_usage) if attempt else attempt_usage
             if not turn.ok:
+                if turn.quota_window_full and turn.quota_reset_at and turn.quota_message:
+                    block_worker(config.server.data_dir, worker.name, turn.quota_reset_at + margin,
+                                 turn.quota_message, record.id)
                 raise _turn_error(turn, usage)
             try:
                 return _validated_answer(turn.final_message, validate_review), usage
             except (ValueError, RecursionError) as exc:
-                prompt = _retry_prompt(exc, attempt, out, usage)
+                prompt = _retry_prompt(exc, attempt, out, usage, can_retry)
         raise AssertionError("review attempts exhausted")
     finally:
         # A timeout or adapter error cannot make stale validation safe to reuse.
@@ -465,7 +497,8 @@ def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Wor
 
 def review_task(config: Config, store: TaskStore, task_id: str, *,
                 abort: threading.Event | None = None,
-                on_spawn: Callable[[int], None] | None = None) -> PlannerReview:
+                on_spawn: Callable[[int], None] | None = None,
+                can_retry: RetryAllowed | None = None) -> PlannerReview:
     try:
         _check_task_id(task_id)
         record = store.load(task_id)
@@ -510,10 +543,11 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         pack = review_pack(config, record, wt)
         if role is None:
             answer, usage = _run(config, project.name, task_id, "review", pack.text, wt.path,
-                                 validate_review, abort=abort, on_spawn=on_spawn)
+                                 validate_review, abort=abort, on_spawn=on_spawn, can_retry=can_retry)
         else:
             answer, usage = _worker_review(config, store, record, wt, worker, profile, pack.text,
-                                           timeout_s=role.timeout_min * 60, abort=abort, on_spawn=on_spawn)
+                                           timeout_s=role.timeout_min * 60, abort=abort, on_spawn=on_spawn,
+                                           can_retry=can_retry)
     except PlannerError as exc:
         log(False, exc.usage, error=str(exc))
         raise

@@ -430,6 +430,9 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
             await pilot.press("2")
             await section(app, pilot, "Tests")
             await switch(app, pilot, click(app, pilot, "#entry-add"))
+            timeout_pass = app.screen.query_one("#field-timeout-is-pass", Switch)
+            assert not timeout_pass.value
+            timeout_pass.value = True
             app.screen.query_one("#field-name", Input).value = "unit"
             app.screen.query_one("#field-cmd", TextArea).text = "cmd1\ncmd2"
             # The long row dialog scrolls to reveal its Apply action.
@@ -438,6 +441,9 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
             await until(lambda: rows(app) == 2)
             app.query_one("#settings-table", DataTable).move_cursor(row=1)
             await switch(app, pilot, click(app, pilot, "#entry-edit"))
+            timeout_pass = app.screen.query_one("#field-timeout-is-pass", Switch)
+            assert timeout_pass.value
+            timeout_pass.value = False
             app.screen.query_one("#field-pass-if-log-forbid", TextArea).text = "Failure"
             app.screen.query_one("#confirm").focus()
             await switch(app, pilot, pilot.press("enter"))
@@ -446,12 +452,13 @@ def test_collection_forms_and_disk_conflict(path: Path) -> None:
             config = load_config(path)
             assert config.routing.rules[0].tags == ["core", "fix"]
             test = config.project("sample").tests[1]
+            assert not test.timeout_is_pass
             assert (test.name, test.cmd, test.pass_if.log_forbid) == ("unit", "cmd1\ncmd2", ["Failure"])
 
             await section(app, pilot, "Repository")
+            assert app.query_one("#field-delete-branch-after-merge", Switch).value
             assert app.query_one("#field-branch-name", Input).value == "orch/{id}"
             assert app.query_one("#field-merge-method", Select).value == "merge-commit"
-            assert not app.query_one("#field-delete-branch-after-merge", Switch).value
             app.query_one("#field-base-branch", Input).value = "unsaved"
             await pilot.pause()
             await switch(app, pilot, pilot.press("ctrl+s"))

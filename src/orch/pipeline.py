@@ -15,16 +15,18 @@ import psutil
 
 from orch import open_issues, prepare, verified
 from orch.audit_rules import kill_by_name
-from orch.workers import Worker, WorkerTurn, get_worker
+from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
 from orch.doctor import load_capabilities, run_sandbox_preflight, sandbox_repair_hint
+from orch.events import TurnUsage
 from orch.locks import FileLock, test_lock_path
 from orch.proc import command_digest, process_created
 from orch.prompts import dependency_rule, fix_prompt, initial_prompt, review_prompt
-from orch.quota import block_worker, clear_worker, worker_block
+from orch.quota import block_worker, clear_worker
 from orch.runner import (
     CheckResult, check_groups, check_status, expand, format_issues, log_tail, run_check, run_with_retry, split_command,
 )
+from orch.scheduler import SchedulerLock
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError, parse_task
@@ -83,8 +85,9 @@ def _acceptance_checks(spec: TaskSpec) -> Iterator[str]:
 
 def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
                profile: str | None = None, *, foreground: bool = False,
-               base_branch: str | None = None) -> TaskRecord:
-    """Create and queue a task without running a worker."""
+               base_branch: str | None = None, ignore_deps: bool = False,
+               submitted_by: str | None = None) -> TaskRecord:
+    """Create and queue a task under the caller's scheduler lock."""
     spec = spec_path if isinstance(spec_path, TaskSpec) else parse_task(spec_path)
     project = config.project(spec.project)
     configured = [check.name for check in project.check_list()]
@@ -101,18 +104,24 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
     if not foreground:
         verify_base_branch(project.repo, base)
         verify_branch_name(project.repo, branch, "branch_name")
-    record = store.create(spec, selected.name)
-    issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
-    if issues:
-        record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
-    record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
-                  driver_recoveries=0, children=[],
-                  token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
-    if foreground:
-        record.update(pid=os.getpid(), pid_created=process_created(os.getpid()),
-                      foreground_command=command_digest(psutil.Process().cmdline()))
-    record.transition(State.QUEUED)
-    return record
+
+    def initialize(record: TaskRecord) -> None:
+        issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
+        if issues:
+            record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
+        record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
+                      driver_recoveries=0, children=[],
+                      token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
+        if ignore_deps:
+            record.update(ignore_deps=True)
+        if foreground:
+            record.update(pid=os.getpid(), pid_created=process_created(os.getpid()),
+                          foreground_command=command_digest(psutil.Process().cmdline()))
+        record.transition(State.QUEUED)
+        if submitted_by is not None:
+            record.events.append("human", action="submit", by=submitted_by, base_branch=base)
+
+    return store.publish(spec, selected.name, initialize)
 
 
 def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **state_fields: object) -> None:
@@ -128,6 +137,8 @@ def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **sta
 def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
                 profile: str | None = None) -> TaskRecord:
     """Queue a failed task for verification or a fresh session in its preserved checkout."""
+    if record.meta.get("integrating") is not None:
+        raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state != State.FAILED:
         raise StoreError(f"{record.id}: cannot reopen state {record.state.value}; expected failed")
     worktree = record.meta.get("worktree")
@@ -176,7 +187,11 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
 def run_task(config: Config, spec_path: Path, store: TaskStore,
              opts: RunOptions | None = None) -> TaskRecord:
     opts = opts or RunOptions()
-    return drive_task(config, start_task(config, spec_path, store, opts.profile, foreground=True), opts)
+    with SchedulerLock(config.server.data_dir) as lock:
+        if not lock.acquired:
+            raise StoreError(f"{lock.path}: queue is busy")
+        record = start_task(config, spec_path, store, opts.profile, foreground=True)
+    return drive_task(config, record, opts)
 
 
 def _check_feedback(result: CheckResult) -> str:
@@ -222,6 +237,7 @@ class _TaskDriver:
         self.spec: TaskSpec
         self.project: Project
         self.checks: list[CheckSpec]
+        self.verification: tuple[Path, str, str, list[CheckSpec], str] | None = None
         self.flaky = False
         self.exclusive: bool
         self.profile: Profile
@@ -297,8 +313,9 @@ class _TaskDriver:
         waiting = False
         try:
             while not self._cancelled():
-                now = datetime.now().astimezone()
-                block = worker_block(self.config.server.data_dir, worker_name, now)
+                block = check_worker_quota(self.config, self.worker, self.record.id, datetime.now, self.abort)
+                if self._cancelled():
+                    return False
                 if block is None:
                     if waiting:
                         self.record.events.append(
@@ -306,7 +323,9 @@ class _TaskDriver:
                             waited_s=time.monotonic() - wait_started,
                         )
                     return True
-                delay = (block.until - now).total_seconds()
+                delay = (block.until - datetime.now().astimezone()).total_seconds()
+                if delay <= 0:
+                    continue
                 waited_so_far = time.monotonic() - wait_started if waiting else 0.0
                 if self.quota_waited + waited_so_far + delay > self.config.limits.quota_max_wait_h * 3600:
                     self.record.events.append(
@@ -361,7 +380,7 @@ class _TaskDriver:
             - turn.tokens_cached_in + turn.tokens_out,
         )
         self.record.events.append(
-            "agent_turn", round=self.round, session=self.record.meta["session"],
+            "agent_turn", round=self.round, session=self.record.meta["session"], usage="turn",
             profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
@@ -549,9 +568,16 @@ class _TaskDriver:
             with self._track_child(check.name) as on_spawn:
                 return run_check(check, worktree, path, abort=self.abort, on_spawn=on_spawn)
 
-        result = run_with_retry(check, log, attempt, stopped=lambda: (
-            self.abort.is_set() or self.abort_file.exists() or self._task_time_remaining() <= 0
-        ))
+        try:
+            result = run_with_retry(check, log, attempt, stopped=lambda: (
+                self.abort.is_set() or self.abort_file.exists() or self._task_time_remaining() <= 0
+            ))
+        except Exception:
+            if self.verification:
+                verified.invalidate(*self.verification)
+            raise
+        if (not result.ok or result.flaky) and self.verification:
+            verified.invalidate(*self.verification)
         self.record.events.append("check", round=self.round, **result.event_fields())
         if result.aborted:
             self.abort.set()
@@ -587,8 +613,12 @@ class _TaskDriver:
             return False
         return True
 
-    def _validate_checks(self, worktree: Path) -> CheckResult | None:
+    def _validate_checks(self, wt: Worktree) -> CheckResult | None:
         self._transition(State.CHECKING)
+        tree = commit_tree(wt, exclude=self.validation_outputs, exclude_globs=self.project.artifact_paths)
+        self.verification = (self.config.server.data_dir, self.project.name, tree, self.checks,
+                             prepare.digest(self.project.prepare, wt.path))
+        verified.invalidate(*self.verification)
         self.flaky = False
         index = 0
         for group in check_groups(self.checks):
@@ -599,7 +629,7 @@ class _TaskDriver:
                     if self._cancelled() or self._expired():
                         return None
                     index += 1
-                    result = self._run_check(check, index, worktree)
+                    result = self._run_check(check, index, wt.path)
                     self.flaky |= result.flaky
                     if self._cancelled() or self._expired():
                         return None
@@ -607,14 +637,21 @@ class _TaskDriver:
                         return result
         return None
 
-    def _record_verification(self, wt: Worktree, checked: Snapshot) -> None:
+    def _record_verification(self, checked: Snapshot) -> None:
+        # A requested check can change inputs used by a subsequent required check.
+        if not self.verification:
+            return
+        requested = False
+        for check in self.checks:
+            if check.run == "requested":
+                requested = True
+            elif requested:
+                return
         if self.validation_outputs or any(glob_match(path, pattern) for path in checked.files
                                           for pattern in self.project.artifact_paths):
             return
         try:
-            tree = commit_tree(wt, exclude=set(), exclude_globs=self.project.artifact_paths)
-            digest = prepare.digest(self.project.prepare, wt.path)
-            verified.write(self.config.server.data_dir, self.project.name, tree, self.checks, digest,
+            verified.write(*self.verification,
                            task=self.record.id, round=self.round, source="task")
         except Exception as exc:
             logging.warning("Could not record verification for %s: %s", self.record.id, exc)
@@ -638,7 +675,7 @@ class _TaskDriver:
 
         validation_before = snapshot(wt)
         try:
-            failure = self._validate_checks(wt.path)
+            failure = self._validate_checks(wt)
         finally:
             validation_after = snapshot(wt)
             missing = object()
@@ -653,7 +690,7 @@ class _TaskDriver:
             return True, "", ""
         if failure is None:
             if not self.flaky and validation_before == validation_after:
-                self._record_verification(wt, validation_after)
+                self._record_verification(validation_after)
             self._review_ready()
             return True, "", ""
         return False, failure.name, _check_feedback(failure)
@@ -841,7 +878,10 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
     if states and states[-1].get("reason"):
         lines.append(f"- Reason: {states[-1]['reason']}")
     rounds: dict[int, list[dict]] = {}
+    usage = TurnUsage()
     for event in events:
+        if event.get("type") == "agent_turn":
+            event = usage.normalize(event)
         if event.get("round", 0) > 0:
             rounds.setdefault(event["round"], []).append(event)
         elif event["type"] == "check" and event.get("source") == "integration":

@@ -237,6 +237,22 @@ def test_overview_review_and_skipped_phases(config: Config) -> None:
         assert "\n" not in overview_phases(config, task, detail)[0].plain
 
 
+@pytest.mark.parametrize(("acceptance", "mark"), [
+    ([], "–"), (["check: lint"], "○"), ([{"check": "lint"}], "○"),
+])
+def test_overview_requested_checks(config: Config, acceptance: list, mark: str) -> None:
+    config.project("demo").checks = [CheckSpec("lint", "lint", run="requested")]
+    backend = data.LocalBackend(config)
+    task_spec = parse_task(spec(config, "T-4", "Validation"))
+    task_spec.source = None
+    task_spec.acceptance = acceptance
+    record = backend.store.create(task_spec, "deep")
+    record.update(state="coding", round=1)
+    task, = backend.list_tasks()
+    bright, dim = overview_phases(config, task, backend.task_detail(record.id))
+    assert f"check {mark}" in bright.plain and bright.plain == dim.plain
+
+
 def test_overview_session_path(config: Config) -> None:
     task = {"id": "T-1", "state": "coding"}
     path = r"C:\Users\me\.codex\sessions\2026\12\15\rollout-2026-12-15T10-02-11-0199a3c4-session.jsonl"
@@ -288,6 +304,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     record.update(round=2, tokens_billable=100, budget_base=70)
     record.events.append("check", name="build", round=1, ok=False)
     record.events.append("check", name="build", round=2, ok=True)
+    record.events.append("check", round=2, name="build", ok=False, source="integration")
     record.events.append("check", round=2, name="suite", exit=1)
     record.events.append("check", round=2, name="unit", ok=True, flaky=True)
     record.events.append("audit", round=2, violations=[], changed=["app.py"])
@@ -298,7 +315,7 @@ def test_overview_from_persisted_events(config: Config) -> None:
     assert "main (project default)" in summary
     record.update(base_branch="topic/recorded")
     assert "→ topic/recorded\n" in overview(config, task, backend.task_detail("T-4"), [task])
-    for field in ("100 total · 30 /", "Checks   build passed, suite failed, unit passed (flaky)",
+    for field in ("100 total · 30 /", "Checks   build passed, build failed (integration), suite failed, unit passed (flaky)",
                   "failure · retry", "app.py",
                   "T-1 (merged)", "1 · last verdict pass", "model / high"):
         assert field in summary
@@ -347,8 +364,9 @@ def test_live_backend_and_http_boundary(config: Config, monkeypatch: pytest.Monk
                 assert denied.value.status in (404, 405)
             approve = Mock()
             monkeypatch.setattr(ops, "approve", approve)
-            backend.approve("T-1", merge=True)
-            approve.assert_called_once_with(config, backend.store, "T-1", by="tui", merge=True)
+            backend.approve("T-1", merge=True, permits=["audit:1:demo"])
+            approve.assert_called_once_with(config, backend.store, "T-1", by="tui", merge=True,
+                                            permits=["audit:1:demo"])
         finally:
             remove_state(config.server.data_dir)
             httpd.shutdown()
@@ -387,7 +405,8 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
         record.update(state=state)
     preview = ops.ApprovalPreview("T-2", "Second task", "demo", "orch/T-2", "main", "one.py",
                                   1, 0, "pass", 10, merge_method="rebase", current_branch="other",
-                                  not_ready_reason="D:/repo is on branch other")
+                                  not_ready_reason="D:/repo is on branch other",
+                                  findings=[ops.Finding("path:demo", "Forbidden change [demo]")])
     monkeypatch.setattr(ops, "approval_preview", Mock(return_value=preview))
     approve = Mock(return_value=ops.Approved("T-2", "abc", "approved.patch", False, None, False, []))
     monkeypatch.setattr(ops, "approve", approve)
@@ -424,6 +443,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             await pilot.press("a")
             await pilot.pause()
             button = app.screen.query_one("#approve", Button)
+            assert "Forbidden change [demo]" in str(app.screen.query_one("#findings", Static).content)
             assert button.disabled
             merge = app.screen.query_one("#merge", Checkbox)
             assert not merge.value and str(button.label) == "Approve (no merge)"
@@ -440,7 +460,7 @@ def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
             assert not button.disabled
             await pilot.click("#approve")
             await pilot.pause()
-            approve.assert_called_once_with(config, app.store, "T-2", merge=False, by="tui")
+            approve.assert_called_once_with(config, app.store, "T-2", merge=False, by="tui", permits=["path:demo"])
             await pilot.press("o")
             assert app.view.sort == "id" and [r["id"] for r in app.visible_tasks] == ["D-1", "F-3", "T-2"]
             await pilot.press("up")
@@ -1251,10 +1271,21 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     path = directory / "state.json"
     path.write_text(json.dumps(run), encoding="utf-8")
     EventLog(directory / "events.jsonl", "M1").append("autopilot", step="stopped", reason=run["stop_reason"])
-    accept = Mock(return_value={"merge_commit": "abcd", "merge_dir": str(settings.repo)})
+    accept = Mock(return_value={"merge_commit": "abcd", "merge_dir": str(settings.repo),
+                                "deleted_branches": ["orch/T1"], "warnings": ["kept dev/m1"]})
     monkeypatch.setattr(integration, "accept", accept)
     launch = Mock(return_value=(directory, Mock(pid=7)))
     monkeypatch.setattr(autopilot, "launch_background", launch)
+
+    def save_config(limit: int, data_dir: str = "data") -> None:
+        config.path.write_text(json.dumps({
+            "version": 1, "server": {"data_dir": data_dir}, "codex": {"wrapper": "codex"},
+            "profiles": {"quick": {"model": "model", "effort": "high"}},
+            "autopilot": {"max_tasks": limit},
+            "projects": {name: {"repo": str(p.repo), "base_branch": "main", "worktree_root": str(p.worktree_root)}
+                         for name, p in config.projects.items()},
+        }), encoding="utf-8")
+
     writes = []
     request = data.ServerBackend._request
 
@@ -1284,9 +1315,23 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
                                              "▓▓▓▓░░░░░░", "budget:worker_token_budget", "planned"))
             bar = app.query_one("#actions", Static)
             assert "r Resume" in str(bar.content) and "a Accept" in str(bar.content) and "Stop" not in str(bar.content)
+            config.path.write_text("version: [", encoding="utf-8")
+            await pilot.press("r", "a")
+            await pilot.pause()
+            assert "orch.yaml" in str(app.query_one("#status", Static).content)
+            assert app.screen is app.main_screen and app.config is config
+            save_config(1, "different-data")
+            await pilot.press("r", "a")
+            await pilot.pause()
+            assert "server.data_dir" in str(app.query_one("#status", Static).content)
+            assert app.screen is app.main_screen and app.config is config
+            assert not launch.called and not preview.called and not accept.called
+
+            save_config(2)
             await pilot.press("a")
             await until(lambda: app.screen is not app.main_screen)
             preview.assert_called_once()
+            assert preview.call_args.args[0].autopilot.max_tasks == 2
             assert preview.call_args.args[2:] == ("demo", entry.branch)
             preview_text = " ".join(str(widget.content) for widget in app.screen.query(Static))
             assert "Parked: A (audit_violation)" in preview_text and "Parked: B (dependency_change)" in preview_text
@@ -1304,11 +1349,26 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             check.value = True
             await pilot.pause()
             assert not button.disabled
+            save_config(3)
             await pilot.click("#confirm")
             await pilot.pause()
             await until(lambda: accept.called and not app.writing)
-            accept.assert_called_once_with(config, app.store, "demo", entry.branch, by="tui", partial=True)
-            assert "abcd" in str(app.query_one("#status", Static).content) and not writes
+            accept.assert_called_once_with(app.config, app.store, "demo", entry.branch, by="tui", partial=True)
+            assert app.config.autopilot.max_tasks == 3 and app.backend.config is app.config
+            message = str(app.query_one("#status", Static).content)
+            assert all(text in message for text in ("abcd", "orch/T1", "kept dev/m1")) and not writes
+
+            save_config(4)
+            table.focus()
+            await pilot.press("r")
+            app.screen.query_one(Input).value = "M1"
+            await pilot.pause()
+            await pilot.click("#confirm")
+            await until(lambda: launch.called and not app.writing)
+            launch.assert_called_once_with(app.config, "demo", "M1", resume=True)
+            assert app.config.autopilot.max_tasks == 4
+            launch.reset_mock()
+            save_config(5)
 
             table.focus()
             await pilot.press("down")
@@ -1319,7 +1379,9 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             await pilot.pause()
             await pilot.click("#confirm")
             await pilot.pause()
-            launch.assert_called_once_with(config, "demo", "M2", resume=False)
+            await until(lambda: launch.called and not app.writing)
+            launch.assert_called_once_with(app.config, "demo", "M2", resume=False)
+            assert app.config.autopilot.max_tasks == 5 and app.backend.config is app.config
 
             run.update(status="running", pid=os.getpid(), pid_created=autopilot.process_created(os.getpid()))
             path.write_text(json.dumps(run), encoding="utf-8")
@@ -1352,7 +1414,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             monkeypatch.setattr(autopilot, "stop", stop)
             await pilot.press("s")
             await pilot.pause()
-            stop.assert_called_once_with(config, "demo", milestone="M1")
+            stop.assert_called_once_with(app.config, "demo", milestone="M1")
             assert not writes
 
             await pilot.press("3")
@@ -1379,7 +1441,8 @@ def test_acceptance_task_notes(config: Config) -> None:
     view = dict(run, base_branch="main", state="active", commits=[], truncated=False, diffstat="",
                 files_changed=0, ready=True, blocking=[], incomplete=[],
                 tasks=[dict(task=record.id, title="First task", last_review_verdict="pass", review_rounds=1,
-                            verified=True, tokens_billable=10, commit="abc", merge_commit="def")])
+                            verified=False, method="manual", by="planner", tokens_billable=10,
+                            commit="abc", merge_commit="def")], warning="Warning: unchecked tip")
 
     async def exercise() -> None:
         app = OrchApp(config, store)
@@ -1388,6 +1451,8 @@ def test_acceptance_task_notes(config: Config) -> None:
             assert not list(app.screen.query("#partial"))
             table = app.screen.query_one("#accepted-tasks", DataTable)
             assert table.row_count == 1
+            assert [str(cell) for cell in table.get_row(record.id)[-2:]] == ["manual", "planner"]
+            assert any("unchecked tip" in str(w.content) for w in app.screen.query(Static))
             table.focus()
             await pilot.press("enter")
             assert isinstance(app.screen, NotesDialog)

@@ -108,6 +108,26 @@ def test_stats_cli_empty_and_invalid_filters(pipeline_env: PipelineEnv, capsys: 
     assert "--since: expected a date in YYYY-MM-DD format" in capsys.readouterr().err
 
 
+def test_review_pass_and_approval_findings(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                          capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.run()
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    assert invoke(env, "review", record.id, "--pass") == 0
+    assert "permits no violations" in capsys.readouterr().out
+    assert not record.events.read({"review"})[-1].get("permits")
+    monkeypatch.setattr(cli.sys, "stdin", StringIO())
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    def confirm(prompt: str) -> str:
+        assert "Forbidden paths changed: protected.txt" in capsys.readouterr().out
+        return record.id
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert invoke(env, "approve", record.id) == 0
+    assert "protected.txt" in record.events.read({"human"})[-1]["permits"][0]
+
+
 def test_review_cli_records_categories(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                        capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
@@ -338,20 +358,52 @@ def test_quota_listing_clear_and_status(pipeline_env: PipelineEnv, capsys: pytes
     record = env.store.create(parse_task(env.spec), "quick")
     record.transition(State.QUEUED)
     assert invoke(env, "quota") == 0
-    assert capsys.readouterr().out == "No worker quota blocks.\n"
+    output = capsys.readouterr().out
+    assert "No worker quota blocks." in output and "codex\tfalse\tunknown" in output
 
     until = datetime.now().astimezone() + timedelta(hours=1)
     block_worker(env.config.server.data_dir, "codex", until, "Rate limit reached", "T0")
     assert invoke(env, "quota") == 0
-    assert capsys.readouterr().out.splitlines() == [
+    assert capsys.readouterr().out.splitlines()[:2] == [
         "WORKER\tUNTIL\tTASK\tMESSAGE", f"codex\t{until.isoformat()}\tT0\tRate limit reached",
     ]
+    assert invoke(env, "quota", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["blocks"][0]["until"] == until.isoformat()
+    assert data["workers"]["codex"] == {"use_credits": False, "remaining_quota": None}
     assert invoke(env, "status") == 0
     assert capsys.readouterr().out.splitlines()[-1].endswith("\tQUOTA")
     assert invoke(env, "quota", "--clear", "codex") == 0
-    assert capsys.readouterr().out == "Cleared quota block for codex.\n"
+    cleared = capsys.readouterr().out
+    assert "Cleared quota block for codex." in cleared and "pause again" in cleared and "use_credits" in cleared
     assert invoke(env, "status") == 0
     assert capsys.readouterr().out.splitlines()[-1].endswith("\tWAITING")
+
+
+def test_quota_readable_and_unused_workers(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    path = env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["workers"] = {"toy": {"type": "antigravity"}}
+    raw["codex"].update(use_credits=True, env={"FAKE_CODEX_RATE_LIMITS": json.dumps({
+        "primary": {"usedPercent": 45, "windowDurationMins": 180, "resetsAt": 1800000000},
+        "secondary": {"usedPercent": 72, "windowDurationMins": 10080, "resetsAt": 1800500000},
+        "credits": {"hasCredits": True, "unlimited": False, "balance": "4.75"},
+    })})
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert invoke(env, "quota") == 0
+    text = capsys.readouterr().out
+    reset = datetime.fromtimestamp(1800500000).astimezone().isoformat()
+    for term in ("toy\tfalse\tunknown", "codex\ttrue", "45%", "72%", "4.75", reset):
+        assert term in text
+    assert invoke(env, "quota", "--json") == 0
+    output = capsys.readouterr().out
+    assert "demo-private-detail" not in output
+    workers = json.loads(output)["workers"]
+    assert workers["toy"]["remaining_quota"] is None
+    assert workers["codex"]["use_credits"] is True
+    quota = workers["codex"]["remaining_quota"]
+    assert quota["windows"][1]["resets_at"] == reset and quota["credits"]["balance"] == "4.75"
 
 
 def test_run_status_report_diff_abort(pipeline_env: PipelineEnv,
@@ -467,7 +519,7 @@ def test_known_errors(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[s
     assert "missing.md" in capsys.readouterr().err
     assert invoke(env, "status", "missing-id") == 2
     assert "missing-id" in capsys.readouterr().err
-    env.store.create(parse_task(env.spec), "quick")
+    env.store.create(parse_task(env.spec), "quick").transition(State.QUEUED)
     assert invoke(env, "diff", "T1") == 2
     assert "no worktree" in capsys.readouterr().err
     assert invoke(env, "run", str(env.spec)) == 2
@@ -610,6 +662,17 @@ def test_autopilot_bad_worker_path(autopilot_env: PipelineEnv, capsys: pytest.Ca
     assert not autopilot.list_runs(env.config) and not integration.list_branches(env.config)
 
 
+def test_autopilot_quota_notice(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    env = autopilot_env
+    make_plan(env)
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
+    assert "Codex credits may be spent" in capsys.readouterr().err
+    monkeypatch.setenv("FAKE_CODEX_RATE_LIMITS", '{"primary":{"usedPercent":50,"resetsAt":1800000000}}')
+    assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
+    assert "codex remaining quota is readable" in capsys.readouterr().err
+
+
 def test_autopilot_cli(autopilot_env: PipelineEnv,
                        capsys: pytest.CaptureFixture[str]) -> None:
     env = autopilot_env
@@ -744,17 +807,37 @@ def test_show_reused_verification(pipeline_env: PipelineEnv, capsys: pytest.Capt
     assert invoke(env, *args) == 0
     output = capsys.readouterr().out
     assert "True (reused from A, round 2)" in output and "Ready: yes" in output
-    assert "Warning: the latest merge reused verification" in output
+    assert "Warning: the current tip of dev/m1" in output
     second = env.store.create(replace(parse_task(env.spec), id="T2"), "quick")
     second.update(state="merged")
     with integration._registry(env.config, project) as (path, branches):
         branches[entry.branch].merges.append(dict(
             task=second.id, commit=commit, merge_commit=commit, verified=True, ts=entry.created,
             reused_from=None))
+        branches[entry.branch].checked = dict(commit=commit, key=integration._key(project, target, commit),
+                                              ts=entry.created)
         integration._save(path, branches)
     assert invoke(env, *args) == 0
     output = capsys.readouterr().out
     assert "True (reused from A, round 2)" in output and "Warning:" not in output
+
+
+def test_accept_warns_on_branch_cleanup_failure(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
+
+    def fail_delete(args: list[str], cwd: Path, *, check: bool = True) -> str:
+        if args[0] == "update-ref" and "-d" in args:
+            raise integration.WorktreeError(f"{entry.branch}: deletion failed")
+        return git(args, cwd, check=check)
+
+    monkeypatch.setattr(integration, "git", fail_delete)
+    assert invoke(env, "autopilot", "accept", "demo", "--goal", "M1", "--yes") == 0
+    output = capsys.readouterr()
+    assert "Merged " in output.out and f"Warning: {entry.branch}: deletion failed" in output.err
+    assert git(["branch", "--list", entry.branch], env.config.project("demo").repo)
 
 
 def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
@@ -780,7 +863,11 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     assert invoke(env, "autopilot", "accept", *args, "--yes") == 0
     output = capsys.readouterr().out
     assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
+    assert f"Deleted branch {entry.branch}" in output and not git(["branch", "--list", entry.branch], repo)
     assert integration.get(env.config, "demo", entry.branch).accepted["by"] == "cli"
+    assert invoke(env, "autopilot", "show", *args, "--json") == 0
+    accepted = json.loads(capsys.readouterr().out)
+    assert accepted["accepted"]["by"] == "cli" and accepted["commits"] == view["commits"]
 
 
 @pytest.mark.parametrize("job", ["spec", "review"])
@@ -796,3 +883,17 @@ def test_planner_cli_prints_kind_and_reset(planner_env: PipelineEnv, job: str,
     error = capsys.readouterr().err
     assert "kind=quota" in error and "reset_at=2099-01-01T00:00:00+00:00" in error
     assert len(history(env)) == 1
+
+
+def test_show_manual_merge(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    target = Path(entry.worktree)
+    git(["commit", "--allow-empty", "-m", "release"], target)
+    commit = git(["rev-parse", "HEAD"], target).strip()
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged", base_branch=entry.branch, commit=commit, merge_commit=commit, merged_via="manual")
+    record.events.append("merge", by="planner", method="manual")
+    assert invoke(env, "autopilot", "show", "demo", "--goal", "M1") == 0
+    output = capsys.readouterr().out
+    assert "False" in output and "manual\tplanner" in output and "Warning:" in output

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from orch.config import (
     AntigravityConfig, CheckSpec, ClaudeCodeConfig, PlannerConfig, Profile, ReviewerConfig, load_config,
 )
 from orch.proc import ProcResult, run_streaming
-from orch.quota import claude_failure
+from orch.quota import claude_failure, worker_block
 from orch.states import State
 from orch.taskspec import parse_task
 from orch.workers import codex
@@ -233,6 +234,8 @@ def test_spec_prompt_frontmatter_and_logs(planner_env: PipelineEnv) -> None:
     for snippet in ("Plan title", "Milestone title", "T1", "Deliver Unicode: café", "Keep the API stable.",
                     "Keep tasks focused.", "latest-example", "second-example", '"files_hint"', "x" * 6000):
         assert snippet in prompt
+    assert "Do not ask the coding agent to run the full test suite or the project's checks." in prompt
+    assert "You may name individual test files that cover the change." in prompt
     assert prompt.index("latest-example") < prompt.index("second-example")
     assert "oldest-example" not in prompt and "past the example limit" not in prompt
 
@@ -254,6 +257,47 @@ def test_spec_prompt_frontmatter_and_logs(planner_env: PipelineEnv) -> None:
     set_mode(env, "empty-title")
     assert "title: Plan title" in draft(env).text
     assert (logs / "T2.spec.2.out.json").is_file()
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["planner", "worker"])
+def test_invalid_answer_retry_veto(planner_env: PipelineEnv, worker: bool) -> None:
+    env = planner_env
+    seen: list[planner.PlannerUsage] = []
+
+    def deny(usage: planner.PlannerUsage) -> bool:
+        seen.append(usage)
+        return False
+
+    with pytest.raises(planner.PlannerError) as error:
+        if worker:
+            record = env.run()
+            env.config.roles.reviewer = ReviewerConfig("deep")
+            env.config.codex.env["FAKE_CODEX_MODE"] = "review-retry"
+            planner.review_task(env.config, env.store, record.id, can_retry=deny)
+        else:
+            set_mode(env, "retry")
+            draft(env, can_retry=deny)
+    assert error.value.kind == "budget" and seen == [error.value.usage]
+    assert seen[0].session and seen[0].tokens_in > 0
+    if worker:
+        assert len(env.history()) == 2  # Coding and a single review.
+    else:
+        assert len(history(env)) == 1
+
+
+@pytest.mark.parametrize("first,second,partial", [(None, 0.25, 0.25), (0.5, None, 0.5), (None, None, None)])
+def test_retry_unknown_cost(planner_env: PipelineEnv, first: float | None,
+                            second: float | None, partial: float | None) -> None:
+    set_mode(planner_env, "retry")
+    original = planner._usage
+    prices = iter([first, second])
+
+    def usage(result: dict, duration: float) -> planner.PlannerUsage:
+        return original(dict(result, total_cost_usd=next(prices)), duration)
+
+    with patch.object(planner, "_usage", usage):
+        total = draft(planner_env).usage
+    assert total.tokens_in == 216 and total.cost_usd is None and total.partial_cost_usd == partial
 
 
 def test_retries_once_on_same_session(planner_env: PipelineEnv) -> None:
@@ -415,12 +459,18 @@ def test_codex_review_retry(pipeline_env: PipelineEnv, mode: str) -> None:
     assert (run / "r2.final.md").is_file()
     started = json.loads((run / "r1.codex.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert started["thread_id"] == usage.session
+    total = json.loads((run / "r2.codex.jsonl").read_text(encoding="utf-8").splitlines()[-1])["usage"]
+    assert usage.tokens_in + usage.tokens_cached_in == total["input_tokens"]
+    assert usage.tokens_cached_in == total["cached_input_tokens"]
+    assert usage.tokens_out == total["output_tokens"]
     event, = record.events.read({"planner"})
     assert event["tokens_in"] == 180 and event["ok"] is (mode == "review-retry")
 
 
 def short_review_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     def run_with_short_timeout(*args: Any, **kwargs: Any) -> ProcResult:
+        if args[0][1] == "app-server":
+            return run_streaming(*args, **kwargs)
         assert kwargs["timeout_s"] == 3 * 60
         kwargs["timeout_s"] = 2
         return run_streaming(*args, **kwargs)
@@ -497,6 +547,22 @@ def test_failed_reviewer_turn(pipeline_env: PipelineEnv, monkeypatch: pytest.Mon
     assert not event["ok"] and message in event["error"] and event["worker"] == "codex"
     if mode == "unavailable":
         assert event["tokens_in"] == error.value.usage.tokens_in == 4
+
+
+def test_reviewer_checks_quota_before_turn(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    record = env.run()
+    env.config.roles.reviewer = ReviewerConfig("deep")
+    reset = datetime.now().astimezone().replace(microsecond=0) + timedelta(minutes=9)
+    env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps({
+        "primary": {"usedPercent": 100, "resetsAt": int(reset.timestamp())},
+    })
+    with pytest.raises(planner.ReviewerQuotaError, match="primary") as error:
+        planner.review_task(env.config, env.store, record.id)
+    assert error.value.reset_at == reset and error.value.usage.cost_usd == 0
+    block = worker_block(env.config.server.data_dir, "codex", datetime.now().astimezone())
+    assert block and block.until == reset + timedelta(seconds=env.config.limits.quota_margin_s)
+    assert len(env.history()) == 1 and env.store.load(record.id).state == State.AWAITING_REVIEW
 
 
 def test_changed_review_waits_for_busy_queue(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:

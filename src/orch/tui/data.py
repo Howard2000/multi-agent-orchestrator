@@ -15,6 +15,7 @@ from urllib.parse import quote, urlencode
 
 from orch import autopilot, launch, ops
 from orch.config import Config
+from orch.pipeline import _acceptance_checks
 from orch.server_state import ServerState, read_state
 from orch.store import TaskStore
 from orch.taskspec import TaskSpecError, parse_task
@@ -75,7 +76,9 @@ class LocalBackend:
         if include_events:
             detail["events"] = self.task_events(task_id, types=EVENT_TYPES)["events"]
             detail["sessions"] = self.task_sessions(task_id)
-        detail["depends_on"] = self.store.load(task_id).spec().depends_on
+        spec = self.store.load(task_id).spec()
+        detail["depends_on"] = spec.depends_on
+        detail["requested_checks"] = list(_acceptance_checks(spec))
         return detail
 
     def task_events(self, task_id: str, after: int = 0, types: set[str] | None = None) -> Row:
@@ -133,8 +136,8 @@ class LocalBackend:
     def approval_preview(self, task_id: str) -> ops.ApprovalPreview:
         return ops.approval_preview(self.config, self.store, task_id)
 
-    def approve(self, task_id: str, *, merge: bool = False) -> ops.Approved:
-        return ops.approve(self.config, self.store, task_id, merge=merge, by="tui")
+    def approve(self, task_id: str, *, merge: bool = False, permits: list[str] | None = None) -> ops.Approved:
+        return ops.approve(self.config, self.store, task_id, merge=merge, permits=permits, by="tui")
 
 
 class ServerBackend(LocalBackend):

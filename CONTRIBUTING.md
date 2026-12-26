@@ -6,7 +6,8 @@ Thanks for your interest in orch. Issues and pull requests are welcome.
 
 ```powershell
 uv sync                    # Python 3.14 via uv; installs the TUI extras and pytest
-uv run pytest              # full suite (on Windows it takes roughly 15 minutes)
+uv run pytest              # full suite (roughly 5 minutes with 6 processes)
+uv run pytest -n 0         # single process, for example with a debugger
 uv run pytest tests/test_x.py::test_y
 ```
 

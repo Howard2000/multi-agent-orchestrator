@@ -16,7 +16,7 @@ import threading
 from typing import Any
 import webbrowser
 
-from orch import winfocus
+from orch import autopilot, winfocus
 from orch.attention import light_group
 from orch.config import Config, ConfigError, load_config
 from orch.launch import console_python
@@ -188,7 +188,8 @@ class NotificationTracker:
                 title = f"Autopilot {milestone} {status}"
                 if status == "stopped":
                     title += f" ({run['stop_reason']})"
-                key = f"autopilot:{run['project']}:{milestone}:{status}:{run['updated']}"
+                updated = run.get("updated") or run.get("started", "")
+                key = f"autopilot:{run['project']}:{milestone}:{status}:{updated}"
                 yield Notification(title, run["project"], key), milestone
         if "quota" in self.kinds:
             for block in quota_blocks:
@@ -473,7 +474,10 @@ def run_tray(config: Config, *, stop: threading.Event, url: str,
                 icon.title = tooltip(summary)
                 icon.menu = menu(summary)
                 icon.update_menu()
-                for notice in tracker.update(tasks, quotas, api.autopilot_runs(config)):
+                runs = autopilot.list_runs(config, abort=stop)
+                if stop.is_set():
+                    break
+                for notice in tracker.update(tasks, quotas, runs):
                     icon.notify(notice.message, notice.title)
             except Exception as exc:
                 print(f"orch tray: refresh failed: {exc}", file=sys.stderr)

@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import threading
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 
-from orch import autopilot, integration, ops, pipeline, prepare, verified
+from orch import autopilot, cli, integration, ops, pipeline, prepare, verified
 from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
@@ -17,7 +18,7 @@ from orch.runner import CheckResult
 from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
-from orch.worktree import Worktree, commit_tree, create_worktree, git
+from orch.worktree import Worktree, WorktreeError, commit_tree, create_worktree, git
 from test_autopilot import plan
 from test_pipeline import PipelineEnv, configure_install, pipeline_env, unstable_command
 
@@ -40,6 +41,7 @@ def ready(pipeline_env: PipelineEnv, registered: IntegrationBranch) -> tuple[Tas
     record.update(state="awaiting_human", repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch,
                   base_commit=wt.base_commit, base_branch=registered.branch)
     (wt.path / "answer.txt").write_text("fixed\n", encoding="utf-8")
+    record.events.append("audit", round=record.round, violations=[])
     record.events.append("review", verdict="pass")
     return record, wt
 
@@ -194,7 +196,8 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert (target / "answer.txt").read_text(encoding="utf-8") == "fixed\n"
     assert tip(wt.repo, "refs/heads/main") == registered.base_commit
     assert record.meta["worktree_removed"] and not wt.path.exists()
-    assert record.meta["branch_deleted"] and not git(["branch", "--list", wt.branch], wt.repo)
+    assert not record.meta["branch_deleted"] and not record.meta["branch_delete_pending"]
+    assert tip(wt.repo, wt.branch) == result.commit
     assert not record.events.read({"human"})
     merged, = record.events.read({"merge"})
     assert (merged["by"], merged["source"], merged["base"], merged["method"]) == (
@@ -202,13 +205,19 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert (merged["commit"], merged["merge_commit"], merged["verified"]) == (
         result.commit, result.merge_commit, True)
     entry = integration.get(env.config, "demo", registered.branch)
-    assert entry and entry.merges == [
-        dict(task=record.id, commit=result.commit, merge_commit=result.merge_commit, verified=True,
-             ts=merged["ts"], reused_from=None)
-    ]
+    assert entry
+    merge, = entry.merges
+    assert datetime.fromisoformat(merge["ts"]) <= datetime.fromisoformat(merged["ts"])
+    assert merge == dict(task=record.id, commit=result.commit, merge_commit=result.merge_commit,
+                         verified=True, ts=merge["ts"], reused_from=None)
     prior = verified.find(env.config.server.data_dir, project.name, tip(target, "HEAD^{tree}"),
                           project.check_list(), prepare.digest(project.prepare, target))
     assert prior and prior.source == "integration" and prior.task == record.id
+    plan(env, {"id": record.id})
+    accepted = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert accepted["deleted_branches"] == [wt.branch, registered.branch] and not accepted["warnings"]
+    assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
+    assert env.store.load(record.id).meta["branch_deleted"]
 
 
 @pytest.mark.parametrize("method", ["merge-commit", "squash", "rebase"])
@@ -268,6 +277,7 @@ def test_verification_miss(pipeline_env: PipelineEnv, registered: IntegrationBra
         project.prepare[0].cmd += " extra"
     elif reason == "flaky":
         record.update(round=1)
+        record.events.append("audit", round=1, violations=[])
         record.events.append("check", round=1, name="unit", ok=True, flaky=True, attempts=2)
     elif reason == "expired":
         path, = (env.config.server.data_dir / "verified/demo").glob("*.json")
@@ -388,9 +398,16 @@ def test_verify_failed(pipeline_env: PipelineEnv, registered: IntegrationBranch,
 
 def fail_integration_check(env: PipelineEnv, record: TaskRecord) -> TaskRecord:
     record.update(session="demo-session", round=1)
+    record.events.append("audit", round=1, violations=[])
     project = env.config.project("demo")
     project.build = BuildSpec('{python} -c "raise SystemExit(1)"')
     result = integration.merge_task(env.config, env.store, record.id)
+    if result.failure == "audit_violation":
+        args = env.config, env.store, record.id
+        preview = ops.approval_preview(*args)
+        assert len(preview.findings) == 1 and preview.findings[0].key.startswith("history:")
+        ops.approve(*args, by="cli", permits=preview.permits)
+        result = integration.merge_task(*args)
     assert result.failure == "integration_verify_failed"
     project.build = BuildSpec(env.command)
     return env.store.load(record.id)
@@ -434,7 +451,7 @@ def test_reopen_and_merge_again(pipeline_env: PipelineEnv, registered: Integrati
 
     pipeline.drive_task(env.config, record)
     assert record.state == State.AWAITING_REVIEW and tip(wt.path) == base
-    audits = [event for event in record.events.read({"audit"}) if "violations" in event]
+    audits = [event for event in record.events.read({"audit"}) if "changed" in event]
     assert audits[0]["changed"] == ["answer.txt", "new.bin", "old.txt"]
     assert all(not event["violations"] for event in audits)
     integration_check, *checks = record.events.read({"check"})
@@ -465,9 +482,9 @@ def test_reopen_rebased_approval(pipeline_env: PipelineEnv, registered: Integrat
     parent = tip(target)
     record = fail_integration_check(env, record)
     assert parent != record.meta["base_commit"]
-    assert tip(wt.path, "HEAD^1") == parent
+    assert tip(wt.path, "HEAD^1") == wt.base_commit
     pipeline.reopen_task(record)
-    assert tip(wt.path) == record.meta["base_commit"] == parent
+    assert tip(wt.path) == record.meta["base_commit"] == wt.base_commit
     pipeline.drive_task(env.config, record)
     audit = record.events.read({"audit"})[-1]
     assert not audit["violations"] and audit["changed"] == ["answer.txt"]
@@ -528,7 +545,10 @@ def test_reopen_rebased_parent_requires_base_history(pipeline_env: PipelineEnv, 
     git(["commit", "--allow-empty", "-m", "advance integration"], target)
     parent = tip(target)
     record = fail_integration_check(env, record)
-    commit = record.meta["commit"]
+    # Simulate a pre-upgrade rebase that moved the task branch.
+    git(["rebase", parent], wt.path)
+    commit = tip(wt.path)
+    record.update(commit=commit)
     assert tip(wt.path, "HEAD^1") == parent != wt.base_commit
     if base == "advanced":
         git(["commit", "--allow-empty", "-m", "later integration work"], target)
@@ -571,14 +591,14 @@ def test_guard_rechecked_after_approval(pipeline_env: PipelineEnv, registered: I
                                         ready: tuple[TaskRecord, Worktree], monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     record, wt = ready
-    approve = integration.ops._approve_locked
+    approve = integration.ops._commit_reviewed
 
-    def revoke_after_approval(*args: Any, **kwargs: Any) -> integration.ops.Approved:
+    def revoke_after_approval(*args: Any, **kwargs: Any) -> str:
         approval = approve(*args, **kwargs)
         env.config.project("demo").protected_branches.append(registered.branch)
         return approval
 
-    monkeypatch.setattr(integration.ops, "_approve_locked", revoke_after_approval)
+    monkeypatch.setattr(integration.ops, "_commit_reviewed", revoke_after_approval)
     with pytest.raises(IntegrationError, match="protected"):
         integration.merge_task(env.config, env.store, record.id)
     assert tip(wt.repo) == tip(Path(registered.worktree)) == registered.base_commit
@@ -600,10 +620,10 @@ def test_verify_exclusive_groups(pipeline_env: PipelineEnv, monkeypatch: pytest.
             calls.append("lock")
         return original_enter(lock)
 
-    def run_check(check: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
+    def run_check(check: CheckSpec, target: Path, log: Path, **kwargs: Any) -> CheckResult:
         assert path.exists() == check.exclusive
         calls.append(check.name)
-        return original_check(check, target, log, abort=abort)
+        return original_check(check, target, log, **kwargs)
 
     monkeypatch.setattr(FileLock, "__enter__", enter)
     monkeypatch.setattr(integration.runner, "run_check", run_check)
@@ -631,7 +651,7 @@ def test_verify_lock_error_names_check(pipeline_env: PipelineEnv, monkeypatch: p
     assert len(logs) == 2 and Path(logs[0]).name == "verify.types.log"
 
 
-def test_rollback_rechecks_checkout(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+def test_restore_refuses_another_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                                     ready: tuple[TaskRecord, Worktree], monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     record, wt = ready
@@ -639,20 +659,19 @@ def test_rollback_rechecks_checkout(pipeline_env: PipelineEnv, registered: Integ
     project.tests = [CommandTest("unit", '{python} -c "raise SystemExit(1)"')]
     run_check = integration.runner.run_check
 
-    def switch_checkout(test: CheckSpec, target: Path, log: Path, *, abort: threading.Event | None = None) -> CheckResult:
+    def switch_checkout(test: CheckSpec, target: Path, log: Path, **kwargs: Any) -> CheckResult:
         lock_path = env.config.server.data_dir / "integration" / "demo.dev-m1.lock"
         with FileLock(lock_path, timeout=0) as competing:
             assert not competing.acquired
         git(["switch", "-c", "release/other"], target)
-        return run_check(test, target, log, abort=abort)
+        return run_check(test, target, log, **kwargs)
 
     monkeypatch.setattr(integration.runner, "run_check", switch_checkout)
-    result = integration.merge_task(env.config, env.store, record.id)
-    assert not result.ok and result.failure == "integration_verify_failed"
-    assert result.merge_commit != registered.base_commit
-    assert tip(wt.repo, "refs/heads/release/other") == result.merge_commit
-    assert tip(wt.repo, "refs/heads/main") == registered.base_commit
-    assert "could not roll back" in record.events.read({"error"})[-1]["message"]
+    with pytest.raises(IntegrationError, match="expected branch"):
+        integration.merge_task(env.config, env.store, record.id)
+    assert tip(wt.repo, "refs/heads/release/other") != registered.base_commit
+    assert tip(wt.repo, registered.branch) == registered.base_commit
+    assert git(["branch", "--show-current"], Path(registered.worktree)).strip() == "release/other"
     assert env.store.load(record.id).state == State.FAILED
 
 
@@ -706,14 +725,19 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert view["plan_items"] == [dict(id=record.id, title=record.id + " title", state="merged")]
     assert view["tasks"] == [dict(task=record.id, title=record.meta["title"], commit=record.meta["commit"],
                                   merge_commit=record.meta["merge_commit"], verified=True, reused_from=None,
-                                  review_rounds=2,
+                                  review_rounds=2, method=record.meta["merged_via"], by="autopilot",
                                   last_review_verdict="pass", notes_path=str(record.dir / "planner_notes.md"),
                                   tokens_billable=137)]
     result = integration.accept(*args, by="tui")
     sha = tip(target)
-    assert result == dict(merge_commit=sha, merge_dir=str(target))
+    assert result == dict(merge_commit=sha, merge_dir=str(target),
+                          deleted_branches=[record.meta["branch"], registered.branch], warnings=[])
     assert git(["log", "-1", "--format=%s"], target).strip() == "Accept M1: merge dev/m1"
-    assert tip(repo, "main^2") == tip(repo, registered.branch)
+    assert tip(repo, "main^2") == view["commits"][0]["sha"]
+    assert not git(["branch", "--list", registered.branch], repo)
+    accepted = integration.acceptance(*args)
+    assert accepted["commits"] == view["commits"] and accepted["diffstat"] == view["diffstat"]
+    assert accepted["files_changed"] == 1 and not accepted["ready"]
     assert tip(repo) == registered.base_commit and not Path(registered.worktree).exists()
     closed = integration.get(env.config, "demo", registered.branch)
     assert closed and closed.state == "closed" and closed.accepted
@@ -761,6 +785,107 @@ def test_acceptance_blockers(pipeline_env: PipelineEnv, registered: IntegrationB
     assert tip(repo) == registered.base_commit
 
 
+def test_missing_unaccepted_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch) -> None:
+    env = pipeline_env
+    repo = env.config.project("demo").repo
+    git(["worktree", "remove", registered.worktree], repo)
+    git(["branch", "-D", registered.branch], repo)
+    with pytest.raises(integration.UnknownIntegration, match="missing integration branch"):
+        integration.acceptance(env.config, env.store, "demo", registered.branch)
+
+
+@pytest.mark.parametrize("action", ["approve", "merge", "mark-merged", "squash"])
+def test_accept_human_merge(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                            ready: tuple[TaskRecord, Worktree], action: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    args = env.config, env.store, record.id
+    if action in ("approve", "squash"):
+        if action == "squash":
+            git(["commit", "--allow-empty", "-m", "advance integration"], Path(registered.worktree))
+            env.config.project("demo").merge_method = "squash"
+        ops.approve(*args, by="cli", merge=True)
+    else:
+        ops.approve(*args, by="cli")
+        if action == "merge":
+            ops.merge(*args, by="cli")
+        else:
+            git(["merge", "--no-ff", "--no-edit", wt.branch], Path(registered.worktree))
+            ops.approve(*args, by="cli", mark_merged=True)
+
+    merged = env.store.load(record.id)
+    assert tip(wt.repo, wt.branch) == merged.meta["commit"]
+    assert not merged.meta["branch_deleted"] and not merged.meta["branch_delete_pending"]
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    task, = view["tasks"]
+    assert not task["verified"] and task["method"] == merged.meta["merged_via"] and task["by"] == "cli"
+    assert view["warning"] and view["ready"]
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert result["deleted_branches"] == [wt.branch, registered.branch] and not result["warnings"]
+    assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
+    assert env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_keep_unverified_human_squash(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                       ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    git(["commit", "--allow-empty", "-m", "advance integration"], Path(registered.worktree))
+    env.config.project("demo").merge_method = "squash"
+    ops.approve(env.config, env.store, record.id, by="cli", merge=True)
+    # The source matches the branch tip, but the recorded merge is outside the accepted history.
+    source = tip(wt.repo, wt.branch)
+    record.update(merge_commit=source)
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["incomplete"] == [record.id] and not view["tasks"]
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli", partial=True)
+    assert result["deleted_branches"] == [registered.branch] and wt.branch in result["warnings"][0]
+    assert tip(wt.repo, wt.branch) == source and not env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_keep_accepted_branches(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").delete_branch_after_merge = False
+    plan(env, {"id": record.id})
+    merged = integration.merge_task(env.config, env.store, record.id)
+    args = env.config, env.store, "demo", registered.branch
+    result = integration.accept(*args, by="cli")
+    assert result["deleted_branches"] == result["warnings"] == []
+    assert tip(wt.repo, wt.branch) == merged.commit and tip(wt.repo, registered.branch) == merged.merge_commit
+    assert not env.store.load(record.id).meta["branch_deleted"]
+    before = integration.acceptance(*args)
+    assert before["commits"][0]["sha"] == merged.merge_commit
+    git(["branch", "-D", registered.branch], wt.repo)
+    after = integration.acceptance(*args)
+    for key in ("commits", "diffstat", "files_changed"):
+        assert before[key] == after[key]
+
+
+@pytest.mark.parametrize("problem", ["extra", "checkout", "protected"])
+def test_keep_unsafe_task_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                 milestone_merge: TaskRecord, problem: str) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    branch = milestone_merge.meta["branch"]
+    if problem == "protected":
+        project.protected_branches.append(branch)
+    else:
+        path = env.root / "extra-checkout"
+        git(["worktree", "add", str(path), branch], project.repo)
+        if problem == "extra":
+            git(["commit", "--allow-empty", "-m", "unmerged work"], path)
+            git(["worktree", "remove", str(path)], project.repo)
+    original = tip(project.repo, branch)
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert result["deleted_branches"] == [registered.branch]
+    assert branch in result["warnings"][0] and tip(project.repo, branch) == original
+    assert not env.store.load(milestone_merge.id).meta["branch_deleted"]
+
+
 def test_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                             milestone_merge: TaskRecord) -> None:
     env = pipeline_env
@@ -772,7 +897,12 @@ def test_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBr
     with pytest.raises(IntegrationError, match="Later"):
         integration.accept(*args, by="cli")
     assert tip(env.config.project("demo").repo) == registered.base_commit
-    integration.accept(*args, by="cli", partial=True)
+    unfinished = env.store.create(replace(parse_task(env.spec), id="Later"), "quick")
+    unfinished.update(state="queued", base_branch=registered.branch)
+    result = integration.accept(*args, by="cli", partial=True)
+    assert result["deleted_branches"] == [milestone_merge.meta["branch"]]
+    assert "Later" in result["warnings"][0] and registered.branch in result["warnings"][0]
+    assert tip(env.config.project("demo").repo, registered.branch) == milestone_merge.meta["merge_commit"]
     assert integration.get(env.config, "demo", registered.branch).accepted["partial"]
 
 
@@ -826,3 +956,488 @@ def test_merged_dependencies(pipeline_env: PipelineEnv, registered: IntegrationB
         assert result.ok and result.verified
         assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
         assert Path(result.logs[1]).name == "verify.installed.log"
+
+
+@pytest.mark.parametrize("case", ["input", "forbidden", "different", "new_finding"])
+def test_merge_rename_requires_permission_before_install(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                        ready: tuple[TaskRecord, Worktree], case: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    target = Path(registered.worktree)
+    project = env.config.project("demo")
+    configure_install(env, "demo.lock" if case != "forbidden" else "protected.txt")
+    if case == "forbidden":
+        project.forbidden_paths.append("demo.lock")
+    if case == "different":
+        project.prepare[0].inputs.append("demo.cfg")
+    git(["mv", "answer.txt", "demo.lock"], target)
+    git(["commit", "-m", "rename to demo.lock"], target)
+    pre = tip(target)
+    args = env.config, env.store, record.id
+    result = integration.merge_task(*args, reuse=True)
+    assert result.failure == ("audit_violation" if case == "forbidden" else "dependency_merge")
+    assert not result.logs and tip(target) == pre and not (target / "installed.tmp").exists()
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    preview = ops.approval_preview(*args)
+    assert len(preview.findings) == 1 and "demo.lock" in preview.findings[0].text
+    approved = ops.approve(*args, by="cli", permits=preview.permits)
+    if case == "different":
+        (target / "demo.cfg").write_bytes(b"new")
+        git(["add", "demo.cfg"], target)
+        git(["commit", "-m", "another accepted input"], target)
+    if case == "new_finding":
+        project.forbidden_paths.append("demo.lock")
+    pre = tip(target)
+    retry = integration.merge_task(*args)
+    if case in {"different", "new_finding"}:
+        assert retry.failure == ("dependency_merge" if case == "different" else "audit_violation")
+        assert not retry.logs and tip(target) == pre and not (target / "installed.tmp").exists()
+        assert env.store.load(record.id).state == State.APPROVED
+        error = record.events.read({"error"})[-1]
+        assert any(item["key"] not in preview.permits for item in error["findings"])
+    else:
+        assert retry.ok and retry.verified and retry.commit == approved.commit
+        assert (target / "installed.tmp").is_file()
+        assert (target / "demo.lock").read_text(encoding="utf-8") == "fixed\n"
+
+
+def test_conflict_cannot_hide_missing_audit(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                           ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    record.update(round=1)
+    (wt.path / "protected.txt").write_bytes(b"change")
+    target = Path(registered.worktree)
+    (target / "answer.txt").write_bytes(b"other")
+    git(["commit", "-am", "other work"], target)
+    pre = tip(target)
+    result = integration.merge_task(env.config, env.store, record.id)
+    assert result.failure == "audit_violation"
+    assert tip(target) == pre and not git(["ls-files", "-u"], target)
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    args = env.config, env.store, record.id
+    preview = ops.approval_preview(*args)
+    assert [key.partition(":")[0] for key in preview.permits] == ["missing_audit", "path"]
+    ops.approve(*args, by="cli", permits=preview.permits)
+    git(["restore", "--source=HEAD^", "answer.txt"], target)
+    git(["commit", "-am", "resolve conflicting change"], target)
+    assert integration.merge_task(*args).ok
+
+
+def test_preview_after_blocked_prepare_includes_paths(pipeline_env: PipelineEnv,
+                                                      ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    (wt.path / "protected.txt").write_bytes(b"change")
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    args = env.config, env.store, record.id
+    assert integration.merge_task(*args).failure == "audit_violation"
+    assert tip(wt.path) == wt.base_commit
+    preview = ops.approval_preview(*args)
+    assert [key.partition(":")[0] for key in preview.permits] == ["audit", "path"]
+    (wt.path / "protected.txt").write_bytes(b"changed after preview")
+    with pytest.raises(ops.OpsError, match="findings changed"):
+        ops.approve(*args, by="cli", permits=preview.permits)
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+
+
+def test_approved_violation_disables_reuse(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, _ = ready
+    args = env.config, env.store, record.id
+    env.config.project("demo").checks = [CheckSpec("unit", env.command)]
+    record.events.append("audit", round=record.round, violations=["HEAD moved"])
+    assert integration.merge_task(*args).failure == "audit_violation"
+    preview = ops.approval_preview(*args)
+    ops.approve(*args, by="cli", permits=preview.permits)
+    with patch.object(integration, "_reuse", side_effect=AssertionError("unchecked task")):
+        result = integration.merge_task(*args, reuse=True)
+    assert result.ok and result.reused_from is None
+    assert [event["name"] for event in record.events.read({"check"})] == ["unit"]
+
+
+def test_rename_counts_both_paths(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    env.config.project("demo").max_changed_files = 1
+    git(["restore", "answer.txt"], wt.path)
+    git(["mv", "answer.txt", "demo.txt"], wt.path)
+    args = env.config, env.store, record.id
+    assert integration.merge_task(*args).failure == "audit_violation"
+    preview = ops.approval_preview(*args)
+    assert len(preview.findings) == 2
+    assert all("Changed 2 files" in item.text for item in preview.findings)
+    ops.approve(*args, by="cli", permits=preview.permits)
+    assert integration.merge_task(*args).ok
+
+
+def test_accepted_changes_in_separate_entries(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                              ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    configure_install(env)
+    project = env.config.project("demo")
+    project.prepare.append(replace(project.prepare[0], inputs=["demo.lock"], cmd='{python} -c "print(1)"'))
+    record.update(accepted_prepare=prepare.digest(project.prepare, wt.path))
+    target = Path(registered.worktree)
+    (target / "demo.lock").write_bytes(b"accepted on integration")
+    git(["add", "demo.lock"], target)
+    git(["commit", "-m", "other entry"], target)
+    assert integration.merge_task(env.config, env.store, record.id).ok
+    assert (target / "installed.tmp").read_text(encoding="utf-8") == "fixed\n"
+
+
+class Interrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("method", MERGE_METHODS)
+@pytest.mark.parametrize("outcome", ["pass", "fail", "move", "head"])
+def test_branch_during_check(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                             ready: tuple[TaskRecord, Worktree], method: str, outcome: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    project.merge_method = method
+    command = env.command if outcome != "fail" else '{python} -c "raise SystemExit(1)"'
+    project.checks = [CheckSpec("unit", command)]
+    pre = registered.base_commit
+    ref = f"refs/heads/{registered.branch}"
+    target = Path(registered.worktree)
+    other = git(["commit-tree", "HEAD^{tree}", "-p", pre, "-m", "other"], wt.repo).strip()
+    run = integration.runner.run_check
+    seen = []
+    tree = commit_tree(wt, exclude=set(), exclude_globs=[])
+    cache = env.config.server.data_dir, project.name, tree, project.checks, prepare.digest([], wt.path)
+    verified.write(*cache, task=record.id, round=1, source="task")
+
+    def observe(spec: CheckSpec, cwd: Path, log: Path, **kwargs: Any) -> CheckResult:
+        seen.append((tip(wt.repo, ref), git(["branch", "--show-current"], cwd).strip(),
+                     env.store.load(record.id).state, verified.find(*cache)))
+        if outcome == "move":
+            git(["update-ref", ref, other, pre], wt.repo)
+        elif outcome == "fail":
+            verified.write(*cache, task="other", round=2, source="task")
+        result = run(spec, cwd, log, **kwargs)
+        if outcome == "head":
+            git(["switch", "--detach", other], cwd)
+        return result
+
+    with patch.object(integration.runner, "run_check", observe):
+        if outcome in {"move", "head"}:
+            with pytest.raises(IntegrationError, match="changed"):
+                integration.merge_task(env.config, env.store, record.id)
+        else:
+            result = integration.merge_task(env.config, env.store, record.id)
+            assert result.ok == (outcome == "pass")
+    assert seen == [(pre, "", State.AWAITING_HUMAN, None)]
+    assert git(["branch", "--show-current"], target).strip() == registered.branch
+    if outcome == "fail":
+        assert verified.find(*cache) is None
+    if outcome != "pass":
+        assert tip(target) == (other if outcome == "move" else pre)
+        assert not record.events.read({"merge"})
+    assert not integration.get(env.config, project, registered.branch).busy
+
+
+@pytest.mark.parametrize("method", MERGE_METHODS)
+@pytest.mark.parametrize("point", [
+    "commit", "build", "check", "intent", "publish", "attach", "registry",
+    "approved", "merged", "event", "cleanup", "report",
+])
+def test_resume_publication(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                            ready: tuple[TaskRecord, Worktree], method: str, point: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    project.merge_method = method
+    target = Path(registered.worktree)
+    if method == "rebase":
+        git(["commit", "--allow-empty", "-m", "other"], target)
+    pre = tip(target)
+    if point == "check":
+        project.checks = [CheckSpec("unit", env.command)]
+
+    def after(fn: Any, when: Any = None) -> Any:
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            result = fn(*args, **kwargs)
+            if when is None or when(*args, **kwargs):
+                raise Interrupted
+            return result
+        return wrapped
+
+    with pytest.MonkeyPatch.context() as mp:
+        if point == "commit":
+            mp.setattr(ops, "commit_all", after(ops.commit_all))
+        elif point == "build":
+            mp.setattr(integration, "merge_detached", after(integration.merge_detached))
+        elif point == "check":
+            mp.setattr(integration, "_run_checks", after(integration._run_checks))
+        elif point == "intent":
+            mp.setattr(TaskRecord, "update", after(TaskRecord.update, lambda r, **kw: kw.get("integrating")))
+        elif point == "publish":
+            mp.setattr(integration, "git", after(git, lambda args, *a, **kw: args[0] == "update-ref"))
+        elif point == "attach":
+            mp.setattr(integration, "_finish_merge", Mock(side_effect=Interrupted))
+        elif point == "registry":
+            mp.setattr(integration, "_save", after(integration._save, lambda p, b: b[registered.branch].merges))
+        elif point in ("approved", "merged"):
+            mp.setattr(TaskRecord, "update", after(TaskRecord.update, lambda r, **kw: kw.get("state") == point))
+        elif point == "event":
+            mp.setattr(EventLog, "append", after(EventLog.append, lambda log, kind, **kw: kind == "merge"))
+        elif point == "cleanup":
+            mp.setattr(ops, "_approval_cleanup", after(ops._approval_cleanup))
+        else:
+            mp.setattr(Path, "write_text", after(Path.write_text, lambda p, *a, **kw: p == record.dir / "report.md"))
+        if point in {"commit", "build", "check", "intent", "publish"}:
+            # A hard kill cannot run the checkout context's finally block.
+            mp.setattr(integration._Checkout, "restore", lambda self: None)
+        with pytest.raises(Interrupted):
+            integration.merge_task(env.config, env.store, record.id)
+
+    original = tip(wt.repo, wt.branch)
+    published = tip(wt.repo, registered.branch)
+    if point in {"commit", "build", "check", "intent"}:
+        assert published == pre
+    else:
+        assert published != pre
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    if env.store.load(record.id).state == State.AWAITING_HUMAN:
+        integration.merge_task(env.config, env.store, record.id)
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    final = env.store.load(record.id)
+    assert final.state == State.MERGED and not final.meta.get("integrating")
+    assert final.meta["commit"] == original == tip(wt.repo, wt.branch)
+    assert final.meta["merge_commit"] == tip(target) != pre
+    if published != pre:
+        assert tip(target) == published
+    assert git(["branch", "--show-current"], target).strip() == registered.branch
+    assert [e["to"] for e in record.events.read({"state"})][-2:] == ["approved", "merged"]
+    event, = record.events.read({"merge"})
+    entry = integration.get(env.config, project, registered.branch)
+    merge, = entry.merges
+    assert not entry.busy and entry.checked["commit"] == tip(target) == merge["merge_commit"] == event["merge_commit"]
+    assert not wt.path.exists() and (record.dir / "report.md").is_file()
+    if point == "check":
+        paths = [Path(e["log_path"]) for e in record.events.read({"check"})]
+        assert len(set(paths)) == 2 and all(path.exists() for path in paths)
+
+
+@pytest.mark.parametrize("method", ["rebase", "merge-commit", "squash"])
+def test_restore_conflict(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                          ready: tuple[TaskRecord, Worktree], method: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    target = Path(registered.worktree)
+    (target / "answer.txt").write_bytes(b"other")
+    git(["commit", "-am", "other"], target)
+    pre = tip(target)
+    env.config.project("demo").merge_method = method
+    with patch.object(integration, "_fail", side_effect=Interrupted), patch.object(integration._Checkout, "restore"):
+        with pytest.raises(Interrupted):
+            integration.merge_task(env.config, env.store, record.id)
+    assert git(["ls-files", "-u"], target)
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    assert git(["branch", "--show-current"], target).strip() == registered.branch
+    assert tip(target) == pre and not git(["status", "--porcelain"], target)
+    assert tip(wt.path) == env.store.load(record.id).meta["commit"]
+
+
+@pytest.mark.parametrize("alive,stopped", [(False, True), (True, True), (True, False)])
+def test_recover_process(pipeline_env: PipelineEnv, registered: IntegrationBranch, alive: bool, stopped: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    with integration._registry(env.config, project) as (path, branches):
+        branches[registered.branch].busy = dict(children=[dict(pid=123, created=42)])
+        integration._save(path, branches)
+    process = Mock()
+    process.create_time.return_value = 42
+    gone = integration.psutil.NoSuchProcess(123)
+    with patch.object(integration, "psutil", wraps=integration.psutil) as ps, patch.object(
+            integration.proc, "kill_tree", return_value=stopped) as kill:
+        ps.Process.side_effect = [process, process if alive else gone]
+        ps.NoSuchProcess = type(gone)
+        ps.Error = type(gone).__base__
+        if alive:
+            with pytest.raises(IntegrationError, match="123"):
+                integration.recover(env.config, env.store, "demo", registered.branch)
+        else:
+            integration.recover(env.config, env.store, "demo", registered.branch)
+        kill.assert_called_once_with(123, created=42)
+    assert bool(integration.get(env.config, project, registered.branch).busy) == alive
+
+
+def test_ambiguous_publication(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                               ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    pre = registered.base_commit
+    other = git(["commit-tree", "HEAD^{tree}", "-p", pre, "-m", "other"], wt.repo).strip()
+    record.update(integrating=dict(branch=registered.branch, pre=pre, merge_commit=other))
+    target = Path(registered.worktree)
+    git(["commit", "--allow-empty", "-m", "moved"], target)
+    with pytest.raises(IntegrationError) as error:
+        integration.recover(env.config, env.store, "demo", registered.branch)
+    assert all(value in str(error.value) for value in [record.id, pre, other, tip(target)])
+    assert env.store.load(record.id).meta == record.meta
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_block_partial_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                  milestone_merge: TaskRecord, busy: bool) -> None:
+    env = pipeline_env
+    if busy:
+        with integration._registry(env.config, env.config.project("demo")) as (path, branches):
+            branches[registered.branch].busy = dict(children=[])
+            integration._save(path, branches)
+    else:
+        milestone_merge.update(integrating=dict(branch=registered.branch))
+    args = env.config, env.store, "demo", registered.branch
+    assert any("resume the run" in reason for reason in integration.acceptance(*args)["blocking"])
+    with pytest.raises(IntegrationError, match="resume the run"):
+        integration.accept(*args, by="cli", partial=True)
+
+
+def test_acceptance_rechecks_tip_and_key(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                         milestone_merge: TaskRecord) -> None:
+    env = pipeline_env
+    args = env.config, env.store, "demo", registered.branch
+    project = env.config.project("demo")
+    project.checks = [CheckSpec("unit", env.command)]
+    view = integration.acceptance(*args)
+    assert view["warning"] and view["ready"]
+    target = Path(registered.worktree)
+    git(["switch", "--detach", registered.base_commit], target)
+    git(["branch", "-f", registered.branch, registered.base_commit], target)
+    git(["switch", registered.branch], target)
+    git(["commit", "--allow-empty", "-m", "other"], target)
+    view = integration.acceptance(*args)
+    assert not view["tasks"] and view["incomplete"] == [milestone_merge.id]
+    assert view["warning"] and not view["ready"]
+    result = integration.accept(*args, by="cli", partial=True)
+    assert milestone_merge.meta["branch"] not in result["deleted_branches"]
+
+
+@pytest.mark.parametrize("retry", ["merge_task", "approve"])
+def test_retry_failed_commit_with_edits(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                        ready: tuple[TaskRecord, Worktree], retry: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    with patch.object(ops, "commit_all", side_effect=WorktreeError("pre-commit failed")):
+        with pytest.raises(IntegrationError, match="pre-commit failed"):
+            integration.merge_task(env.config, env.store, record.id)
+    failed = env.store.load(record.id)
+    assert failed.state == State.AWAITING_HUMAN
+    intent = failed.meta["committing"]
+    assert intent["parent"] == tip(wt.path) == registered.base_commit
+    (wt.path / "answer.txt").write_bytes(b"reformatted")
+
+    if retry == "merge_task":
+        assert integration.merge_task(env.config, env.store, record.id).ok
+        assert git(["show", f"{registered.branch}:answer.txt"], wt.repo) == "reformatted"
+    else:
+        assert cli.main(["--config", str(env.config.path), "approve", record.id, "--yes"]) == 0
+        assert tip(wt.repo, registered.branch) == registered.base_commit
+    final = env.store.load(record.id)
+    assert final.state == (State.MERGED if retry == "merge_task" else State.APPROVED)
+    assert not final.meta.get("committing")
+    commit = final.meta["commit"]
+    assert tip(wt.repo, f"{commit}^") == intent["parent"]
+    assert tip(wt.repo, f"{commit}^{{tree}}") != intent["tree"]
+    assert git(["show", f"{commit}:answer.txt"], wt.repo) == "reformatted"
+
+
+def test_interrupted_commit_rejects_unexpected_tip(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                    ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    with patch.object(ops, "commit_all", side_effect=Interrupted):
+        with pytest.raises(Interrupted):
+            integration.merge_task(env.config, env.store, record.id)
+    intent = env.store.load(record.id).meta["committing"]
+    assert intent["parent"] == tip(wt.path)
+    git(["commit", "--allow-empty", "-m", "other"], wt.path)
+    other = tip(wt.path)
+    with pytest.raises(IntegrationError, match="unexpected task tip"):
+        integration.merge_task(env.config, env.store, record.id)
+    assert tip(wt.path) == other and tip(wt.repo, registered.branch) == registered.base_commit
+    assert not env.store.load(record.id).meta.get("commit")
+
+
+@pytest.mark.parametrize("action", ["approve", "merge"])
+def test_retried_squash_in_integration_branch(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                               ready: tuple[TaskRecord, Worktree], action: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    project = env.config.project("demo")
+    project.merge_method = "squash"
+    target = Path(registered.worktree)
+    # Different parents guarantee distinct task and squash commits.
+    git(["commit", "--allow-empty", "-m", "advance integration"], target)
+    args = env.config, env.store, record.id
+    if action == "merge":
+        ops.approve(*args, by="cli")
+
+    def publish() -> None:
+        if action == "approve":
+            ops.approve(*args, by="cli", merge=True)
+        else:
+            ops.merge(*args, by="cli")
+
+    with patch.object(TaskRecord, "transition", side_effect=Interrupted):
+        with pytest.raises(Interrupted):
+            publish()
+    squash = tip(target)
+    assert env.store.load(record.id).meta["merge_commit"] == squash
+    assert not ops._ancestor(wt.repo, tip(wt.repo, wt.branch), squash)
+    publish()
+    merged = env.store.load(record.id)
+    assert merged.state == State.MERGED and merged.meta["merge_skipped"] == "already merged"
+    assert integration.merged_commit(project, merged) == squash == tip(target)
+    assert integration.contained(project, merged, squash)
+    assert ops.check_branch_deletion(project, merged)
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["ready"] and not view["incomplete"]
+    task, = view["tasks"]
+    assert task["task"] == record.id and task["merge_commit"] == squash and task["method"] == "squash"
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert wt.branch in result["deleted_branches"] and not result["warnings"]
+    assert not git(["branch", "--list", wt.branch], wt.repo)
+
+
+def test_skipped_squash_after_removing_later_work(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                                    ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    plan(env, {"id": record.id})
+    project = env.config.project("demo")
+    target = Path(registered.worktree)
+    ops.approve(env.config, env.store, record.id, by="cli")
+    git(["merge", "--ff-only", wt.branch], target)
+    git(["commit", "--allow-empty", "-m", "later work"], target)
+    ops.merge(env.config, env.store, record.id, method="squash", by="cli")
+    merged = env.store.load(record.id)
+    assert merged.meta["merge_skipped"] == "already merged"
+    assert merged.meta["merge_commit"] == tip(target) != merged.meta["commit"]
+
+    # Keep the task and drop only the later commit present when the merge was skipped.
+    git(["switch", "--detach"], target)
+    git(["branch", "-f", registered.branch, wt.branch], target)
+    git(["switch", registered.branch], target)
+    assert integration.merged_commit(project, merged) == tip(target) == merged.meta["commit"]
+    assert ops.check_branch_deletion(project, merged)
+    result = integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    assert wt.branch in result["deleted_branches"] and not result["warnings"]
+
+
+def test_task_inherited_from_base(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                  milestone_merge: TaskRecord) -> None:
+    env = pipeline_env
+    record = env.store.create(replace(parse_task(env.spec), id="A"), "quick")
+    record.update(state="merged", base_branch="main", commit=registered.base_commit, merged_via="detected",
+                  merge_commit="a" * 40)
+    plan(env, {"id": record.id}, {"id": milestone_merge.id})
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["ready"] and [task["task"] for task in view["tasks"]] == [milestone_merge.id]

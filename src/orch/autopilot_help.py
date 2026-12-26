@@ -75,7 +75,8 @@ def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
     result = _diagnose(data, store, history, events)
     for task_id, reason in data.get("parked", {}).items():
         kind = "task_failed"
-        if reason in {"audit_violation", "review_rounds", "abandoned"} and task_id not in data.get("failed_ids", {}):
+        if (reason in {"audit_violation", "dependency_merge", "review_rounds", "abandoned"}
+                and task_id not in data.get("failed_ids", {})):
             kind = reason
         result.parked[task_id] = _explain_task(store, project, events, str(history.path), task_id, kind, reason)
     return result
@@ -105,6 +106,19 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         last = f" while handling {task}" if task else ""
         inspect = Command(f"orch status {task}") if task else progress
         status = data.get("restart_status", "no_server")
+        blocked = {
+            "invalid_config": "The server configuration is unreadable or invalid. Restore a valid configuration.",
+            "data_dir_changed": "The configured server.data_dir no longer matches the running server.",
+            "missing_project": f"Project {project!r} is missing from the configuration. Restore its configuration.",
+            "invalid_state": "The saved run state has missing, unknown or incompatible fields. "
+                             "Restore a compatible state.json or use the orch version that wrote it.",
+            "invalid_registry": "The integration registry could not be read. Repair the project registry.",
+            "invalid_branch": "The integration branch could not be resolved. Check the repository and branch prefix.",
+        }
+        if status in blocked:
+            return Explanation(f"The Autopilot process exited unexpectedly{last}. "
+                               f"The server cannot restart this run. {blocked[status]}",
+                               log, [inspect if task else Command("orch autopilot status")])
         recovery = {
             "pending": "The server will restart this run on a scheduler tick.",
             "restarting": "The server is restarting this run.",
@@ -147,21 +161,24 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         return Explanation(f"Autopilot reached autopilot.{argument} ({used} used, {limit} allowed). "
                            "Resume keeps the saved limits, so review progress and budgets before starting a new run.",
                            log, commands)
+    branch = data.get("branch", "the integration branch")
     if kind == "blocked":
         blocked = _latest(events, step="blocked")
         missing = ", ".join(blocked.get("dependencies", [])) or argument
-        branch = data.get("branch", "the integration branch")
         return Explanation(f"Unmerged dependencies block {goal} ({missing}). "
                            f"Check the plan and ensure those changes are in {branch} before resuming.",
                            log, [progress, resume])
-    if kind == "baseline_failed":
-        baseline = _latest(events, step="baseline")
-        check = baseline.get("check") or argument
-        message = _detail(baseline.get("message", ""))
+    if kind in {"baseline_failed", "final_check_failed"}:
+        baseline = kind == "baseline_failed"
+        result = _latest(events, step="baseline" if baseline else "final_check")
+        check = result.get("check") or argument
+        message = _detail(result.get("message", ""))
         diagnostic = f" ({message})" if message else ""
-        return Explanation(f"The starting tree failed {check} before task selection{diagnostic}. "
-                           "Fix the integration checkout or check environment before resuming.",
-                           _check_log(baseline.get("log"), log), [resume])
+        failure = (f"The starting tree failed {check} before task selection" if baseline
+                   else f"The final check {check} failed on {branch}")
+        return Explanation(f"{failure}{diagnostic}. Repair or undo the changes on the integration branch "
+                           "or fix the check environment, then resume the run.",
+                           _check_log(result.get("log"), log), [resume])
     if kind in {"launch_error", "integration_error", "error"}:
         summary = {
             "launch_error": "The background Autopilot process could not start",
@@ -172,6 +189,9 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
             summary += f" ({detail})"
         return Explanation(f"{summary}. Correct the reported problem before resuming.", log,
                            [show if kind == "integration_error" else progress, resume])
+    if kind == "worker_quota":
+        message = stopped.get("message") or f"{argument} quota wait exceeds the task limit. Resume after the reset."
+        return Explanation(message, log, [resume])
     if kind in {"reviewer_quota", "planner_error"} and error.get("kind") == "quota":
         reset = f" Quota resets at {error['reset_at']}." if error.get("reset_at") else ""
         return Explanation(f"The next quota wait for {subject} exceeds the run limit "
@@ -187,7 +207,7 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
                            "Wait for the quota to reset before resuming the review.", log, [resume])
 
     if kind in {"task_failed", "planner_error", "integration_conflict", "integration_verify_failed",
-                "audit_violation", "task_over_budget", "review_rounds", "abandoned", "foreign_state"}:
+                "audit_violation", "dependency_merge", "task_over_budget", "review_rounds", "abandoned", "foreign_state"}:
         diagnosis = _explain_task(store, project, events, log, subject, kind, failure, detail)
         return Explanation(diagnosis.summary, diagnosis.log, [*diagnosis.commands, resume])
     return Explanation(f"Autopilot stopped for an unrecognized reason ({reason}). Inspect the run event log.",
@@ -221,28 +241,49 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
             return TaskExplanation(f"Planning or review failed for {subject}{message}. Check the planner output and settings.",
                                    log, [])
     if kind == "foreign_state":
-        return TaskExplanation(f"Task {subject} belongs to another project or branch, or is already approved. "
+        return TaskExplanation(f"Task {subject} belongs to another project or branch, or its commit does not "
+                               "match the milestone or human approval. "
                                "Reconcile the task with the milestone plan before resuming.", log, [report, progress])
     if kind == "abandoned":
         return TaskExplanation(f"Task {subject} was abandoned. Replace it in the plan or remove it and fix its dependencies.",
                                task_log, [report, progress])
-    if kind in {"audit_violation", "task_over_budget", "review_rounds"}:
+    if kind in {"audit_violation", "dependency_merge"}:
+        problem = _latest(task_events, type="error", reason=kind)
+        findings = [item["text"] for item in problem.get("findings", [])]
+        if not findings:
+            findings = next((e["violations"] for e in reversed(task_events)
+                             if e["type"] == "audit" and "violations" in e), [])
+        what = f" ({', '.join(findings)})" if findings else ""
+        issue = "has unreviewed dependency inputs" if kind == "dependency_merge" else "failed its worktree audit"
+        summary = f"Task {subject} {issue}{what}."
+        if meta.get("state") == "approved":
+            return TaskExplanation(f"{summary} A person must review the new findings and merge the approved "
+                                   "commit before resuming.", task_log,
+                                   [diff, Command(f"orch merge {subject}", human_only=True)])
+        if meta.get("state") == "awaiting_human":
+            return TaskExplanation(f"{summary} A person must review and approve the findings, then resume the run.",
+                                   task_log, [diff, Command(f"orch approve {subject}", human_only=True)])
+        return TaskExplanation(f"{summary} Use orch review {subject} --request-changes <file> to request revisions. "
+                               "Pass only if the changes are acceptable, then ask a person to approve. "
+                               "A passing review permits no violations.", task_log,
+                               [diff, Command(f"orch review {subject} --pass")])
+    if kind in {"task_over_budget", "review_rounds"}:
         alternative = f"use orch review {subject} --request-changes <file> to request revisions before resuming"
-        if kind == "audit_violation":
-            violations = ", ".join(_latest(task_events, type="audit").get("violations", []))
-            what = f" ({violations})" if violations else ""
-            summary = f"Task {subject} failed its worktree audit{what}."
-        elif kind == "task_over_budget":
+        if kind == "task_over_budget":
             summary = f"Task {subject} exceeded limits.token_budget_per_task."
         else:
             summary = f"The headless reviewer reached limits.max_review_rounds for {subject}."
             alternative += ", or raise limits.max_review_rounds and resume to apply the pending review"
         return TaskExplanation(f"{summary} Pass only if the changes are acceptable, or {alternative}.",
-                               task_log, [diff, Command(f"orch review {subject} --pass", human_only=True)])
+                               task_log, [diff, Command(f"orch review {subject} --pass")])
     if kind == "task_failed" and failure in {"integration_verify_failed", "integration_conflict"}:
         kind = failure
     if kind in {"integration_verify_failed", "integration_conflict"}:
         problem = _latest(task_events, type="error", reason=kind) or _latest(events, step="merge_failed", task_id=subject)
+        if meta.get("state") == "approved":
+            return TaskExplanation(f"Task {subject} is still approved after {kind}. Its worktree is gone. "
+                                   "Inspect the failure and correct the cause before resuming.",
+                                   _check_log(problem.get("log"), task_log), [report])
         rollback_failed = _latest(task_events, type="state").get(
             "rollback_failed", "could not roll back" in problem.get("message", ""),
         )
@@ -255,7 +296,7 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
         step = problem.get("step") if problem.get("type") == "error" else problem.get("check")
         check = step or failed.get("name") or "verification"
         rollback = ("Rollback failed, so inspect the integration branch before reopening."
-                    if rollback_failed else "The merge was undone.")
+                    if rollback_failed else "The merge was not published.")
         return TaskExplanation(f"The merge of {subject} failed {check}. {rollback}",
                                _check_log(problem.get("log") or failed.get("log_path"), task_log), [reopen])
     failure = failure or _latest(events, step="task_failed", task_id=subject).get("reason", "unknown")

@@ -57,6 +57,26 @@ def test_approve(ready: tuple, keep: bool, capsys: pytest.CaptureFixture[str]) -
     assert "Run: orch merge T1" in out and str(wt.repo) in out
 
 
+def test_only_previewed_findings_are_permitted(ready: tuple[PipelineEnv, TaskRecord, Worktree]) -> None:
+    env, record, wt = ready
+    args = env.config, env.store, record.id
+    record.events.append("audit", round=record.round, violations=["Forbidden paths changed: protected.txt"])
+    record.events.append("audit", round=record.round, check="sandbox_preflight", ok=True)
+    first = ops.approval_preview(*args)
+    assert [item.text for item in first.findings] == ["Forbidden paths changed: protected.txt"]
+    record.events.append("error", round=record.round, reason="audit_violation",
+                         findings=[dict(key="new", text="new finding")])
+    for permits in (None, first.permits):
+        with pytest.raises(ops.OpsError, match="preview"):
+            ops.approve(*args, by="cli", permits=permits)
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+    assert git(["rev-parse", "HEAD"], wt.path).strip() == wt.base_commit
+    current = ops.approval_preview(*args)
+    assert current.findings == [ops.Finding("new", "new finding")]
+    ops.approve(*args, by="cli", permits=current.permits)
+    assert record.events.read({"human"})[-1]["permits"] == ["new"]
+
+
 def test_confirmation_and_state(ready: tuple, monkeypatch: pytest.MonkeyPatch,
                                 capsys: pytest.CaptureFixture[str]) -> None:
     env, record, wt = ready
@@ -76,8 +96,12 @@ def test_confirmation_and_state(ready: tuple, monkeypatch: pytest.MonkeyPatch,
     assert "cannot approve state approved" in capsys.readouterr().err
 
 
-def test_merge_success(ready: tuple) -> None:
+@pytest.mark.parametrize("keep", [False, True])
+def test_merge_success(ready: tuple, keep: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     env, record, wt = ready
+    if keep:
+        env.config.project("demo").delete_branch_after_merge = False
+        monkeypatch.setattr(cli, "load_config", lambda path: env.config)
     (wt.repo / "untracked.txt").write_bytes(b"keep me")
     assert invoke(env, "approve", "T1", "--yes", "--merge") == 0
     meta = env.store.load("T1").meta
@@ -87,8 +111,29 @@ def test_merge_success(ready: tuple) -> None:
     assert (event["commit"], event["base"], Path(event["merge_dir"])) == (meta["merge_commit"], "main", wt.repo)
     assert git(["rev-parse", "HEAD^2"], wt.repo).strip() == meta["commit"]
     assert (wt.repo / "untracked.txt").read_bytes() == b"keep me"
+    assert meta["branch_deleted"] is not keep
+    assert bool(git(["branch", "--list", wt.branch], wt.repo)) == keep
     assert invoke(env, "clean", "T1", "--delete-branch") == 0
     assert not git(["branch", "--list", wt.branch], wt.repo)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_approve_clean_worker_tip(ready: tuple[PipelineEnv, TaskRecord, Worktree], pending: bool) -> None:
+    env, record, wt = ready
+    git(["commit", "-am", "worker edit"], wt.path)
+    tip = git(["rev-parse", "HEAD"], wt.path).strip()
+    (wt.path / ".orch-tmp").mkdir(exist_ok=True)
+    (wt.path / ".orch-tmp/worker.tmp").write_bytes(b"temp")
+    git(["add", "output.obj"], wt.path)
+    if pending:
+        record.update(committing=dict(parent=tip, tree=git(["rev-parse", "HEAD^{tree}"], wt.path).strip()))
+    record.events.append("audit", round=record.round, violations=[f"HEAD moved from {wt.base_commit} to {tip}"])
+    args = env.config, env.store, record.id
+    preview = ops.approval_preview(*args)
+    result = ops.approve(*args, by="cli", permits=preview.permits)
+    assert result.commit == tip and "commit" in result.skipped
+    assert not env.store.load(record.id).meta.get("committing")
+    assert record.events.read({"human"})[-1]["permits"] == preview.permits
 
 
 def test_nothing_to_approve(ready: tuple, capsys: pytest.CaptureFixture[str]) -> None:
@@ -136,7 +181,7 @@ def test_approval_failure_retains_commit(ready: tuple, problem: str,
 @pytest.mark.parametrize("state", ["awaiting_human", "merged", "failed", "abandoned"])
 def test_clean(ready: tuple, state: str) -> None:
     env, record, wt = ready
-    record.update(state=state)
+    record.update(state=state, commit=wt.base_commit)
     assert invoke(env, "clean", "T1") == (2 if state == "awaiting_human" else 0)
     assert wt.path.exists() == (state == "awaiting_human")
     assert git(["branch", "--list", wt.branch], wt.repo)
@@ -300,10 +345,13 @@ def test_clean_missing_worktree_clears_pending(ready: tuple) -> None:
     assert env.store.load("T1").meta["cleanup_pending"] is False
 
 
+@pytest.mark.parametrize("keep", [False, True])
 def test_recorded_branches_through_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
-                                            capsys: pytest.CaptureFixture[str]) -> None:
+                                            capsys: pytest.CaptureFixture[str], keep: bool) -> None:
     env = pipeline_env
     project = env.config.project("demo")
+    if keep:
+        project.delete_branch_after_merge = False
     git(["switch", "-c", "topic/alpha"], project.repo)
     git(["commit", "--allow-empty", "-m", "Topic start"], project.repo)
     start = git(["rev-parse", "HEAD"], project.repo).strip()
@@ -326,6 +374,8 @@ def test_recorded_branches_through_approval(pipeline_env: PipelineEnv, monkeypat
     assert invoke(env, "approve", "T1", "--yes", "--merge") == 0
     assert git(["rev-parse", "main"], project.repo) == main
     assert git(["rev-parse", "HEAD^1"], project.repo).strip() == start
+    assert bool(git(["branch", "--list", record.meta["branch"]], project.repo)) == keep
+    assert env.store.load(record.id).meta["branch_deleted"] is not keep
     assert invoke(env, "clean", "T1", "--delete-branch") == 0
     assert "topic/alpha" in (project.notes_dir / "T1.md").read_text(encoding="utf-8")
 
@@ -580,3 +630,16 @@ def test_approval_rejects_different_committed_input(stopped: PipelineEnv, monkey
     with pytest.raises(StoreError, match="unaccepted dependency inputs in commit: answer.txt"):
         ops.approve(env.config, env.store, record.id, by="cli")
     assert env.store.load("T1").state == State.AWAITING_HUMAN
+
+
+@pytest.mark.parametrize("action", ["approve", "mark", "clean"])
+def test_integrating_refused(ready: tuple, action: str, capsys: pytest.CaptureFixture[str]) -> None:
+    env, record, wt = ready
+    record.update(integrating={"branch": "dev/demo"}, state="merged" if action == "clean" else "awaiting_human")
+    if action == "clean":
+        assert invoke(env, "clean", record.id) == 2
+        assert "resume the run" in capsys.readouterr().err
+    else:
+        with pytest.raises(ops.OpsError, match="resume the run"):
+            ops.approve(env.config, env.store, record.id, mark_merged=action == "mark", by="cli")
+    assert wt.path.exists() and env.store.load(record.id).meta == record.meta

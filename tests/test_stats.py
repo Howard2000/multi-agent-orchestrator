@@ -31,6 +31,8 @@ def test_check_stats(tmp_path: Path) -> None:
     record.events.append("check", name="unit", ok=False, exit=0, attempts=2)
     record.events.append("check", name="unit", ok=True, exit=0, flaky=True, attempts=2, source="integration")
     record.events.append("check", name="build", exit=0, timed_out=True)
+    record.events.append("check", name="build", exit=0, aborted=True)
+    record.events.append("check", name="build", exit=0, timed_out=True, ok=True)
     record.events.append("check", name="build", ok=True, exit=1, source="integration")
     with record.events.path.open("a", encoding="utf-8") as stream:
         stream.write('{"type":"test","name":"unit","exit":0}\n')
@@ -41,13 +43,13 @@ def test_check_stats(tmp_path: Path) -> None:
     make_task(store, "T4", state="draft").events.append("check", name="unit", ok=True)
     assert collect_checks(store) == [
         CheckStats("cpp-app", "unit", 1, 1, 0),
-        CheckStats("demo", "build", 2, 1, 0),
+        CheckStats("demo", "build", 4, 2, 0),
         CheckStats("demo", "unit", 6, 2, 2),
     ]
     assert collect_checks(store, project="demo", since=date(2026, 11, 2)) == [
-        CheckStats("demo", "build", 2, 1, 0), CheckStats("demo", "unit", 5, 2, 1),
+        CheckStats("demo", "build", 4, 2, 0), CheckStats("demo", "unit", 5, 2, 1),
     ]
-    assert task_stats(record).builds == 1
+    assert task_stats(record).builds == 3
 
 
 def test_task_stats(tmp_path: Path) -> None:
@@ -81,6 +83,41 @@ def test_task_stats(tmp_path: Path) -> None:
     assert (result.builds, result.failed_builds) == (2, 1)
     assert (result.reviews, result.rejections) == (2, 1)
     assert result.wall_s == 245
+
+
+@pytest.mark.parametrize("worker,marked_from,expected", [
+    ("codex", 4, (30, 9, 33)),  # Legacy totals
+    ("codex", 1, (60, 18, 66)),
+    ("codex", 3, (50, 15, 55)),
+    ("other", 4, (60, 18, 66)),
+])
+def test_turn_usage(tmp_path: Path, worker: str, marked_from: int, expected: tuple[int, int, int]) -> None:
+    record = make_task(TaskStore(tmp_path), "T1")
+    record.update(tokens_billable=66)
+    for n in range(1, 4):
+        marker = {"usage": "turn"} if n >= marked_from else {}
+        record.events.append("agent_turn", session="demo", worker=worker, tokens_in=10 * n,
+                             tokens_cached_in=2 * n, tokens_out=3 * n, **marker)
+    original = record.events.path.read_bytes()
+    result = task_stats(record)
+    assert (result.tokens_in, result.tokens_out, result.tokens_billable) == expected
+    assert record.events.path.read_bytes() == original and record.meta["tokens_billable"] == 66
+
+
+def test_legacy_sessions_and_counter_restart(tmp_path: Path) -> None:
+    record = make_task(TaskStore(tmp_path), "T1")
+    for session, inputs, cached in [
+        ("demo", 20, 4), ("other", 30, 5), ("demo", 0, 0), ("demo", 40, 6),
+        ("other", 35, 2), ("other", 40, 3),
+    ]:
+        record.events.append("agent_turn", session=session, tokens_in=inputs, tokens_cached_in=cached)
+    # The interrupted turn has no total. A smaller cache count resets both counters.
+    result = task_stats(record)
+    assert result.tokens_in == 40 + 30 + 40
+    assert result.tokens_billable == 34 + 25 + 37
+    record.events.append("agent_turn", session="demo", tokens_in=0, tokens_cached_in=0, ok=True)
+    record.events.append("agent_turn", session="demo", tokens_in=50, tokens_cached_in=10)
+    assert task_stats(record).tokens_billable == result.tokens_billable + 40
 
 
 def test_legacy_build_stats(tmp_path: Path) -> None:
@@ -192,6 +229,7 @@ def test_collect(tmp_path: Path) -> None:
         directory.mkdir()
         (directory / "meta.json").write_text(contents, encoding="utf-8")
     (store.tasks_dir / "bad-missing").mkdir()
+    make_task(store, ".submit-demo")
     record = make_task(store, "bad-state")
     del record.meta["state"]
     (record.dir / "meta.json").write_text(json.dumps(record.meta), encoding="utf-8")
@@ -199,11 +237,11 @@ def test_collect(tmp_path: Path) -> None:
 
     skipped: list[str] = []
     assert [task.id for task in collect(store, skipped=skipped)] == ["old", "boundary", "other"]
-    assert skipped == ["bad-date", "bad-json", "bad-list", "bad-missing", "bad-state", "unreadable"]
+    assert skipped == ["bad-date", "bad-json", "bad-list", "bad-state", "unreadable"]
     assert [task.id for task in collect(store)] == ["old", "boundary", "other"]
     skipped.clear()
     assert [task.id for task in collect(store, project="other", since=date(2026, 11, 3), skipped=skipped)] == ["other"]
-    assert skipped == ["bad-date", "bad-json", "bad-list", "bad-missing", "bad-state"]
+    assert skipped == ["bad-date", "bad-json", "bad-list", "bad-state"]
     assert [task.id for task in collect(store, since=date(2026, 11, 2))] == ["boundary", "other"]
     assert [task.id for task in collect(store, project="demo", since=date(2026, 11, 2))] == ["boundary"]
 

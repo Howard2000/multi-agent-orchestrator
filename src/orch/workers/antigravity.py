@@ -11,7 +11,7 @@ import threading
 from orch.config import AntigravityConfig, Profile, _DEFAULT_UNAVAILABLE_PATTERNS
 from orch.proc import ProcResult, run_streaming
 from orch.quota import BUILTIN_QUOTA_PATTERNS, match_quota, parse_reset
-from orch.workers import WorkerTurn, _version, merge_env
+from orch.workers import WorkerTurn, _earlier_logs, _open_attempt_log, _version, merge_env
 
 
 class AntigravityError(Exception):
@@ -28,7 +28,6 @@ _FILE_CHANGE_TOOLS = frozenset({
     "notebook_edit",
 })
 _PATH_KEYS = ("Path", "TargetFile", "file_path", "path")
-_LOG_NAME_RE = re.compile(r"^r(\d+)(?:\.(\d+))?\.agy\.jsonl$")
 
 
 def _nonneg_int(usage: dict, key: str) -> int:
@@ -40,13 +39,7 @@ def _prior_session_usage(
     out_dir: Path, session_id: str, *, before: tuple[int, int],
 ) -> tuple[int, int, int, int]:
     """Return the latest cumulative result.usage for the session before this attempt."""
-    candidates: list[tuple[tuple[int, int], Path]] = []
-    for path in out_dir.glob("r*.agy.jsonl"):
-        if match := _LOG_NAME_RE.fullmatch(path.name):
-            attempt = (int(match.group(1)), int(match.group(2) or 1))
-            if attempt < before:
-                candidates.append((attempt, path))
-    for _, path in sorted(candidates, reverse=True):
+    for path in _earlier_logs(out_dir, "agy", before):
         try:
             lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         except OSError:
@@ -262,7 +255,6 @@ class AntigravityWorker:
     ) -> WorkerTurn:
         out_dir = out_dir.resolve()
         final_path = out_dir / f"r{round}.final.md"
-        log_path = out_dir / f"r{round}.agy.jsonl"
         builtins = BUILTIN_QUOTA_PATTERNS if self.config.quota_builtin_patterns else ()
         parser = EventParser(
             unavailable_patterns=tuple(
@@ -275,14 +267,7 @@ class AntigravityWorker:
         stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            attempt = 1
-            while True:
-                try:
-                    log = log_path.open("x", encoding="utf-8", newline="")
-                    break
-                except FileExistsError:
-                    attempt += 1
-                    log_path = out_dir / f"r{round}.{attempt}.agy.jsonl"
+            log, attempt = _open_attempt_log(out_dir, round, "agy")
             with log:
                 final_path.unlink(missing_ok=True)
                 if resume_session is not None:
@@ -329,6 +314,9 @@ class AntigravityWorker:
                 and parser.result_seen and not parser.errors
                 and not parser.quota and not parser.unavailable),
         )
+
+    def remaining_quota(self, *, abort: threading.Event | None = None) -> None:
+        return None
 
     def version(self) -> str | None:
         return _version(self.config.executable, self.config.encoding, self.config.env)

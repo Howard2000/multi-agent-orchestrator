@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 import time
 
-from orch import proc, scheduler
+from orch import ops, proc, scheduler
 from orch.config import Config
 from orch.pipeline import build_report, reopen_task
 from orch.states import State
@@ -26,6 +26,8 @@ def detect_manual_merges(config: Config, store: TaskStore) -> None:
     """Check approved commits against local base refs under the scheduler lock."""
     for record in store.list():
         meta = record.meta
+        if meta.get("integrating") is not None:
+            continue
         migrate = (record.state == State.MERGED and meta.get("merged") is False
                    and not meta.get("manual") and meta.get("merged_via") != "manual"
                    and not meta.get("r06_migrated"))
@@ -48,6 +50,8 @@ def detect_manual_merges(config: Config, store: TaskStore) -> None:
         ref = commit or f"refs/heads/{meta['branch']}"
         try:
             tip = git(["rev-parse", "--verify", f"refs/heads/{base}"], project.repo).strip()
+            if not commit:
+                ref = git(["rev-parse", "--verify", ref], project.repo).strip()
             # Empty iff ref is reachable from tip. Git errors (e.g. a missing
             # object or an unavailable repo) must not demote a legacy task.
             outside_base = git(["rev-list", "-1", ref, f"^{tip}", "--"], project.repo)
@@ -63,7 +67,7 @@ def detect_manual_merges(config: Config, store: TaskStore) -> None:
             # base's current checkout (if any) says nothing about it — record no directory.
             target = None
             fields = {"migrated": True} if migrate else {}
-            record.update(merged=True, merged_via="detected", merge_commit=tip, merge_dir=target,
+            record.update(commit=ref, merged=True, merged_via="detected", merge_commit=tip, merge_dir=target,
                           base_branch=base, **({"r06_migrated": True} if migrate else {}))
             if not migrate:
                 record.transition(State.MERGED, merged=True, merged_via="detected")
@@ -89,6 +93,13 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
     """Clean up dead drivers and queue eligible retries under the caller's scheduler lock."""
     changed: list[str] = []
     for record in store.list():
+        if record.state == State.REVIEW_PASSED:
+            reviews = record.events.read({"review"})
+            if reviews and reviews[-1].get("verdict") == "pass":
+                record.transition(State.AWAITING_HUMAN)
+                (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
+                changed.append(record.id)
+            continue
         if not _driver_gone(record, ignore_pid):
             continue
         killed = []

@@ -229,3 +229,9 @@ def test_cli_reopen(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
     else:
         assert "waiting for a worker slot" in output if waiting else "pid 12345" in output
     assert env.store.load(record.id).meta["resume_mode"] == "verify"
+
+
+def test_reopen_integrating(failed_approval: TaskRecord) -> None:
+    failed_approval.update(integrating={"branch": "dev/demo"})
+    with pytest.raises(StoreError, match="resume the run"):
+        pipeline.reopen_task(failed_approval)

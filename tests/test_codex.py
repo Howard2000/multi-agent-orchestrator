@@ -12,7 +12,8 @@ import psutil
 import pytest
 
 from orch.codex import CodexTurn, EventParser, build_args, run_turn
-from orch.config import CodexConfig, Profile
+from orch.config import CodexConfig, Profile, QuotaLimits
+from orch.quota import Credits, QuotaPause, QuotaWindow, RemainingQuota
 from orch.proc import ProcError, ProcResult, kill_tree, run_streaming
 from orch.workers import WorkerTurn
 from orch.workers.codex import CodexWorker, session_file
@@ -317,6 +318,152 @@ def assert_dead(pid: int) -> None:
     assert not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
 
 
+def test_remaining_quota(codex: CodexConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                         caplog: pytest.LogCaptureFixture) -> None:
+    log = tmp_path / "requests.jsonl"
+    pid = tmp_path / "server.pid"
+    codex.env.update(FAKE_CODEX_APP_LOG=str(log), FAKE_CODEX_APP_PID=str(pid),
+                     FAKE_CODEX_REQUIRE_ENV="DEMO", FAKE_CODEX_REQUIRE_VALUE="toy", DEMO="toy",
+                     FAKE_CODEX_RATE_LIMITS=json.dumps({
+                         "primary": {"usedPercent": 43, "windowDurationMins": 180, "resetsAt": 1800000000},
+                         "secondary": {"usedPercent": None, "resetsAt": None},
+                         "credits": {"hasCredits": True, "unlimited": False, "balance": "3.25"},
+                         "account": "demo-private-detail",
+                     }))
+    quota = CodexWorker(codex).remaining_quota()
+    assert quota == RemainingQuota((
+        QuotaWindow("primary", 43, 180, datetime.fromtimestamp(1800000000).astimezone()),
+        QuotaWindow("secondary", None, None, None),
+    ), Credits(True, False, "3.25"))
+    requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert [item["method"] for item in requests] == ["initialize", "initialized", "account/rateLimits/read"]
+    assert requests[0]["id"] != requests[-1]["id"]
+    assert_dead(int(pid.read_text(encoding="utf-8")))
+    assert "demo-private-detail" not in caplog.text + str(capsys.readouterr()) + repr(quota)
+    assert all(b"demo-private-detail" not in file.read_bytes() for file in tmp_path.rglob("*")
+               if file.is_file() and file != codex.wrapper)
+
+
+@pytest.mark.parametrize("limits,expected", [
+    ({"primary": None, "credits": None}, RemainingQuota(())),
+    ({"credits": {"balance": None}}, RemainingQuota((), Credits(None, None, None))),
+    ({"secondary": {"usedPercent": 0}}, RemainingQuota((QuotaWindow("secondary", 0, None, None),))),
+    ({"demo": 7}, None), (None, None),
+])
+def test_partial_quota(codex: CodexConfig, limits: dict | None, expected: RemainingQuota | None) -> None:
+    codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps(limits)
+    assert CodexWorker(codex).remaining_quota() == expected
+
+
+@pytest.mark.parametrize("mode", ["error", "exit", "garbage", "hang"])
+def test_app_server_failure(codex: CodexConfig, tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch,
+                            capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture) -> None:
+    pid = tmp_path / "server.pid"
+    codex.env.update(FAKE_CODEX_APP_MODE=mode, FAKE_CODEX_APP_PID=str(pid))
+    monkeypatch.setattr("orch.workers.codex._QUOTA_TIMEOUT_S", 2)
+    started = time.monotonic()
+    assert CodexWorker(codex).remaining_quota() is None
+    assert time.monotonic() - started < 10
+    assert_dead(int(pid.read_text(encoding="utf-8")))
+    assert "demo-private-detail" not in caplog.text + str(capsys.readouterr())
+
+
+@pytest.mark.parametrize("mode", ["exit-after-reply", "hang-after-reply"])
+def test_quota_survives_server_shutdown_failure(codex: CodexConfig, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    pid = tmp_path / "server.pid"
+    reset = int(time.time()) + 900
+    codex.env.update(FAKE_CODEX_APP_MODE=mode, FAKE_CODEX_APP_PID=str(pid),
+                     FAKE_CODEX_RATE_LIMITS=json.dumps({
+                         "primary": {"usedPercent": 100, "windowDurationMins": 240, "resetsAt": reset},
+                     }))
+    monkeypatch.setattr("orch.workers.codex._QUOTA_TIMEOUT_S", 2)
+    started = time.monotonic()
+    quota = CodexWorker(codex).remaining_quota()
+    assert time.monotonic() - started < 10
+    assert_dead(int(pid.read_text(encoding="utf-8")))
+    assert quota == RemainingQuota((QuotaWindow("primary", 100, 240, datetime.fromtimestamp(reset).astimezone()),))
+
+
+@pytest.mark.parametrize("mode", ["ok", "quota_failed_event"])
+def test_quota_monitor_finishes_after_turn_exit(codex: CodexConfig, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    message = "429 Too Many Requests. Resets at 2099-04-06T08:00:00Z"
+    codex.env.update(FAKE_CODEX_MODE=mode, FAKE_CODEX_QUOTA_MESSAGE=message)
+
+    def stream(args: list[str], **kwargs: Any) -> ProcResult:
+        result = run_streaming(args, **kwargs)
+        assert result.exit_code == 0 and not result.aborted
+        stop = kwargs["abort"]
+        stop.pause = QuotaPause(datetime.now().astimezone() + timedelta(days=3), "late pause")
+        stop.set()
+        return result
+
+    monkeypatch.setattr("orch.workers.codex.run_streaming", stream)
+    turn = invoke(codex, tmp_path, timeout_s=10)
+    assert not turn.unavailable and not turn.aborted and not turn.quota_window_full
+    if mode == "ok":
+        assert turn.ok and not turn.quota and turn.quota_reset_at is None
+        assert turn.final_message == "Hello worker"
+    else:
+        assert not turn.ok and turn.quota and turn.quota_message == message
+        assert turn.quota_reset_at == datetime.fromisoformat("2099-04-06T08:00:00+00:00")
+
+
+@pytest.mark.parametrize("used,allow", [(100, False), (100, True), (88, False)])
+def test_in_turn_quota(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                       used: int, allow: bool) -> None:
+    monkeypatch.setattr("orch.workers.codex._QUOTA_INTERVAL_S", 0.15)
+    pid = tmp_path / "server.pid"
+    reset = int(time.time()) + 900
+    stop = used == 100 and not allow
+    codex.use_credits = allow
+    codex.quota_limits = QuotaLimits(short=80)
+    codex.env.update(FAKE_CODEX_MODE="hang" if stop else "slow", FAKE_CODEX_APP_PID=str(pid),
+                     FAKE_CODEX_RATE_LIMITS=json.dumps({
+                         "primary": {"usedPercent": used, "windowDurationMins": 240, "resetsAt": reset},
+                     }))
+    turn = invoke(codex, tmp_path, timeout_s=10)
+    assert turn.ok != stop and turn.quota == stop and not turn.aborted and not turn.unavailable
+    assert pid.exists() != allow
+    if stop:
+        assert turn.session_id and turn.quota_reset_at == datetime.fromtimestamp(reset).astimezone()
+        assert "100%" in (turn.quota_message or "")
+        assert_dead(int(pid.read_text(encoding="utf-8")))
+    for file in (tmp_path / "rounds").iterdir():
+        assert "demo-private-detail" not in file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("during_turn", [False, True])
+def test_abort_quota_check(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                           during_turn: bool) -> None:
+    pid = tmp_path / "server.pid"
+    codex.env.update(FAKE_CODEX_APP_MODE="hang", FAKE_CODEX_APP_PID=str(pid), FAKE_CODEX_MODE="hang")
+    monkeypatch.setattr("orch.workers.codex._QUOTA_INTERVAL_S", 0.15)
+    abort = threading.Event()
+
+    def cancel() -> None:
+        deadline = time.monotonic() + 6
+        while not pid.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+        abort.set()
+
+    thread = threading.Thread(target=cancel)
+    thread.start()
+    started = time.monotonic()
+    try:
+        if during_turn:
+            turn = invoke(codex, tmp_path, timeout_s=12, abort=abort)
+            assert turn.aborted and not turn.quota
+        else:
+            assert CodexWorker(codex).remaining_quota(abort=abort) is None
+    finally:
+        thread.join()
+    assert time.monotonic() - started < 10
+    assert_dead(int(pid.read_text(encoding="utf-8")))
+
+
 def test_timeout_kills_tree(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FAKE_CODEX_MODE", "hang")
     started = time.monotonic()
@@ -394,10 +541,10 @@ def test_zero_exit_status_and_turn_totals(
     assert turn.ok is (event_type != "turn.failed")
     assert turn.errors == ["reported error"]
     assert turn.final_message == "Final from file"
-    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (20, 4, 8, 2)
+    assert (turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out) == (10, 2, 4, 1)
 
 
-def test_parser_usage_summed() -> None:
+def test_parser_keeps_last_usage() -> None:
     parser = EventParser()
     event = {"type": "turn.completed", "usage": {
         "input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 4, "reasoning_output_tokens": 1,
@@ -405,7 +552,85 @@ def test_parser_usage_summed() -> None:
     for _ in range(2):
         assert parser.feed(json.dumps(event)) == {"kind": "usage", "tokens_in": 10,
             "tokens_cached_in": 2, "tokens_out": 4, "tokens_reasoning_out": 1}
-    assert (parser.tokens_in, parser.tokens_cached_in, parser.tokens_out, parser.tokens_reasoning_out) == (20, 4, 8, 2)
+    assert (parser.tokens_in, parser.tokens_cached_in, parser.tokens_out, parser.tokens_reasoning_out) == (10, 2, 4, 1)
+
+
+def attempt(
+    codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    number: int, *totals: tuple[int, int, int, int],
+    session: str = "demo", resume: str | None = "demo",
+) -> tuple[int, int, int, int]:
+    """Stream session totals, or simulate a timeout before completion if there are none."""
+    def stream(args: list[str], **kwargs: Any) -> ProcResult:
+        feed = kwargs["on_stdout_line"]
+        feed(json.dumps({"type": "thread.started", "thread_id": session}) + "\n")
+        for inputs, cached, outputs, reasoning in totals:
+            feed(json.dumps({"type": "turn.completed", "usage": {
+                "input_tokens": inputs, "cached_input_tokens": cached,
+                "output_tokens": outputs, "reasoning_output_tokens": reasoning,
+            }}) + "\n")
+        return ProcResult(0 if totals else None, not totals, False, 0.1)
+
+    monkeypatch.setattr("orch.workers.codex.run_streaming", stream)
+    turn = run_turn(codex, PROFILE, "demo", cwd=tmp_path, sandbox="workspace-write",
+                    out_dir=tmp_path / "rounds", round=number, resume_session=resume)
+    return turn.tokens_in, turn.tokens_cached_in, turn.tokens_out, turn.tokens_reasoning_out
+
+
+def test_resumed_session_totals(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rounds = [
+        attempt(codex, tmp_path, monkeypatch, 1, (150000, 10000, 4011, 200), resume=None),
+        attempt(codex, tmp_path, monkeypatch, 2, (153000, 12000, 4667, 250)),
+        attempt(codex, tmp_path, monkeypatch, 3, (155000, 13000, 5379, 300)),
+    ]
+    assert [i - c + o for i, c, o, _ in rounds] == [144011, 1656, 1712]
+    assert rounds[1:] == [(3000, 2000, 656, 50), (2000, 1000, 712, 50)]
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_repeated_attempt(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                          completed: bool) -> None:
+    attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), resume=None)
+    totals = [(15, 3, 6, 2), (20, 4, 8, 3)] if completed else []
+    first = attempt(codex, tmp_path, monkeypatch, 2, *totals)
+    assert first == ((10, 2, 4, 2) if completed else (0, 0, 0, 0))
+    path = tmp_path / "rounds/r2.codex.jsonl"
+    original = path.read_bytes()
+    retry = attempt(codex, tmp_path, monkeypatch, 2, (25, 5, 10, 4))
+    assert path.read_bytes() == original and path.with_name("r2.2.codex.jsonl").is_file()
+    assert retry == ((5, 1, 2, 1) if completed else (15, 3, 6, 3))
+    assert attempt(codex, tmp_path, monkeypatch, 3, (30, 6, 12, 5)) == (5, 1, 2, 1)
+
+
+def test_prior_total_skips_other_sessions_and_later_rounds(
+    codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempt(codex, tmp_path, monkeypatch, 9, (10, 2, 4, 1), resume=None)
+    attempt(codex, tmp_path, monkeypatch, 10, (20, 4, 8, 2))
+    attempt(codex, tmp_path, monkeypatch, 11, (25, 5, 9, 2), session="other", resume=None)
+    attempt(codex, tmp_path, monkeypatch, 13, (40, 8, 16, 4))
+    assert attempt(codex, tmp_path, monkeypatch, 12, (30, 6, 12, 3)) == (10, 2, 4, 1)
+
+
+def test_interrupted_round(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), resume=None)
+    killed = attempt(codex, tmp_path, monkeypatch, 2)
+    last = attempt(codex, tmp_path, monkeypatch, 3, (30, 6, 12, 3))
+    assert killed == (0, 0, 0, 0)
+    assert tuple(map(sum, zip(first, killed, last))) == (30, 6, 12, 3)
+
+
+@pytest.mark.parametrize("prior,session,total", [
+    (None, "demo", (20, 4, 8, 2)),
+    ("other", "demo", (20, 4, 8, 2)),
+    ("demo", "other", (20, 4, 8, 2)),
+    ("demo", "demo", (20, 4, 8, 0)),  # Only reasoning restarted.
+])
+def test_use_reported_total(codex: CodexConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                            prior: str | None, session: str, total: tuple[int, int, int, int]) -> None:
+    if prior:
+        attempt(codex, tmp_path, monkeypatch, 1, (10, 2, 4, 1), session=prior, resume=None)
+    assert attempt(codex, tmp_path, monkeypatch, 2, total, session=session) == total
 
 
 @pytest.mark.parametrize("line", [

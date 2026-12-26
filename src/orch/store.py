@@ -1,11 +1,13 @@
 """Filesystem-backed task specifications, metadata, and event logs."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+import shutil
+from tempfile import NamedTemporaryFile, mkdtemp
 import time
 from typing import Any
 
@@ -115,6 +117,40 @@ class TaskStore:
     def __init__(self, data_dir: Path) -> None:
         self.tasks_dir = data_dir / "tasks"
 
+    def publish(self, spec: TaskSpec, profile: str, initialize: Callable[[TaskRecord], None]) -> TaskRecord:
+        """Stage a submission under the queue lock. Only the final rename makes it runnable."""
+        directory = self.tasks_dir / spec.id
+        try:
+            self.tasks_dir.mkdir(parents=True, exist_ok=True)
+            for stale in self.tasks_dir.glob(".submit-*"):
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale)
+            interrupted = directory.exists()
+            if interrupted:
+                if directory.is_symlink() or not directory.is_dir():
+                    raise StoreError(f"{directory}: task id {spec.id!r} already exists")
+                if (directory / "meta.json").exists():
+                    if self.load(spec.id).meta.get("state") != State.DRAFT.value:
+                        raise StoreError(f"{directory}: task id {spec.id!r} already exists")
+                elif any(not p.is_file() or (p.name not in {"task.md", ".meta.lock"} and p.suffix != ".tmp")
+                         for p in directory.iterdir()):
+                    raise StoreError(f"{directory}: missing meta.json, unexpected files in task directory")
+
+            staging = Path(mkdtemp(prefix=".submit-", dir=self.tasks_dir))
+            record = self._draft(spec, profile, staging)
+            initialize(record)
+            if interrupted:
+                # Never leave a half-deleted draft at the final name.
+                retired = staging.with_name(staging.name + ".old")
+                _replace_with_retry(directory, retired)
+                shutil.rmtree(retired)
+            _replace_with_retry(staging, directory)
+        except OSError as exc:
+            raise StoreError(f"{directory}: {exc}") from exc
+        record.dir = directory
+        record.events.path = directory / "events.jsonl"
+        return record
+
     def create(self, spec: TaskSpec, profile: str) -> TaskRecord:
         directory = self.tasks_dir / spec.id
         try:
@@ -123,6 +159,9 @@ class TaskStore:
             raise StoreError(f"{directory}: task id {spec.id!r} already exists") from exc
         except OSError as exc:
             raise StoreError(f"{directory}: {exc}") from exc
+        return self._draft(spec, profile, directory)
+
+    def _draft(self, spec: TaskSpec, profile: str, directory: Path) -> TaskRecord:
         try:
             if spec.source is not None:
                 text = spec.source.read_text(encoding="utf-8")
@@ -154,6 +193,8 @@ class TaskStore:
         path = directory / "meta.json"
         try:
             meta = json.loads(read_text_with_retry(path))
+            if not isinstance(meta, dict):
+                raise ValueError("meta.json must be a JSON object")
         except (OSError, UnicodeError, ValueError) as exc:
             raise StoreError(f"{path}: {exc}") from exc
         return TaskRecord(task_id, directory, meta, EventLog(directory / "events.jsonl", task_id))
@@ -164,5 +205,13 @@ class TaskStore:
     def list(self) -> list[TaskRecord]:
         if not self.tasks_dir.exists():
             return []
-        records = [self.load(path.name) for path in sorted(self.tasks_dir.iterdir()) if path.is_dir()]
+        records = []
+        for path in sorted(self.tasks_dir.iterdir()):
+            if path.name.startswith(".") or not path.is_dir():
+                continue
+            try:
+                records.append(self.load(path.name))
+            except StoreError as exc:
+                if not isinstance(exc.__cause__, FileNotFoundError):
+                    raise
         return sorted(records, key=lambda record: datetime.fromisoformat(record.meta["created"]))

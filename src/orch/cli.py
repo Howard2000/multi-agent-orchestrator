@@ -38,13 +38,13 @@ from orch.plan.importer import import_csv
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
-from orch.quota import clear_worker, worker_blocks
+from orch.quota import RemainingQuota, clear_worker, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
 from orch.server_state import ServerError, ServerState, live_process, read_state
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError
-from orch.workers import get_worker
+from orch.workers import configured_worker, get_worker
 from orch.worktree import (
     SandboxDelete, Worktree, WorktreeError, diff,
     export_commit_patch, git, open_worktree, remove_worktree,
@@ -60,8 +60,8 @@ class _ConsoleEvents(EventLog):
 
 
 class _ConsoleStore(TaskStore):
-    def create(self, spec: TaskSpec, profile: str) -> TaskRecord:
-        record = super().create(spec, profile)
+    def _draft(self, spec: TaskSpec, profile: str, directory: Path) -> TaskRecord:
+        record = super()._draft(spec, profile, directory)
         print(f"{record.id}: draft", flush=True)
         record.events = _ConsoleEvents(record.events.path, record.id)
         return record
@@ -212,7 +212,7 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
         _submitted(result, args.json)
     else:
         print(_json({"id": result.id, "state": result.state.value}) if args.json else
-              f"{result.id}: {result.state.value}")
+              f"{result.id}: {result.state.value}. The reviewer has no objection. A pass permits no violations.")
     return 0
 
 
@@ -226,13 +226,13 @@ def _print_acceptance(view: dict[str, Any]) -> None:
         print(f"Usage: {run.get('usage', {})}  Budgets: {run.get('budgets', {})}")
     else:
         print("Run: none")
-    print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit")
+    print("Task\tTitle\tVerified\tReviews\tVerdict\tTokens\tMerge commit\tMethod\tBy")
     for task in view["tasks"]:
         verified = str(task["verified"])
         if origin := task.get("reused_from"):
             verified += f" (reused from {origin['task']}, round {origin['round']})"
         print(task["task"], task["title"], verified, task["review_rounds"], task["last_review_verdict"],
-              task["tokens_billable"], task["merge_commit"], sep="\t")
+              task["tokens_billable"], task["merge_commit"], task.get("method") or "-", task.get("by") or "-", sep="\t")
     if view.get("warning"):
         print(view["warning"])
     print("Commits" + (" (newest 200)" if view["truncated"] else ""))
@@ -277,8 +277,10 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
                 raise integration.IntegrationError("not accepted: milestone id did not match")
         result = integration.accept(config, store, args.project, branch, by="cli", partial=args.partial)
         print(f"Merged {result['merge_commit']} in {result['merge_dir']}")
-        if warning := result.get("cleanup_warning"):
-            print(warning, file=sys.stderr)
+        for deleted in result["deleted_branches"]:
+            print(f"Deleted branch {deleted}")
+        for warning in result["warnings"]:
+            print(f"Warning: {warning}", file=sys.stderr)
         return 0
     if action == "stop":
         directory = autopilot.stop(config, args.project)
@@ -420,11 +422,15 @@ def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Name
     if not args.yes:
         print(f"{task_id}: {preview.title}\nBranch: {preview.branch} → {preview.base_branch} ({preview.merge_method})")
         print(preview.diffstat)
+    for finding in preview.findings:
+        print(f"Approval permits · {finding.text}")
+    if not args.yes:
         _confirm_approval(task_id)
     result = ops.approve(config, store, task_id, merge=args.merge, mark_merged=args.mark_merged,
                          commit=args.commit, keep_worktree=args.keep_worktree, message=args.message,
-                         by="cli", services=ops.ApprovalServices(export_commit_patch, remove_worktree,
-                                                                write_task_note, _sandbox_delete))
+                         permits=preview.permits, by="cli",
+                         services=ops.ApprovalServices(export_commit_patch, remove_worktree,
+                                                       write_task_note, _sandbox_delete))
     if result.marked_merged:
         print(f"Commit: {result.commit}\nMarked merged")
     else:
@@ -459,6 +465,8 @@ def _merge(config: Config, store: TaskStore, task_id: str, args: argparse.Namesp
 
 
 def _clean(config: Config, record: TaskRecord, args: argparse.Namespace) -> int:
+    if record.meta.get("integrating") is not None:
+        raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state not in TERMINAL and record.state != State.APPROVED:
         raise StoreError(f"{record.id}: cannot clean state {record.state.value}")
     project = config.project(record.meta["project"])
@@ -724,6 +732,69 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
             tray = False
     return server.run_server(config, host=host, port=port, schedule_interval=interval,
                              open_browser=args.open, tray=tray)
+
+
+def _quota_text(quota: RemainingQuota | None) -> str:
+    if quota is None:
+        return "unknown"
+    parts = []
+    for window in quota.windows:
+        used = f"{window.used_percent}%" if window.used_percent is not None else "unknown"
+        reset = window.resets_at.isoformat() if window.resets_at else "unknown"
+        length = f" ({window.duration_mins} min)" if window.duration_mins else ""
+        parts.append(f"{window.name}{length} {used} used, resets {reset}")
+    if not parts:
+        parts.append("no windows")
+    credits = quota.credits
+    if credits is None:
+        parts.append("credits unknown")
+    else:
+        def flag(value: bool | None) -> str:
+            return "unknown" if value is None else str(value).lower()
+
+        parts.append(f"credits {credits.balance or 'unknown'}, has_credits={flag(credits.has_credits)}, "
+                     f"unlimited={flag(credits.unlimited)}")
+    return " | ".join(parts)
+
+
+def _quota_command(config: Config, args: argparse.Namespace) -> int:
+    directory = config.server.data_dir
+    if args.clear is not None:
+        try:
+            cleared = clear_worker(directory, args.clear)
+        except OSError as exc:
+            print(f"Could not clear quota block for {args.clear}: {exc}", file=sys.stderr)
+            return 1
+        note = ("The next check will pause again if the window is still full. "
+                "Set use_credits: true to allow credits at the 100% limit.")
+        if args.json:
+            print(_json(dict(worker=args.clear, cleared=cleared, note=note)))
+        else:
+            print(f"{'Cleared' if cleared else 'No'} quota block for {args.clear}.")
+            print(note)
+        return 0
+    quotas = {name: configured_worker(settings).remaining_quota() for name, settings in config.workers.items()}
+    blocks = worker_blocks(directory, datetime.now().astimezone())
+    if args.json:
+        workers = {
+            name: dict(use_credits=config.workers[name].use_credits,
+                       remaining_quota=asdict(quota) if quota is not None else None)
+            for name, quota in quotas.items()
+        }
+        print(json.dumps(dict(blocks=[asdict(block) for block in blocks], workers=workers),
+                         ensure_ascii=False, indent=2, default=datetime.isoformat))
+        return 0
+    if blocks:
+        print("WORKER\tUNTIL\tTASK\tMESSAGE")
+        for block in blocks:
+            message = " ".join(block.message.split())
+            print(f"{block.worker}\t{block.until.isoformat()}\t{block.task}\t{message}")
+    else:
+        print("No worker quota blocks.")
+    print("WORKER\tUSE_CREDITS\tREMAINING QUOTA")
+    for name, quota in quotas.items():
+        print(f"{name}\t{str(config.workers[name].use_credits).lower()}\t{_quota_text(quota)}")
+    return 0
 
 
 def _doctor_table(report: DoctorReport) -> None:
@@ -1058,7 +1129,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     submit.add_argument("--base", metavar="BRANCH")
     submit.add_argument("--json", action="store_true")
     submit.add_argument("--ignore-deps", action="store_true")
-    quota = commands.add_parser("quota", help="List or clear worker quota blocks")
+    quota = commands.add_parser("quota", help="Show worker usage and quota blocks or clear a block")
+    quota.add_argument("--json", action="store_true")
     quota.add_argument("--clear", metavar="WORKER")
     scheduling = commands.add_parser("schedule", help="Start waiting tasks in available worker slots")
     scheduling.add_argument("--json", action="store_true")
@@ -1071,7 +1143,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     review = commands.add_parser("review", help="Pass a task or request changes")
     review.add_argument("id")
     verdict = review.add_mutually_exclusive_group(required=True)
-    verdict.add_argument("--pass", dest="pass_review", action="store_true")
+    verdict.add_argument("--pass", dest="pass_review", action="store_true",
+                         help="The reviewer has no objection. A pass permits no violations.")
     verdict.add_argument("--request-changes", type=Path)
     review.add_argument("--by", default="claude")
     review.add_argument("--json", action="store_true")
@@ -1294,26 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Warning: {warning}", file=sys.stderr)
             return 0
         if args.command == "quota":
-            if args.clear is not None:
-                try:
-                    cleared = clear_worker(config.server.data_dir, args.clear)
-                except OSError as exc:
-                    print(f"Could not clear quota block for {args.clear}: {exc}", file=sys.stderr)
-                    return 1
-                if cleared:
-                    print(f"Cleared quota block for {args.clear}.")
-                else:
-                    print(f"No quota block for {args.clear}.")
-                return 0
-            blocks = worker_blocks(config.server.data_dir, datetime.now().astimezone())
-            if blocks:
-                print("WORKER\tUNTIL\tTASK\tMESSAGE")
-                for block in blocks:
-                    message = " ".join(block.message.split())
-                    print(f"{block.worker}\t{block.until.isoformat()}\t{block.task}\t{message}")
-            else:
-                print("No worker quota blocks.")
-            return 0
+            return _quota_command(config, args)
         store = (_ConsoleStore if args.command == "run" else TaskStore)(config.server.data_dir)
         if args.command in {"autopilot", "_autopilot"}:
             try:

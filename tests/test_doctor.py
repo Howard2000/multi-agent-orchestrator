@@ -19,12 +19,12 @@ from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capab
 from orch.pipeline import resolve_validation_mode
 from orch.proc import ProcResult
 from orch.workers.codex import CodexWorker
-from orch.worktree import ORCH_TMP, git, open_worktree, remove_worktree
+from orch.worktree import ORCH_TMP, WorktreeError, git, open_worktree, remove_worktree
 from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
 NAMES = ["sandbox", "worker_version", "repo", "worktree", "sandbox_write", "sandbox_build", "host_build",
-         "sandbox_tests", "artifacts"]
+         "sandbox_tests", "artifacts", "remaining_quota"]
 
 
 @pytest.fixture
@@ -214,7 +214,7 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     project = env.config.project("demo")
     project.tests = [CommandTest("smoke", '{python} -c "print(456)"')]
     report = run_doctor(env.config, "demo")
-    assert statuses(report) == dict(zip(NAMES, ["ok", "ok", "ok", "ok", "ok", "ok", "skip", "ok", "ok"]))
+    assert statuses(report) == dict(zip(NAMES, ["ok", "ok", "ok", "ok", "ok", "ok", "skip", "ok", "ok", "warn"]))
     assert report.capabilities == {"sandbox_write": True, "sandbox_build": True, "sandbox_tests": True}
     path = capabilities_path(env.config, "demo")
     assert path.parent == env.config.server.data_dir / "capabilities"
@@ -266,7 +266,7 @@ def test_configured_checks_enable_auto_validation(env: PipelineEnv) -> None:
         CheckSpec("smoke", '{python} -c "print(123)"'),
     ]
     report = run_doctor(env.config, "demo")
-    assert [entry.name for entry in report.checks] == [*NAMES[:5], "sandbox_checks", "host_checks", "artifacts"]
+    assert [entry.name for entry in report.checks] == [*NAMES[:5], "sandbox_checks", "host_checks", "artifacts", "remaining_quota"]
     sandbox, host = report.checks[5:7]
     assert sandbox.status == "ok" and host.status == "skip"
     assert "compile: ok (exit=0" in sandbox.detail and "smoke: ok (exit=0" in sandbox.detail
@@ -405,6 +405,23 @@ def test_suggestion_limit() -> None:
                                       [f"objects/{i}.bin" for i in range(6)])
     assert len(suggestions) == 50
     assert suggestions == sorted(suggestions)
+
+
+@pytest.mark.parametrize("limits,readable", [
+    ({"primary": {"usedPercent": 17, "resetsAt": 1800000000}}, True),
+    ({"primary": {"usedPercent": 100, "resetsAt": None}}, False),
+    ({"credits": {"balance": "2.50"}}, False),
+    (None, False),
+])
+def test_remaining_quota_probe(env: PipelineEnv, limits: dict | None, readable: bool) -> None:
+    env.config.codex.env["FAKE_CODEX_RATE_LIMITS"] = json.dumps(limits)
+    report = run_doctor(env.config, "demo", build=False)
+    probe = next(check for check in report.checks if check.name == "remaining_quota")
+    if readable:
+        assert probe.status == "ok" and "readable" in probe.detail
+    else:
+        assert probe.status == "warn" and "credits may be spent" in probe.detail
+    assert "demo-private-detail" not in capabilities_path(env.config, "demo").read_text(encoding="utf-8")
 
 
 def test_profile_override(env: PipelineEnv) -> None:
@@ -547,7 +564,9 @@ def test_cli_no_build(env: PipelineEnv, capsys: pytest.CaptureFixture[str], json
     output = capsys.readouterr().out
     if json_output:
         report = json.loads(output)
-        assert all(check["status"] == "skip" for check in report["checks"][NAMES.index("sandbox_build"):])
+        assert all(check["status"] == "skip" for check in
+                   report["checks"][NAMES.index("sandbox_build"):NAMES.index("remaining_quota")])
+        assert report["checks"][-1]["status"] == "warn" and "credits may be spent" in report["checks"][-1]["detail"]
         assert report["capabilities"] == {"sandbox_write": True, "sandbox_build": None, "sandbox_tests": None}
     else:
         assert "CHECK\tSTATUS\tDURATION\tDETAIL" in output
@@ -583,6 +602,31 @@ def test_cli_sigint_cleans_up(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
     assert all(check["status"] == "skip" for check in report["checks"][1:])
     assert signal.getsignal(signal.SIGINT) == previous
     assert_removed(env)
+
+
+@pytest.mark.parametrize("prepare", [True, False])
+def test_git_without_attr_source(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, prepare: bool) -> None:
+    project = env.config.project("demo")
+    if prepare:
+        project.prepare = [PrepareSpec("demo")]
+    probes: list[str] = []
+
+    def old_git(args: list[str], cwd: Path) -> str:
+        if args[0].startswith("--attr-source="):
+            probes.append(args[0])
+            raise WorktreeError("unknown option")
+        return git(args, cwd)
+
+    monkeypatch.setattr(doctor, "git", old_git)
+    report = run_doctor(env.config, "demo", build=False)
+    repo = next(entry for entry in report.checks if entry.name == "repo")
+    if prepare:
+        assert probes == ["--attr-source=HEAD"]
+        assert repo.status == "fail" and "prepare requires Git" in repo.detail
+        assert "--attr-source" in repo.detail and "Upgrade Git" in repo.detail
+    else:
+        assert repo.status == "ok" and not probes
+        assert all(entry.status != "fail" for entry in report.checks)
 
 
 @pytest.mark.parametrize("mode", ["ok", "fail", "legacy", "disabled"])
