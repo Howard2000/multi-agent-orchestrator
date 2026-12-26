@@ -14,10 +14,12 @@ milestones:
   - { id: MS-packs, title: "Review packs, open issues and a replaceable reviewer", due: 2027-01-22 }
   - { id: MS-real, title: "Real projects, part 1: prepare commands, less repeated work, preflight", due: 2027-02-08 }
   - { id: MS-fixes, title: "Fixes before 0.3.0: token counts, safe merges, recovery, no paid credits" }
-  - { id: MS-fixes2, title: "Small gaps found by reviewing MS-fixes, before the trial" }
+  - { id: MS-fixes2, title: "Small gaps found by reviewing MS-fixes" }
+  # 0.3.0 (decided on 2026-12-27): MS-recovery, MS-onboard, MS-cross, then a rehearsal by hand on a throwaway project
+  # in another language. The trial on a real project comes after the release.
+  - { id: MS-recovery, title: "Interrupted work continues cleanly, and open issues stay visible" }
   - { id: MS-onboard, title: "Install once, and let the agent set up a project" }
-  # Postponed on 2026-12-25: real gaps, but nobody has met them in use. The trial on a real project decides.
-  - { id: MS-postponed, title: "Postponed until a real project shows the need" }
+  - { id: MS-cross, title: "Another vendor checks task descriptions and whole milestones" }
   # Shelved on 2026-12-24: more user interface does not help the goal of a small, pluggable core.
   - { id: MS-map, title: "Project map as a Settings tour (shelved)" }
   - { id: MS-mcp, title: "MCP server (L1 only)", due: 2027-01-14 }
@@ -79,8 +81,8 @@ tasks:
   - { id: O-044, milestone: MS-fixes, title: "Check a merge before the integration branch moves", depends_on: [O-021] }
   - { id: O-047, milestone: MS-fixes, title: "Only a person permits a violation or an unseen mixture of dependencies", depends_on: [O-044] }
   - { id: O-045, milestone: MS-fixes, title: "Recovery without gaps: submissions, dead drivers, current settings, budgets", depends_on: [O-043, O-044] }
-  - { id: O-048, milestone: MS-postponed, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047] }
-  - { id: O-046, milestone: MS-postponed, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
+  - { id: O-048, milestone: MS-recovery, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047] }
+  - { id: O-046, milestone: MS-recovery, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
   # Codex goes on with paid credits at the end of its usage window, without an error (found 2026-12-25).
   - { id: O-049, milestone: MS-fixes, title: "Wait for the usage window instead of spending paid credits", depends_on: [O-042] }
   # Every round waits for the full suite, which grew from 12 to 22 minutes (2026-12-25). The start date puts it first.
@@ -92,3 +94,6 @@ tasks:
   - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }
   - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038] }
   - { id: O-040, milestone: MS-onboard, title: "Onboarding led by the agent: guide, init, propose, and a person's approval of the commands", depends_on: [O-038, O-041] }
+  # Cross-checks between vendors (docs/cross-review.md). The descriptions still have to be written by hand.
+  - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts" }
+  - { id: O-053, milestone: MS-cross, title: "Another vendor checks a whole milestone before a person accepts it", depends_on: [O-052] }

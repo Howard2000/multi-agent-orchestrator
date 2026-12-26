@@ -13,12 +13,18 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Next: 0.3.0
 
-1. **Last small fixes** (O-051): five gaps found while reviewing the fixes below as a whole. The most important one: changes that a person makes after approving a task must never be deleted.
-2. **Trial on a real project**: orch has mostly developed itself so far. No new features before it. The trial decides which of the [remaining ideas](docs/real-projects.md) and the postponed tasks are needed, and which existing features can go.
-3. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
+0.3.0 is complete with these four steps. Nothing else is added to it.
+
+1. **Clean continuation, and notes that do not get lost** (O-048, O-046): rework or an installation that was interrupted continues cleanly and only a limited number of times. A problem that a review leaves for later stays visible until someone closes it.
+2. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
+3. **Cross-checks between vendors** ([design](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions get this check before the work starts, and whole milestones before a person accepts them. In two trials on whole milestones, two vendors found 25 problems, and only 2 of them were found by both.
+4. **Rehearsal**: a small throwaway project in another language, from the installation to an accepted milestone. orch has mostly developed itself so far.
+
+After the release comes the **trial on a real project**. It decides which of the [remaining ideas](docs/real-projects.md) are needed, and which existing features can go.
 
 ## Done since 0.2.1
 
+- **Changes after an approval are safe**: what a person edits after approving a task is never deleted, and a short network failure no longer stops a run (O-051).
 - **Fixes from the first long runs**: the tokens of resumed rounds count once, a resumed run uses the current configuration and budgets, a hanging test no longer counts as passed, and merged branches are cleaned up. A merge is checked before the integration branch moves, and a change that violates the rules needs the approval of a person. Interrupted runs continue without losing or repeating work in more cases.
 - **No surprise costs**: orch waits for the next usage window of Codex instead of spending paid credits, unless you allow them.
 - **Faster feedback**: orch's own test suite runs in parallel, in 6 minutes instead of 22.
@@ -50,15 +56,9 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Later
 
-- **Cross-checks between vendors** ([draft](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. In two trials on whole milestones, two vendors found 25 problems, and only 2 of them were found by both. For task descriptions, the first trial replaced the design of one of them. Next come fixed places for both checks in the workflow.
 - **Adapters that describe themselves**: capabilities, models and effort levels come from each agent's adapter, so that a new agent needs no change in the core.
 - **Rules per task, as far as the trial shows a need**: writable paths, named resources, questions to a person, a limit on work waiting for a person.
 - **MCP server**: L1 operations as MCP tools for planner agents; approve and merge are never exposed.
-
-## Postponed until the trial shows a need
-
-- **Interrupted rework and installations** (O-048): a limit and a clean continuation when a process dies in the middle of one. Until then a person may have to step in.
-- **Open issues that stay open until someone closes them** (O-046): today a note reaches its task once.
 
 ## Not planned yet
 
