@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from orch import claude_hook, cli, ops, pipeline
+from orch import claude_hook, cli, integration, ops, pipeline
 from orch.pipeline import drive_task
 from orch.states import State
 from orch.store import StoreError, TaskRecord
@@ -55,6 +55,26 @@ def test_approve(ready: tuple, keep: bool, capsys: pytest.CaptureFixture[str]) -
     out = capsys.readouterr().out
     # The hint names the checkout that has the base branch (it may be another git worktree).
     assert "Run: orch merge T1" in out and str(wt.repo) in out
+
+
+@pytest.fixture
+def integration_ready(ready: tuple[PipelineEnv, TaskRecord, Worktree]) -> tuple[PipelineEnv, TaskRecord, Worktree]:
+    env, record, _ = ready
+    entry = integration.create(env.config, "demo", "M1", by="cli")
+    record.update(base_branch=entry.branch)
+    record.events.append("audit", round=record.round, violations=[])
+    return ready
+
+
+def test_second_approval_keeps_worktree(integration_ready: tuple[PipelineEnv, TaskRecord, Worktree]) -> None:
+    env, record, wt = integration_ready
+    args = env.config, env.store, record.id
+    ops.approve(*args, by="cli")
+    assert env.store.load(record.id).meta["kept_for_integration"]
+    record.update(state="awaiting_human")
+    ops.approve(*args, by="cli", keep_worktree=True)
+    assert not env.store.load(record.id).meta["kept_for_integration"]
+    assert integration.merge_task(*args).ok and wt.path.is_dir()
 
 
 def test_only_previewed_findings_are_permitted(ready: tuple[PipelineEnv, TaskRecord, Worktree]) -> None:

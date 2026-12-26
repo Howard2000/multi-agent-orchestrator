@@ -20,7 +20,7 @@ from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, WorktreeError, commit_tree, create_worktree, git
 from test_autopilot import plan
-from test_pipeline import PipelineEnv, configure_install, pipeline_env, unstable_command
+from test_pipeline import PipelineEnv, configure_install, pipeline_env, set_acceptance, unstable_command
 
 
 def tip(directory: Path, ref: str = "HEAD") -> str:
@@ -218,6 +218,48 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert accepted["deleted_branches"] == [wt.branch, registered.branch] and not accepted["warnings"]
     assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
     assert env.store.load(record.id).meta["branch_deleted"]
+
+
+@pytest.mark.parametrize("detected", [False, True])
+@pytest.mark.parametrize("keep,edited", [(False, False), (False, True), (True, False), (True, True)])
+def test_approved_worktree_cleanup(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                   ready: tuple[TaskRecord, Worktree], keep: bool, edited: bool,
+                                   detected: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    args = env.config, env.store, record.id
+    approval = ops.approve(*args, by="cli", keep_worktree=keep)
+    target = Path(registered.worktree)
+    if edited:
+        (wt.path / "answer.txt").write_bytes(b"later")
+        (wt.path / "new.txt").write_bytes(b"new")
+    if detected:
+        git(["merge", "--ff-only", approval.commit], target)
+    assert integration.merge_task(*args).ok
+    final = env.store.load(record.id)
+    assert final.state == State.MERGED and (final.meta["merged_via"] == "detected") == detected
+    assert (target / "answer.txt").read_text(encoding="utf-8") == "fixed\n" and not (target / "new.txt").exists()
+    assert wt.path.exists() == (keep or edited)
+    if edited:
+        assert (wt.path / "answer.txt").read_bytes() == b"later"
+        assert (wt.path / "new.txt").read_bytes() == b"new"
+        if not keep:
+            assert final.meta["worktree_removed"] is False
+            error = record.events.read({"error"})[-1]
+            assert error["reason"] == "worktree_kept" and error["path"] == str(wt.path)
+            warning = capsys.readouterr().err
+            assert "Warning:" in warning and str(wt.path) in warning
+
+
+def test_worktree_comparison_failure(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
+    record, wt = ready
+    args = pipeline_env.config, pipeline_env.store, record.id
+    ops.approve(*args, by="cli")
+    with patch.object(ops, "_has_extra_changes", side_effect=WorktreeError("cannot compare")):
+        assert integration.merge_task(*args).ok
+    assert wt.path.is_dir() and pipeline_env.store.load(record.id).meta["worktree_removed"] is False
+    error = record.events.read({"error"})[-1]
+    assert error["reason"] == "worktree_kept" and "cannot compare" in error["message"]
 
 
 @pytest.mark.parametrize("method", ["merge-commit", "squash", "rebase"])
@@ -958,6 +1000,45 @@ def test_merged_dependencies(pipeline_env: PipelineEnv, registered: IntegrationB
         assert Path(result.logs[1]).name == "verify.installed.log"
 
 
+@pytest.mark.parametrize("case", [
+    "added", "extended", "unchanged", "accepted", "digest_only", "reverted", "reconfigured",
+])
+def test_approved_prepare_inputs(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                 ready: tuple[TaskRecord, Worktree], case: str) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    args = env.config, env.store, record.id
+    if case in {"accepted", "digest_only", "reverted", "reconfigured"}:
+        configure_install(env)
+        digest = prepare.digest(project.prepare, wt.path)
+        record.update(accepted_prepare=digest)
+        if case != "digest_only":
+            record.update(accepted_prepare_blobs=prepare.normalized_inputs(project.prepare, wt, digest))
+        if case == "reverted":
+            git(["restore", "answer.txt"], wt.path)
+            (wt.path / "demo.txt").write_bytes(b"other change")
+    elif case == "extended":
+        configure_install(env, "protected.txt")
+    ops.approve(*args, by="cli")
+    if case == "extended":
+        project.prepare[0].inputs.append("answer.txt")
+    elif case in {"unchanged", "reconfigured"}:
+        configure_install(env, "protected.txt")
+    elif case == "added":
+        configure_install(env)
+    target = Path(registered.worktree)
+    result = integration.merge_task(*args)
+    if case in {"added", "extended"}:
+        assert result.failure == "dependency_merge" and not result.logs
+        assert env.store.load(record.id).state == State.APPROVED and tip(target) == registered.base_commit
+        assert not (target / "installed.tmp").exists()
+        finding, = record.events.read({"error"})[-1]["findings"]
+        assert finding["key"].startswith("dependency:") and "answer.txt" in finding["text"]
+    else:
+        assert result.ok and result.verified and (target / "installed.tmp").is_file()
+
+
 @pytest.mark.parametrize("case", ["input", "forbidden", "different", "new_finding"])
 def test_merge_rename_requires_permission_before_install(pipeline_env: PipelineEnv, registered: IntegrationBranch,
                                                         ready: tuple[TaskRecord, Worktree], case: str) -> None:
@@ -1057,6 +1138,29 @@ def test_approved_violation_disables_reuse(pipeline_env: PipelineEnv, ready: tup
     assert [event["name"] for event in record.events.read({"check"})] == ["unit"]
 
 
+@pytest.mark.parametrize("needs_setup", [False, True])
+def test_requested_check_runs_last(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree],
+                                   needs_setup: bool) -> None:
+    env = pipeline_env
+    record, _ = ready
+    args = env.config, env.store, record.id
+    set_acceptance(replace(env, spec=record.dir / "task.md"), ["check: setup"])
+    setup = '''{python} -c "from pathlib import Path; Path('demo.tmp').touch()"'''
+    unit = '''{python} -c "from pathlib import Path; assert Path('demo.tmp').exists()"'''
+    env.config.project("demo").checks = [
+        CheckSpec("setup", setup, run="requested"),
+        CheckSpec("unit", unit if needs_setup else env.command),
+    ]
+    record.events.append("audit", round=record.round, violations=["HEAD moved"])
+    ops.approve(*args, by="cli", permits=ops.approval_preview(*args).permits)
+    result = integration.merge_task(*args)
+    checks = [event["name"] for event in record.events.read({"check"})]
+    if needs_setup:
+        assert result.failure == "integration_verify_failed" and checks == ["unit"]
+    else:
+        assert result.ok and checks == ["unit", "setup"]
+
+
 def test_rename_counts_both_paths(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree]) -> None:
     env = pipeline_env
     record, wt = ready
@@ -1139,6 +1243,24 @@ def test_branch_during_check(pipeline_env: PipelineEnv, registered: IntegrationB
         assert tip(target) == (other if outcome == "move" else pre)
         assert not record.events.read({"merge"})
     assert not integration.get(env.config, project, registered.branch).busy
+
+
+def test_edited_worktree_during_publication(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                            ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, wt = ready
+    args = env.config, env.store, record.id
+    ops.approve(*args, by="cli")
+    with patch.object(integration, "_finish_merge", side_effect=Interrupted), pytest.raises(Interrupted):
+        integration.merge_task(*args)
+    (wt.path / "answer.txt").write_bytes(b"later")
+    (wt.path / "new.txt").write_bytes(b"new")
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    final = env.store.load(record.id)
+    assert final.state == State.MERGED and final.meta["worktree_removed"] is False
+    assert (Path(registered.worktree) / "answer.txt").read_text(encoding="utf-8") == "fixed\n"
+    assert (wt.path / "answer.txt").read_bytes() == b"later"
+    assert (wt.path / "new.txt").read_bytes() == b"new"
 
 
 @pytest.mark.parametrize("method", MERGE_METHODS)

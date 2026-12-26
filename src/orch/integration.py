@@ -23,7 +23,7 @@ from orch.states import State
 from orch.store import TaskRecord, TaskStore, _replace_with_retry
 from orch.worktree import (
     Worktree, WorktreeError, branch_checkout, changed_entries, check_merge_target, create_worktree, export_commit_patch,
-    git, glob_match, in_place, merge_detached, merge_into_base, open_worktree, remove_worktree, verify_branch_name,
+    git, glob_match, in_place, merge_detached, merge_into_base, open_worktree, verify_branch_name,
 )
 
 
@@ -413,7 +413,8 @@ def _verify(config: Config, project: Project, target: Path, out: Path,
         except Exception as exc:
             return "prepare", str(log), str(exc)
 
-    for group in runner.check_groups(project.checks_for(requested)):
+    checks = sorted(project.checks_for(requested), key=lambda spec: spec.run != "always")
+    for group in runner.check_groups(checks):
         first = group[0]
         try:
             lock = (FileLock(test_lock_path(config.server.data_dir, project.name), timeout=None, abort=abort)
@@ -608,9 +609,8 @@ def _finish_merge(config: Config, project: Project, entry: IntegrationBranch, re
                for e in record.events.read({"merge"})):
         record.events.append("merge", by=pending["by"], source="integration", base=branch,
                              commit=commit, merge_commit=merged, method=method, **verification)
-    if not record.meta.get("worktree_removed"):
-        wt = ops._approval_worktree(project, record)
-        ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
+    ops._merge_cleanup(config, project, record, ops._approval_worktree(project, record),
+                       human_approved=pending.get("human_approved", False))
     if "diffstat" in pending:
         ops._approval_note(config, record, pending["diffstat"])
     (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
@@ -723,14 +723,30 @@ def _path_findings(project: Project, pre: str, merged: str) -> list[ops.Finding]
     return findings
 
 
+def _verify_approved_inputs(project: Project, record: TaskRecord, wt: Worktree) -> None:
+    commit = record.meta["commit"]
+    # An earlier acceptance can outlive a revert or a change to prepare.inputs.
+    try:
+        prepare.verify_commit(project.prepare, wt, commit, None, None)
+        return
+    except WorktreeError:
+        accepted = record.meta.get("accepted_prepare")
+        if not accepted:
+            raise
+    blobs = record.meta.get("accepted_prepare_blobs")
+    if blobs is None and wt.path.is_dir() and prepare.digest(project.prepare, wt.path) == accepted:
+        # Older acceptances recorded only the working-file digest.
+        blobs = prepare.normalized_inputs(project.prepare, wt, accepted)
+    prepare.verify_commit(project.prepare, wt, commit, blobs, accepted)
+
+
 def _detected_merge(config: Config, project: Project, record: TaskRecord, wt: Worktree,
                     branch: str, tip: str) -> IntegrationResult:
     record.update(merged=True, merged_via="detected", merge_commit=tip, merge_dir=None)
     record.transition(State.MERGED, merged=True, merged_via="detected")
     record.events.append("merge", by="auto", method="detected", merge_dir=None,
                          commit=tip, base=branch, source="detected")
-    if record.meta.get("kept_for_integration") and not record.meta.get("worktree_removed"):
-        ops._approval_cleanup(config, project, record, wt, [], remove_worktree, ops.sandbox_delete)
+    ops._merge_cleanup(config, project, record, wt)
     (record.dir / "report.md").write_text(ops.task_report(record), encoding="utf-8")
     return IntegrationResult(record.id, branch, record.meta["commit"], tip, False, True, None, [])
 
@@ -785,6 +801,11 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
             note = {}
             if approved:
                 commit = record.meta["commit"]
+                if project.prepare:
+                    try:
+                        _verify_approved_inputs(project, record, wt)
+                    except (OSError, WorktreeError) as exc:
+                        findings.append(ops.Finding(f"dependency:commit:{commit}", str(exc)))
             else:
                 # A blocked task input normally transitions to dependency_change.
                 # Keep an outstanding audit decision in front of that transition.

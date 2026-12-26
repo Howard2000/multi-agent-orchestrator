@@ -8,6 +8,8 @@ import pytest
 from orch.quota import BUILTIN_QUOTA_PATTERNS, WorkerBlock, block_worker, clear_worker, match_quota, parse_reset
 from orch.config import QuotaLimits
 from orch.quota import QuotaWindow, RemainingQuota, quota_pause, worker_block, worker_blocks
+from orch.workers import check_worker_quota, configured_worker
+from test_pipeline import PipelineEnv, pipeline_env
 
 
 LOCAL = timezone(timedelta(hours=8))
@@ -144,6 +146,28 @@ def test_expired_and_unknown_quota() -> None:
         QuotaWindow("primary", 100, None, None),
         QuotaWindow("secondary", None, 300, NOW + timedelta(hours=1)),
     )), NOW) is None
+
+
+@pytest.mark.parametrize("readback", ["missing", "extended", "later"])
+def test_full_window_survives_readback(pipeline_env: PipelineEnv, readback: str) -> None:
+    config = pipeline_env.config
+    worker = configured_worker(config.codex)
+    reset = NOW + timedelta(hours=1)
+    quota = RemainingQuota((QuotaWindow("primary", 100, 300, reset),))
+    until = reset + timedelta(seconds=config.limits.quota_margin_s)
+    later = WorkerBlock(worker.name, until + timedelta(hours=1), "other window", "T2")
+    if readback == "extended":
+        # The writer sees a later deadline even when the reader cannot.
+        until = block_worker(config.server.data_dir, later.worker, later.until, later.message, later.task)
+    result = later if readback == "later" else None
+    with patch.object(worker, "remaining_quota", return_value=quota), \
+            patch("orch.workers.worker_block", side_effect=[None, result]):
+        block = check_worker_quota(config, worker, "T1", lambda: NOW, None)
+    if readback == "later":
+        assert block == later
+    else:
+        assert block and block.until == until and block.task == "T1"
+        assert block.worker == worker.name and "primary" in block.message
 
 
 def test_worker_block_retries_permission_error(tmp_path: Path) -> None:

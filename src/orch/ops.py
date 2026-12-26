@@ -484,6 +484,24 @@ def _approval_cleanup(config: Config, project: Project, record: TaskRecord,
         record.update(worktree_removed=True, cleanup_pending=False)
 
 
+def _merge_cleanup(config: Config, project: Project, record: TaskRecord, wt: Worktree, *,
+                   human_approved: bool = True) -> None:
+    if record.meta.get("worktree_removed") or (human_approved and not record.meta.get("kept_for_integration")):
+        return
+    try:
+        exclude = set(record.meta.get("validation_outputs", []))
+        artifacts = record.meta.get("artifact_paths", project.artifact_paths)
+        if wt.path.exists() and _has_extra_changes(wt, record.meta["commit"], exclude, artifacts):
+            raise WorktreeError(f"changes beyond recorded commit {record.meta['commit']}")
+    except Exception as exc:
+        message = f"Keeping worktree {wt.path}: {exc}"
+        print(f"Warning: {message}", file=sys.stderr)
+        record.update(worktree_removed=False)
+        record.events.append("error", reason="worktree_kept", path=str(wt.path), message=message)
+        return
+    _approval_cleanup(config, project, record, wt, [], remove_worktree, sandbox_delete)
+
+
 def _approval_record(store: TaskStore, task_id: str, *, mark_merged: bool) -> TaskRecord:
     record = _load(store, task_id)
     if record.state != State.AWAITING_HUMAN and not (mark_merged and record.state == State.APPROVED):
@@ -691,8 +709,7 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
         record.events.append("merge", by=by, method=method, merge_dir=target,
                              commit=commit, base=base, source="merge")
         record.events.append("human", by=by, action="merge", merge_method=method, merge_dir=target)
-        if record.meta.get("kept_for_integration") and not record.meta.get("worktree_removed"):
-            _approval_cleanup(config, project, record, wt, [], remove_worktree, sandbox_delete)
+        _merge_cleanup(config, project, record, wt)
         _finish_branch_cleanup(project, record)
         try:
             (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
@@ -862,10 +879,8 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
         detail = f"; commit {retained} retained" if retained else ""
         raise StoreError(f"{record.id}: approval failed{detail}; state unchanged: {exc}") from exc
     delete_branch = (merge or mark_merged) and _delete_after_merge(config, project, wt, base)
-    record.update(branch_deleted=False, branch_delete_pending=delete_branch)
-    if retain:
-        record.update(kept_for_integration=True)
-    elif not keep_worktree:
+    record.update(branch_deleted=False, branch_delete_pending=delete_branch, kept_for_integration=retain)
+    if not retain and not keep_worktree:
         _approval_cleanup(config, project, record, wt, skipped, services.remove, services.sandbox)
     if not mark_merged:
         record.update(merged=merge, base_branch=base)
