@@ -38,7 +38,8 @@ _CLAUDE_PERMANENT = re.compile(
 )
 _CLAUDE_UNAVAILABLE = re.compile(
     r"overloaded|\b(?:529|50[0234])\b|connection (?:was )?(?:reset|refused|timed out)"
-    r"|network (?:is )?unreachable|\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH)\b", re.I,
+    r"|network (?:is )?unreachable|\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH"
+    r"|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH)\b", re.I,
 )
 
 
