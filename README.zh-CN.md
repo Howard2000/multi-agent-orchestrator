@@ -126,6 +126,10 @@ TUI 有五个视图。**Tasks** 提供可筛选的任务列表、状态灯和任
 
 Worker 的额度用尽时，受影响的任务会暂停。额度刷新后，如果已有会话，任务会在同一会话中继续。
 
+默认情况下，orch 会等待 Codex 的用量窗口重置，以免消耗付费点数。每轮开始前检查一次，执行期间每两分钟检查一次。两次检查之间仍可能超出额度。若 Codex 的实验性查询接口不可用，任务会继续执行，可能消耗点数。`orch doctor demo` 和 Autopilot 启动或恢复时都会提示查询是否可用。用 `orch quota` 查看暂停记录、各窗口的用量、重置时间和点数，加上 `--json` 可获取两部分数据。即使使用 `orch quota --clear codex` 清除暂停记录，下次检查仍会在窗口已满时暂停。
+
+将 `workers.codex.use_credits` 设为 `true` 可允许使用付费点数。每个 worker 都可以设置 `quota_limits.short` 和 `quota_limits.long`，分别适用于不足一天的窗口和一天及以上的窗口。两者均按已用百分比设置，取值为 1 到 100 的整数，默认均为 100。较低的阈值只在每轮开始前生效，即使允许使用点数也会暂停。多个窗口达到阈值时，等待最晚的重置时间加上 `limits.quota_margin_s`。Autopilot 在提交任务前会检查所选 worker 的额度。若该 worker 已暂停，则直接使用已有的暂停记录。若需等待的时间超过 `limits.quota_max_wait_h`，Autopilot 会停止运行，不提交该任务。请在提示的时间之后恢复运行。
+
 ## Autopilot
 
 Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 Claude Code 补写缺失的任务说明，默认也由 Claude Code 审查改动。审查通过后，Autopilot 会把任务合入该里程碑的集成分支并验证。

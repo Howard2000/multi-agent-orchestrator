@@ -40,9 +40,19 @@ CASES = {
     "integration_verify_failed:T-7": "failed unit. The merge was not published",
     "integration_error:T-7": "integration branch",
     "reviewer_quota:T-7": "quota",
+    "worker_quota:demo": "Resume after the reset",
     "planner_error:T-7": "review failed",
     "error:T-7": "plan.yaml",
 }
+
+
+def test_worker_quota_explanation(tmp_path: Path) -> None:
+    history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
+    history.append("autopilot", step="stopped", reason="worker_quota:demo",
+                   message="demo quota is blocked until 2099-04-06T08:00:00+00:00. Resume after the reset.")
+    result = explain(run_data("worker_quota:demo"), TaskStore(tmp_path))
+    assert "2099-04-06T08:00:00+00:00" in result.summary and "Resume after" in result.summary
+    assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]
 
 
 def test_every_produced_reason_has_a_case() -> None:

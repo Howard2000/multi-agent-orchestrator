@@ -126,6 +126,10 @@ Install the Windows tray and notifications with `uv sync --extra app`, then choo
 
 When a worker runs out of quota, affected tasks pause until the window resets and reuse the existing session if available.
 
+By default, orch waits for Codex usage windows to reset before spending paid credits. It checks before each turn and every two minutes during a turn. Usage can cross the limit between checks. If the experimental Codex query fails, work continues and credits may be spent. Check `orch doctor demo` or the notice at Autopilot start or resume. `orch quota` shows active pauses, window usage, reset times and credits. Add `--json` for both blocks and worker readings. Clearing a block with `orch quota --clear codex` leaves the next check in effect.
+
+Set `workers.codex.use_credits: true` to allow paid credits. The optional `quota_limits.short` and `quota_limits.long` settings on each worker are percentages used from 1 to 100, both defaulting to 100. Short windows last less than a day. A lower limit pauses new turns even when credits are allowed. When several windows reach their limits, orch waits for the latest reset plus `limits.quota_margin_s`. Before submitting a task, Autopilot checks the selected worker’s quota, reusing any active pause. If the wait would exceed `limits.quota_max_wait_h`, Autopilot stops without submitting the task. Resume after the indicated time.
+
 ## Autopilot
 
 Autopilot works through a planned milestone one task at a time. It uses headless Claude Code to draft missing specs and, by default, review changes. It then merges and verifies reviewed tasks on the milestone's integration branch.

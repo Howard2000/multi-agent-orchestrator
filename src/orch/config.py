@@ -85,6 +85,12 @@ _DEFAULT_SANDBOX_ERROR_PATTERNS = (
 )
 
 
+@dataclass(frozen=True)
+class QuotaLimits:
+    short: int = 100
+    long: int = 100
+
+
 @dataclass
 class CodexConfig:
     wrapper: Path
@@ -103,6 +109,8 @@ class CodexConfig:
     quota_builtin_patterns: bool = True
     quota_after: int = 2
     home: Path | None = None
+    use_credits: bool = False
+    quota_limits: QuotaLimits = field(default_factory=QuotaLimits)
 
     def codex_home(self) -> Path:
         """Resolve the session directory root for display.
@@ -124,6 +132,8 @@ class ClaudeCodeConfig:
     permission_mode: str = "acceptEdits"
     encoding: str = "utf-8"
     env: dict[str, str] = field(default_factory=dict)
+    use_credits: bool = False
+    quota_limits: QuotaLimits = field(default_factory=QuotaLimits)
 
 
 @dataclass
@@ -138,6 +148,8 @@ class AntigravityConfig:
     unavailable_patterns: list[str] = field(default_factory=lambda: list(_DEFAULT_UNAVAILABLE_PATTERNS))
     quota_patterns: list[str] = field(default_factory=list)
     quota_builtin_patterns: bool = True
+    use_credits: bool = False
+    quota_limits: QuotaLimits = field(default_factory=QuotaLimits)
 
 
 WorkerConfig = CodexConfig | ClaudeCodeConfig | AntigravityConfig
@@ -416,6 +428,12 @@ class _Reader:
             self.fail(key, "must be a nonnegative integer" if allow_zero else "must be a positive integer")
         return value
 
+    def percentage(self, key: str, default: int) -> int:
+        value = self.integer(key, default)
+        if value > 100:
+            self.fail(key, "must be between 1 and 100")
+        return value
+
     def boolean(self, key: str, default: bool) -> bool:
         value = self.data.get(key, default)
         if type(value) is not bool:
@@ -649,7 +667,13 @@ def parse_config(data: dict, source: Path) -> Config:
         entries.append(("codex", root.section("codex"), True))
     for name, c, legacy in entries:
         kind = "codex" if legacy else c.choice("type", ("codex", "claude-code", "antigravity"))
-        common_keys = {"common_args", "encoding", "env"} | (set() if legacy else {"type"})
+        common_keys = {"common_args", "encoding", "env", "use_credits", "quota_limits"}
+        if not legacy:
+            common_keys.add("type")
+        use_credits = c.boolean("use_credits", False)
+        limits_reader = _Reader(c.data.get("quota_limits", {}), c.source, f"{c.prefix}.quota_limits")
+        limits_reader.reject_unknown({"short", "long"})
+        quota_limits = QuotaLimits(limits_reader.percentage("short", 100), limits_reader.percentage("long", 100))
         environment = c.environment("env")
         if kind == "codex":
             c.reject_unknown(common_keys | {"wrapper", "prompt_via_stdin",
@@ -677,6 +701,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 sandbox_error_patterns=c.regexes("sandbox_error_patterns", _DEFAULT_SANDBOX_ERROR_PATTERNS),
                 env=environment,
                 home=home_reader.path("home", expand=True) if "home" in c.data else None,
+                use_credits=use_credits, quota_limits=quota_limits,
             )
         elif kind == "antigravity":
             c.reject_unknown(common_keys | {"executable", "mode", "sandbox",
@@ -694,6 +719,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 unavailable_patterns=c.regexes("unavailable_patterns", _DEFAULT_UNAVAILABLE_PATTERNS),
                 quota_patterns=c.regexes("quota_patterns", ()),
                 quota_builtin_patterns=c.boolean("quota_builtin_patterns", True),
+                use_credits=use_credits, quota_limits=quota_limits,
             )
         else:
             c.reject_unknown(common_keys | {"wrapper", "executable", "permission_mode"})
@@ -710,6 +736,7 @@ def parse_config(data: dict, source: Path) -> Config:
                 name, executable, c.strings("common_args"),
                 c.string("permission_mode", "acceptEdits"), c.string("encoding", "utf-8"),
                 environment,
+                use_credits=use_credits, quota_limits=quota_limits,
             )
     p = root.section("profiles")
     if not p.data:

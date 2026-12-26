@@ -189,6 +189,9 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
             summary += f" ({detail})"
         return Explanation(f"{summary}. Correct the reported problem before resuming.", log,
                            [show if kind == "integration_error" else progress, resume])
+    if kind == "worker_quota":
+        message = stopped.get("message") or f"{argument} quota wait exceeds the task limit. Resume after the reset."
+        return Explanation(message, log, [resume])
     if kind in {"reviewer_quota", "planner_error"} and error.get("kind") == "quota":
         reset = f" Quota resets at {error['reset_at']}." if error.get("reset_at") else ""
         return Explanation(f"The next quota wait for {subject} exceeds the run limit "

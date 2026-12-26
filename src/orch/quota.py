@@ -13,6 +13,7 @@ import time
 from typing import Literal
 from urllib.parse import quote
 
+from orch.config import QuotaLimits
 from orch.locks import LockError, file_write_lock, read_text_with_retry
 
 
@@ -144,6 +145,55 @@ def parse_reset(message: str, now: datetime) -> datetime | None:
             if reset > now:
                 return reset
     return None
+
+
+@dataclass(frozen=True)
+class QuotaWindow:
+    name: str
+    used_percent: float | None
+    duration_mins: int | None
+    resets_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Credits:
+    has_credits: bool | None
+    unlimited: bool | None
+    balance: str | None
+
+
+@dataclass(frozen=True)
+class RemainingQuota:
+    windows: tuple[QuotaWindow, ...]
+    credits: Credits | None = None
+
+
+@dataclass(frozen=True)
+class QuotaPause:
+    reset_at: datetime
+    message: str
+
+
+def quota_pause(quota: RemainingQuota | None, now: datetime, *, use_credits: bool = False,
+                limits: QuotaLimits | None = None) -> QuotaPause | None:
+    """Choose the last reset among full windows. In-flight checks use the defaults."""
+    if quota is None:
+        return None
+    limits = limits or QuotaLimits()
+    pause = None
+    for window in quota.windows:
+        used, reset = window.used_percent, window.resets_at
+        if used is None or reset is None or reset <= now:
+            continue
+        minutes = window.duration_mins
+        # A missing length still allows enforcement at 100%.
+        limit = 100 if minutes is None else limits.short if minutes < 1440 else limits.long
+        if used < limit or (use_credits and limit == 100):
+            continue
+        if pause is None or reset > pause.reset_at:
+            length = f" ({minutes} min)" if minutes is not None else ""
+            pause = QuotaPause(reset, f"{window.name} window{length} at {used}% used. Credits are not used.")
+    return pause
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,8 @@ from unittest.mock import patch
 import pytest
 
 from orch.quota import BUILTIN_QUOTA_PATTERNS, WorkerBlock, block_worker, clear_worker, match_quota, parse_reset
-from orch.quota import worker_block, worker_blocks
+from orch.config import QuotaLimits
+from orch.quota import QuotaWindow, RemainingQuota, quota_pause, worker_block, worker_blocks
 
 
 LOCAL = timezone(timedelta(hours=8))
@@ -110,6 +111,39 @@ def test_past_creation_timestamp_with_retry_hint() -> None:
 ])
 def test_month_date_year_rollover(message: str, expected: datetime | None) -> None:
     assert parse_reset(message, NOW.replace(day=30)) == expected
+
+
+@pytest.mark.parametrize("short,long,limits,allow,expected", [
+    (100, 42, QuotaLimits(), False, "primary"),
+    (100, 100, QuotaLimits(), False, "secondary"),
+    (100, 100, QuotaLimits(), True, None),
+    (85, 51, QuotaLimits(85, 52), True, "primary"),
+    (85, 51, QuotaLimits(86, 51), False, "secondary"),
+    (85, 51, QuotaLimits(86, 52), False, None),
+    (100, 100, QuotaLimits(95, 100), True, "primary"),
+])
+def test_quota_pause(short: int, long: int, limits: QuotaLimits, allow: bool, expected: str | None) -> None:
+    first, last = NOW + timedelta(hours=1), NOW + timedelta(days=4)
+    quota = RemainingQuota((QuotaWindow("secondary", long, 1440, last),
+                            QuotaWindow("primary", short, 1439, first)))
+    pause = quota_pause(quota, NOW, use_credits=allow, limits=limits)
+    if expected is None:
+        assert pause is None
+    else:
+        assert pause and pause.reset_at == (first if expected == "primary" else last)
+        assert expected in pause.message and "credits are not used" in pause.message.lower()
+        assert f"{short if expected == 'primary' else long}%" in pause.message
+
+
+def test_expired_and_unknown_quota() -> None:
+    assert quota_pause(None, NOW) is None
+    assert quota_pause(RemainingQuota(()), NOW) is None
+    assert quota_pause(RemainingQuota((
+        QuotaWindow("primary", 100, 300, NOW - timedelta(minutes=2)),
+        QuotaWindow("secondary", 100, 300, NOW),
+        QuotaWindow("primary", 100, None, None),
+        QuotaWindow("secondary", None, 300, NOW + timedelta(hours=1)),
+    )), NOW) is None
 
 
 def test_worker_block_retries_permission_error(tmp_path: Path) -> None:

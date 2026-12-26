@@ -14,6 +14,47 @@ def emit(event: dict) -> None:
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
+def app_server() -> int:
+    mode = os.environ.get("FAKE_CODEX_APP_MODE", "ok")
+    if path := os.environ.get("FAKE_CODEX_APP_PID"):
+        Path(path).write_text(str(os.getpid()), encoding="utf-8")
+    if mode == "exit":
+        return 1
+
+    def read(method: str) -> dict:
+        request = json.loads(sys.stdin.readline())
+        assert request["method"] == method
+        if path := os.environ.get("FAKE_CODEX_APP_LOG"):
+            with Path(path).open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(request) + "\n")
+        return request
+
+    init = read("initialize")
+    assert all(init["params"]["clientInfo"][key] for key in ("name", "version"))
+    emit({"id": init["id"], "result": {"userAgent": "demo"}})
+    assert "id" not in read("initialized")
+    query = read("account/rateLimits/read")
+    emit({"method": "demo/notification", "params": {}})
+    print("demo-private-detail", file=sys.stderr, flush=True)
+    if mode == "hang":
+        time.sleep(60)
+    elif mode == "error":
+        emit({"id": query["id"], "error": {"message": "demo-private-detail"}})
+    elif mode == "garbage":
+        print("demo-private-detail", flush=True)
+    else:
+        limits = json.loads(os.environ.get("FAKE_CODEX_RATE_LIMITS", "null"))
+        if mode == "after-start" and not Path(os.environ["FAKE_CODEX_HISTORY"]).exists():
+            limits = None
+        emit({"id": query["id"], "result": {"rateLimits": limits, "account": "demo-private-detail"}})
+    assert sys.stdin.read() == ""
+    if mode == "exit-after-reply":
+        return 1
+    if mode == "hang-after-reply":
+        time.sleep(60)
+    return 0
+
+
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -22,6 +63,8 @@ def main() -> int:
             and os.environ.get(required) != os.environ.get("FAKE_CODEX_REQUIRE_VALUE")):
         print(f"required environment variable {required} was not set", file=sys.stderr)
         return 97
+    if argv == ["app-server"]:
+        return app_server()
     if argv == ["--version"]:
         print("codex-cli 0.167.0\nfake build details")
         return 0
@@ -110,6 +153,8 @@ def main() -> int:
     if mode != "unavailable_without_session":
         emit({"type": "thread.started", "thread_id": session})
     print("fake stderr: diagnostic", file=sys.stderr, flush=True)
+    if mode == "slow":
+        time.sleep(1)
     if mode in {"sandbox_error", "sandbox_stderr"}:
         if mode == "sandbox_error":
             emit({"type": "error", "message": "Setup helper exited with status 1"})

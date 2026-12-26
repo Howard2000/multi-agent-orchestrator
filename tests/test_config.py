@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, ConfigError, Limits, escalate, expand_env, load_config, parse_config, resolve_profile
+from orch.config import QuotaLimits
 from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, PrepareSpec, Project, TestSpec as Spec
 from orch.workers import get_worker, merge_env
 
@@ -160,6 +161,7 @@ def test_defaults(data: dict, tmp_path: Path) -> None:
     assert config.codex.encoding == "utf-8"
     assert config.codex.unavailable_patterns == ["at capacity", r"Reconnecting\.\.\. \d+/\d+"]
     assert config.codex.unavailable_after == 6
+    assert not config.codex.use_credits and config.codex.quota_limits == QuotaLimits(100, 100)
     assert config.codex.quota_patterns == []
     assert config.codex.quota_builtin_patterns and config.codex.quota_after == 2
     assert config.codex.sandbox_preflight is True
@@ -408,6 +410,37 @@ def test_planning_paths(data: dict, tmp_path: Path) -> None:
     data["projects"]["demo"]["planning_dir"] = 123
     with pytest.raises(ConfigError, match="planning_dir"):
         parse_config(data, source)
+
+
+def test_worker_quota_settings(data: dict, tmp_path: Path) -> None:
+    data["workers"] = {
+        "codex": {"type": "codex", **data.pop("codex"), "use_credits": True, "quota_limits": {"long": 72}},
+        "demo": {"type": "claude-code", "executable": "demo", "quota_limits": {"short": 81}},
+        "toy": {"type": "antigravity"},
+    }
+    for name in ("demo", "toy"):
+        data["profiles"][name] = {"worker": name, "model": "demo", "effort": "low"}
+    config = parse_config(data, tmp_path / "orch.yaml")
+    assert config.codex.use_credits and config.codex.quota_limits == QuotaLimits(100, 72)
+    assert config.workers["demo"].quota_limits == QuotaLimits(81, 100)
+    for name in ("demo", "toy"):
+        assert not config.workers[name].use_credits
+        assert get_worker(config, config.profile(name)).remaining_quota() is None
+
+
+@pytest.mark.parametrize("settings,field", [
+    ({"use_credits": "true"}, "use_credits"), ({"use_credits": 1}, "use_credits"),
+    ({"quota_limits": None}, "quota_limits"), ({"quota_limits": []}, "quota_limits"),
+    ({"quota_limits": {"short": 0}}, "quota_limits.short"),
+    ({"quota_limits": {"long": 101}}, "quota_limits.long"),
+    ({"quota_limits": {"short": True}}, "quota_limits.short"),
+    ({"quota_limits": {"long": 75.5}}, "quota_limits.long"),
+    ({"quota_limits": {"demo": 70}}, "quota_limits.demo"),
+])
+def test_invalid_quota_settings(data: dict, tmp_path: Path, settings: dict, field: str) -> None:
+    data["workers"] = {"codex": {"type": "codex", **data.pop("codex"), **settings}}
+    with pytest.raises(ConfigError, match=f"workers.codex.{field}"):
+        parse_config(data, tmp_path / "orch.yaml")
 
 
 def test_workers(data: dict, tmp_path: Path) -> None:

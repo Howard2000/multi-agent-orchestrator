@@ -38,13 +38,13 @@ from orch.plan.importer import import_csv
 from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
-from orch.quota import clear_worker, worker_blocks
+from orch.quota import RemainingQuota, clear_worker, worker_blocks
 from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
 from orch.server_state import ServerError, ServerState, live_process, read_state
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import TaskSpec, TaskSpecError
-from orch.workers import get_worker
+from orch.workers import configured_worker, get_worker
 from orch.worktree import (
     SandboxDelete, Worktree, WorktreeError, diff,
     export_commit_patch, git, open_worktree, remove_worktree,
@@ -734,6 +734,69 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
                              open_browser=args.open, tray=tray)
 
 
+def _quota_text(quota: RemainingQuota | None) -> str:
+    if quota is None:
+        return "unknown"
+    parts = []
+    for window in quota.windows:
+        used = f"{window.used_percent}%" if window.used_percent is not None else "unknown"
+        reset = window.resets_at.isoformat() if window.resets_at else "unknown"
+        length = f" ({window.duration_mins} min)" if window.duration_mins else ""
+        parts.append(f"{window.name}{length} {used} used, resets {reset}")
+    if not parts:
+        parts.append("no windows")
+    credits = quota.credits
+    if credits is None:
+        parts.append("credits unknown")
+    else:
+        def flag(value: bool | None) -> str:
+            return "unknown" if value is None else str(value).lower()
+
+        parts.append(f"credits {credits.balance or 'unknown'}, has_credits={flag(credits.has_credits)}, "
+                     f"unlimited={flag(credits.unlimited)}")
+    return " | ".join(parts)
+
+
+def _quota_command(config: Config, args: argparse.Namespace) -> int:
+    directory = config.server.data_dir
+    if args.clear is not None:
+        try:
+            cleared = clear_worker(directory, args.clear)
+        except OSError as exc:
+            print(f"Could not clear quota block for {args.clear}: {exc}", file=sys.stderr)
+            return 1
+        note = ("The next check will pause again if the window is still full. "
+                "Set use_credits: true to allow credits at the 100% limit.")
+        if args.json:
+            print(_json(dict(worker=args.clear, cleared=cleared, note=note)))
+        else:
+            print(f"{'Cleared' if cleared else 'No'} quota block for {args.clear}.")
+            print(note)
+        return 0
+    quotas = {name: configured_worker(settings).remaining_quota() for name, settings in config.workers.items()}
+    blocks = worker_blocks(directory, datetime.now().astimezone())
+    if args.json:
+        workers = {
+            name: dict(use_credits=config.workers[name].use_credits,
+                       remaining_quota=asdict(quota) if quota is not None else None)
+            for name, quota in quotas.items()
+        }
+        print(json.dumps(dict(blocks=[asdict(block) for block in blocks], workers=workers),
+                         ensure_ascii=False, indent=2, default=datetime.isoformat))
+        return 0
+    if blocks:
+        print("WORKER\tUNTIL\tTASK\tMESSAGE")
+        for block in blocks:
+            message = " ".join(block.message.split())
+            print(f"{block.worker}\t{block.until.isoformat()}\t{block.task}\t{message}")
+    else:
+        print("No worker quota blocks.")
+    print("WORKER\tUSE_CREDITS\tREMAINING QUOTA")
+    for name, quota in quotas.items():
+        print(f"{name}\t{str(config.workers[name].use_credits).lower()}\t{_quota_text(quota)}")
+    return 0
+
+
 def _doctor_table(report: DoctorReport) -> None:
     print("CHECK\tSTATUS\tDURATION\tDETAIL")
     for check in report.checks:
@@ -1066,7 +1129,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     submit.add_argument("--base", metavar="BRANCH")
     submit.add_argument("--json", action="store_true")
     submit.add_argument("--ignore-deps", action="store_true")
-    quota = commands.add_parser("quota", help="List or clear worker quota blocks")
+    quota = commands.add_parser("quota", help="Show worker usage and quota blocks or clear a block")
+    quota.add_argument("--json", action="store_true")
     quota.add_argument("--clear", metavar="WORKER")
     scheduling = commands.add_parser("schedule", help="Start waiting tasks in available worker slots")
     scheduling.add_argument("--json", action="store_true")
@@ -1303,26 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Warning: {warning}", file=sys.stderr)
             return 0
         if args.command == "quota":
-            if args.clear is not None:
-                try:
-                    cleared = clear_worker(config.server.data_dir, args.clear)
-                except OSError as exc:
-                    print(f"Could not clear quota block for {args.clear}: {exc}", file=sys.stderr)
-                    return 1
-                if cleared:
-                    print(f"Cleared quota block for {args.clear}.")
-                else:
-                    print(f"No quota block for {args.clear}.")
-                return 0
-            blocks = worker_blocks(config.server.data_dir, datetime.now().astimezone())
-            if blocks:
-                print("WORKER\tUNTIL\tTASK\tMESSAGE")
-                for block in blocks:
-                    message = " ".join(block.message.split())
-                    print(f"{block.worker}\t{block.until.isoformat()}\t{block.task}\t{message}")
-            else:
-                print("No worker quota blocks.")
-            return 0
+            return _quota_command(config, args)
         store = (_ConsoleStore if args.command == "run" else TaskStore)(config.server.data_dir)
         if args.command in {"autopilot", "_autopilot"}:
             try:

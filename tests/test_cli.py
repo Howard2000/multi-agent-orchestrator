@@ -358,20 +358,52 @@ def test_quota_listing_clear_and_status(pipeline_env: PipelineEnv, capsys: pytes
     record = env.store.create(parse_task(env.spec), "quick")
     record.transition(State.QUEUED)
     assert invoke(env, "quota") == 0
-    assert capsys.readouterr().out == "No worker quota blocks.\n"
+    output = capsys.readouterr().out
+    assert "No worker quota blocks." in output and "codex\tfalse\tunknown" in output
 
     until = datetime.now().astimezone() + timedelta(hours=1)
     block_worker(env.config.server.data_dir, "codex", until, "Rate limit reached", "T0")
     assert invoke(env, "quota") == 0
-    assert capsys.readouterr().out.splitlines() == [
+    assert capsys.readouterr().out.splitlines()[:2] == [
         "WORKER\tUNTIL\tTASK\tMESSAGE", f"codex\t{until.isoformat()}\tT0\tRate limit reached",
     ]
+    assert invoke(env, "quota", "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["blocks"][0]["until"] == until.isoformat()
+    assert data["workers"]["codex"] == {"use_credits": False, "remaining_quota": None}
     assert invoke(env, "status") == 0
     assert capsys.readouterr().out.splitlines()[-1].endswith("\tQUOTA")
     assert invoke(env, "quota", "--clear", "codex") == 0
-    assert capsys.readouterr().out == "Cleared quota block for codex.\n"
+    cleared = capsys.readouterr().out
+    assert "Cleared quota block for codex." in cleared and "pause again" in cleared and "use_credits" in cleared
     assert invoke(env, "status") == 0
     assert capsys.readouterr().out.splitlines()[-1].endswith("\tWAITING")
+
+
+def test_quota_readable_and_unused_workers(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    path = env.config.path
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw["workers"] = {"toy": {"type": "antigravity"}}
+    raw["codex"].update(use_credits=True, env={"FAKE_CODEX_RATE_LIMITS": json.dumps({
+        "primary": {"usedPercent": 45, "windowDurationMins": 180, "resetsAt": 1800000000},
+        "secondary": {"usedPercent": 72, "windowDurationMins": 10080, "resetsAt": 1800500000},
+        "credits": {"hasCredits": True, "unlimited": False, "balance": "4.75"},
+    })})
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert invoke(env, "quota") == 0
+    text = capsys.readouterr().out
+    reset = datetime.fromtimestamp(1800500000).astimezone().isoformat()
+    for term in ("toy\tfalse\tunknown", "codex\ttrue", "45%", "72%", "4.75", reset):
+        assert term in text
+    assert invoke(env, "quota", "--json") == 0
+    output = capsys.readouterr().out
+    assert "demo-private-detail" not in output
+    workers = json.loads(output)["workers"]
+    assert workers["toy"]["remaining_quota"] is None
+    assert workers["codex"]["use_credits"] is True
+    quota = workers["codex"]["remaining_quota"]
+    assert quota["windows"][1]["resets_at"] == reset and quota["credits"]["balance"] == "4.75"
 
 
 def test_run_status_report_diff_abort(pipeline_env: PipelineEnv,
@@ -628,6 +660,17 @@ def test_autopilot_bad_worker_path(autopilot_env: PipelineEnv, capsys: pytest.Ca
     error = capsys.readouterr().err
     assert f"- {keys} ({missing}): --version failed" in error
     assert not autopilot.list_runs(env.config) and not integration.list_branches(env.config)
+
+
+def test_autopilot_quota_notice(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
+                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    env = autopilot_env
+    make_plan(env)
+    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
+    assert "Codex credits may be spent" in capsys.readouterr().err
+    monkeypatch.setenv("FAKE_CODEX_RATE_LIMITS", '{"primary":{"usedPercent":50,"resetsAt":1800000000}}')
+    assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
+    assert "codex remaining quota is readable" in capsys.readouterr().err
 
 
 def test_autopilot_cli(autopilot_env: PipelineEnv,

@@ -315,6 +315,9 @@ class AntigravityWorker:
                 and not parser.quota and not parser.unavailable),
         )
 
+    def remaining_quota(self, *, abort: threading.Event | None = None) -> None:
+        return None
+
     def version(self) -> str | None:
         return _version(self.config.executable, self.config.encoding, self.config.env)
 
