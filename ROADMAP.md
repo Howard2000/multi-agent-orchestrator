@@ -15,7 +15,7 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 0.3.0 is complete with these four steps. Nothing else is added to it.
 
-1. **Clean continuation, and notes that do not get lost** (O-048, O-046): rework or an installation that was interrupted continues cleanly and only a limited number of times. A problem that a review leaves for later stays visible until someone closes it.
+1. **Clean continuation, and notes that do not get lost** (O-054, O-048, O-046): a merge no longer stops because a check process ended a moment early. Rework or an installation that was interrupted continues cleanly and only a limited number of times. A problem that a review leaves for later stays visible until someone closes it.
 2. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes.
 3. **Cross-checks between vendors** ([design](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions get this check before the work starts, and whole milestones before a person accepts them. In two trials on whole milestones, two vendors found 25 problems, and only 2 of them were found by both.
 4. **Rehearsal**: a small throwaway project in another language, from the installation to an accepted milestone. orch has mostly developed itself so far.

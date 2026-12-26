@@ -3,7 +3,7 @@
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## 项目现状
-M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-021…O-037、O-042…O-045、O-047、O-049…O-051 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置；下一步是 O-048、O-046（MS-recovery）；进度与下一批见 DESIGN.md §10 开头。新功能先对照 DESIGN.md 开头的“定位与取舍”。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
+M1–M3、R-01…R-06、M5-01…M5-05、O-001…O-012、O-015…O-020、O-021…O-037、O-042…O-045、O-047、O-049…O-051 已完成（0.2.1 已发布，之后的改动尚未发布）；O-013 已搁置；下一步是 O-054、O-048、O-046（MS-recovery）；进度与下一批见 DESIGN.md §10 开头。新功能先对照 DESIGN.md 开头的“定位与取舍”。设计以 [DESIGN.md](DESIGN.md) 为准，偏离设计需同步更新该文档。
 
 ## 命令
 系统无全局 python，一律经 `uv`（Python 3.14，`src/` 布局，包名 `orch`）：

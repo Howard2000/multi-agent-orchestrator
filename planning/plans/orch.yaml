@@ -81,7 +81,9 @@ tasks:
   - { id: O-044, milestone: MS-fixes, title: "Check a merge before the integration branch moves", depends_on: [O-021] }
   - { id: O-047, milestone: MS-fixes, title: "Only a person permits a violation or an unseen mixture of dependencies", depends_on: [O-044] }
   - { id: O-045, milestone: MS-fixes, title: "Recovery without gaps: submissions, dead drivers, current settings, budgets", depends_on: [O-043, O-044] }
-  - { id: O-048, milestone: MS-recovery, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047] }
+  # Found on 2026-12-27 by CI: 32 tests failed because a check process had ended a moment too early. It goes first.
+  - { id: O-054, milestone: MS-recovery, title: "A process that has already ended counts as stopped", start: 2026-12-27, days: 1 }
+  - { id: O-048, milestone: MS-recovery, title: "Interrupted rework and interrupted installations", depends_on: [O-045, O-047, O-054] }
   - { id: O-046, milestone: MS-recovery, title: "Open issues stay open until someone closes them", depends_on: [O-048] }
   # Codex goes on with paid credits at the end of its usage window, without an error (found 2026-12-25).
   - { id: O-049, milestone: MS-fixes, title: "Wait for the usage window instead of spending paid credits", depends_on: [O-042] }
