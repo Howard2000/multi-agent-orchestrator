@@ -45,7 +45,41 @@
 
 如果 `PATH` 中已有 Codex，填写 `wrapper: codex` 即可。在 Windows 上，orch 按顺序查找 `PATH` 中的绝对路径，在每个目录中依次尝试 `PATHEXT` 中的扩展名。只有当 `PATH` 中明确列出当前目录的绝对路径时，orch 才会搜索该目录。因此 `npm test` 可以直接启动 `npm.cmd`。运行 `orch doctor demo` 可查看选中的 Worker 路径及其他匹配项。如果各个版本的沙箱权限不同，可以在 `workers.codex.wrapper` 中指定所需的完整路径。
 
-## 安装
+## 在 Windows 上一次安装
+
+以普通用户身份在 PowerShell 5.1 或更高版本中运行以下命令。[安装脚本](scripts/install.ps1)使用 GitHub 最新发布所附的 wheel 文件。没有 wheel 时会停止。PyPI 上的 `orch` 属于另一个项目。
+
+```powershell
+irm https://raw.githubusercontent.com/Howard2000/multi-agent-orchestrator/main/scripts/install.ps1 | iex
+orch --version
+```
+
+脚本会在缺少 uv 时安装它，使用 uv 管理的 Python 3.14，安装 TUI 和托盘所需的依赖，并为当前和新开的终端设置 PATH。脚本会给出缺少的工具的安装地址。请自行安装并登录 Agent。
+
+要指定本地 wheel 文件或下载地址，可给保存下来的脚本传入 `-Source`，或在执行管道命令前设置 `ORCH_INSTALL_SOURCE`。用 `-DryRun` 预览步骤，用 `-NoSetup` 跳过 Agent 设置。
+
+```powershell
+.\scripts\install.ps1 -Source .\dist\orch-0.3.0-py3-none-any.whl -DryRun
+orch setup --dry-run
+orch setup
+```
+
+`orch setup` 会先列出改动并征得同意，再为检测到的 Claude Code 和 Codex 分别在 `~/.claude` 和 `~/.agents` 中安装技能。它会先备份 Claude 设置，再写入拒绝规则和 PreToolUse 钩子。安装新 Agent 后可再次运行。用 `--yes` 跳过设置确认。Antigravity 请使用项目级命令 `orch setup-agy`。
+
+### 升级与卸载
+
+先关闭所有运行中的 orch 程序，包括服务器和 TUI。运行 `orch upgrade` 升级到最新发布版，也可用 `orch upgrade --source <wheel文件或地址>` 指定安装包。在 Windows 上升级在后台运行。请在 `~/.orch/upgrade.log` 中查看结果和修复命令（设置了 `ORCH_HOME` 时日志在该目录中）。也可重新运行安装脚本。下次正常使用 orch 时，会更新由 setup 安装且未经修改的技能。
+
+Claude 的钩子依赖已安装的 Python 环境，卸载时请**先移除 Agent 设置**。
+
+```powershell
+orch setup --remove
+uv tool uninstall orch
+```
+
+移除时会根据 orch 主目录下的 `setup.json` 保留改过的技能和无关设置。任务记录会保留。
+
+### 从源码安装，用于开发和运行 toy 示例
 
 ```powershell
 git clone <本仓库地址> orch

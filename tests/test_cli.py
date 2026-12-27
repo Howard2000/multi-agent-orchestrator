@@ -42,6 +42,16 @@ def test_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
 
 
+def test_install_commands_before_config(isolated: Path) -> None:
+    config = ["--config", str(isolated / "missing.yaml")]
+    with patch.object(cli.agent_setup, "setup") as setup:
+        assert main([*config, "setup", "--yes", "--remove", "--dry-run"]) == 0
+        setup.assert_called_once_with(yes=True, remove=True, dry_run=True)
+    with patch.object(cli.upgrade, "upgrade") as upgrade:
+        assert main([*config, "upgrade", "--source", "demo.whl"]) == 0
+        upgrade.assert_called_once_with("demo.whl")
+
+
 def test_stats_checks_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
     record = env.store.create(parse_task(env.spec), "quick")

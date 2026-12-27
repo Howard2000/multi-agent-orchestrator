@@ -195,7 +195,7 @@ sys.exit(main(sys.argv[1:]))
     p = subprocess.run([sys.executable, "-c", script, "--config", str(config_path), "project", "new", "app",
                         "--path", str(tmp_path), "--yes"], capture_output=True, text=True, encoding="utf-8")
     assert p.returncode == 2
-    assert p.stderr.strip() == 'orch project needs the optional dependency: pip install "orch[tui]"'
+    assert p.stderr.strip() == "orch project needs ruamel.yaml. Run scripts/install.ps1 or uv sync in a clone."
     assert not (tmp_path / "app").exists()
     pytest.importorskip("ruamel.yaml")
     cli_only = script.replace("('textual', 'ruamel')", "('textual',)")

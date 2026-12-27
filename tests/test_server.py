@@ -363,7 +363,7 @@ def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatc
         thread.join(5)
     assert not thread.is_alive() and read_state(config.server.data_dir) is None
     assert capsys.readouterr().err.strip() == (
-        'orch server: tray needs the optional dependency: pip install "orch[app]"; running headless')
+        "orch server is running headless. Run scripts/install.ps1 to install tray support.")
 
 
 def test_foreground_tray_can_request_server_shutdown(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:

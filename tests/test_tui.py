@@ -388,7 +388,7 @@ def test_missing_textual(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
 
     monkeypatch.setattr(builtins, "__import__", missing)
     assert cli.main(["tui"]) == 2
-    assert capsys.readouterr().err.strip() == 'orch tui needs the optional dependency: pip install "orch[tui]"'
+    assert capsys.readouterr().err.strip() == "orch tui needs textual. Run scripts/install.ps1 or uv sync in a clone."
 
 
 def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:

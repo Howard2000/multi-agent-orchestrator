@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Windows installation**
+
+- Install the release wheel with `scripts/install.ps1` and use `orch` from any directory. Run `orch upgrade` to check for a newer release and replace an idle uv tool installation.
+- `orch setup` installs per-user Claude Code and Codex skills and a Claude approval guard. Run `orch setup --remove` before `uv tool uninstall orch`. Removal preserves edited skills, unrelated settings and task records.
+
 **Breaking change for scripts**
 
 - `--yes` now requires explicit opt-in with `approvals: {allow_yes: true}`. This affects `approve`, `merge`, `autopilot start|resume|accept` and `project add|new`. Interactive confirmation requires a console for both input and the prompt. Autopilot start and resume now ask for the milestone ID and show current budgets, including changes on resume.

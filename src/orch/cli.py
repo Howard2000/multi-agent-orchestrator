@@ -23,12 +23,12 @@ import psutil
 import yaml
 
 from orch import __version__, approval_request, autopilot, confirm, home, integration, open_issues, ops
-from orch import packs, planner, programs, rejections, stats, winfocus
+from orch import agent_setup, packs, planner, programs, rejections, stats, upgrade, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
-from orch.launch import background_options, console_python, launch_driver as _launch_driver
+from orch.launch import background_options, console_python, launch_driver as _launch_driver, spawn_breakaway
 from orch.locks import LockError
 from orch.doctor import DoctorError, DoctorReport, run_doctor
 from orch.pipeline import RunOptions, drive_task, run_task
@@ -563,16 +563,7 @@ def _clean(config: Config, record: TaskRecord, args: argparse.Namespace) -> int:
 
 
 def _spawn_server(command: Sequence[str], log: BinaryIO) -> subprocess.Popen[bytes]:
-    options = dict(background_options(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-    if sys.platform == "win32":
-        options["creationflags"] |= subprocess.CREATE_BREAKAWAY_FROM_JOB
-    try:
-        return subprocess.Popen(command, **options)
-    except PermissionError as exc:
-        if sys.platform != "win32" or exc.winerror != 5:
-            raise
-        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
-        return subprocess.Popen(command, **options)
+    return spawn_breakaway(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **background_options())
 
 
 _RESTART_TIMEOUT = 30.0
@@ -793,7 +784,7 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
         try:
             check_dependencies()
         except ImportError:
-            print('orch server: tray needs the optional dependency: pip install "orch[app]"; running headless',
+            print("orch server is running headless. Run scripts/install.ps1 to install tray support.",
                   file=sys.stderr)
             tray = False
         except Exception as exc:
@@ -886,7 +877,7 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
         if not exc.name or exc.name.split(".")[0] != "ruamel":
             raise
         if args.project_command != "add" or config.projects or not home.is_home_config(config.path):
-            raise ConfigError('orch project needs the optional dependency: pip install "orch[tui]"') from exc
+            raise ConfigError("orch project needs ruamel.yaml. Run scripts/install.ps1 or uv sync in a clone.") from exc
         doc = ConfigFile(config.path.resolve(), read_bytes_with_retry(config.path))
 
     name = args.name
@@ -1163,6 +1154,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         command.add_argument("--yes", action="store_true")
         command.add_argument("--json", action="store_true")
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    agents = commands.add_parser("setup", help="Set up agents for this user")
+    agents.add_argument("--remove", action="store_true", help="Remove unchanged additions made by setup")
+    agents.add_argument("--dry-run", action="store_true", help="List changes without writing")
+    agents.add_argument("--yes", action="store_true", help="Skip the setup question")
+    update = commands.add_parser("upgrade", help="Update a uv tool installation")
+    update.add_argument("--source", help="Wheel file or URL instead of the latest GitHub release")
     setup = commands.add_parser("setup-claude", help="Install the Claude workflow and approval guard")
     setup.add_argument("target", type=Path)
     setup.add_argument("--project", required=True)
@@ -1409,9 +1406,17 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = _parse_args(argv)
+    if args.command not in ("setup", "upgrade"):
+        agent_setup.refresh_skills()
     if args.command == "_answer":
         return approval_request.answer(args.token, _answer_command)
     try:
+        if args.command == "setup":
+            agent_setup.setup(yes=args.yes, dry_run=args.dry_run, remove=args.remove)
+            return 0
+        if args.command == "upgrade":
+            upgrade.upgrade(args.source)
+            return 0
         if args.command == "request-approval" and args.kind == "setup":
             raise approval_request.RequestError("setup approval is not available yet")
         if args.command == "gantt":
@@ -1429,7 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
             except ImportError as exc:
                 if exc.name and exc.name.split(".")[0] != "textual":
                     raise
-                print('orch tui needs the optional dependency: pip install "orch[tui]"', file=sys.stderr)
+                print("orch tui needs textual. Run scripts/install.ps1 or uv sync in a clone.", file=sys.stderr)
                 return 2
         try:
             path = args.config or os.environ.get("ORCH_CONFIG") or _default_config_path()
@@ -1742,7 +1747,7 @@ def main(argv: list[str] | None = None) -> int:
         reset = exc.reset_at.isoformat() if exc.reset_at else "unknown"
         print(f"{exc} (kind={exc.kind}, reset_at={reset})", file=sys.stderr)
         return 2
-    except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
+    except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError, upgrade.UpgradeError,
             PlanError, SchedulerError, ops.OpsError, packs.PackError, autopilot.AutopilotError,
             integration.IntegrationError, confirm.ConfirmationError, approval_request.RequestError) as exc:
         print(str(exc), file=sys.stderr)
