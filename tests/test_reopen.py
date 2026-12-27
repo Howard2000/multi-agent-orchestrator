@@ -1,9 +1,10 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 
 import pytest
 
-from orch import cli, pipeline
+from orch import cli, ops, pipeline
 from orch.config import BuildSpec
 from orch.states import State
 from orch.store import StoreError, TaskRecord
@@ -235,3 +236,51 @@ def test_reopen_integrating(failed_approval: TaskRecord) -> None:
     failed_approval.update(integrating={"branch": "dev/demo"})
     with pytest.raises(StoreError, match="resume the run"):
         pipeline.reopen_task(failed_approval)
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_failed_rework_reopens_with_comments(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                             switch: bool) -> None:
+    env = pipeline_env
+    record = env.run()
+    session = record.meta["session"]
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", comments="Undo demo edit", by="api")
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
+    root = Path(record.meta["worktree"])
+    protected = root / "protected.txt"
+    original = pipeline._TaskDriver._run_worker_turn
+
+    def partial_edit(driver: pipeline._TaskDriver, prompt: str, cwd: Path) -> pipeline.WorkerTurn:
+        protected.write_bytes(b"unfinished")
+        return original(driver, prompt, cwd)
+
+    monkeypatch.setattr(pipeline._TaskDriver, "_run_worker_turn", partial_edit)
+    record = pipeline.drive_task(env.config, env.store.load(record.id))
+    assert record.state == State.FAILED and record.meta["review_pending"]
+    if switch:
+        env.config.workers["toy"] = replace(env.config.codex, name="toy")
+        env.config.profiles["deep"] = replace(env.config.profile("deep"), worker="toy")
+    ops.reopen(env.config, env.store, record.id, profile="deep", by="api",
+               launch=lambda task: 123, run_schedule=lambda *args, **kwargs: [])
+    record = env.store.load(record.id)
+    assert record.meta["session"] == (None if switch else session)
+    assert record.meta["resume_mode"] == "rework"
+    monkeypatch.setenv("FAKE_CODEX_MODE", "fixed")
+
+    def repair(driver: pipeline._TaskDriver, prompt: str, cwd: Path) -> pipeline.WorkerTurn:
+        assert cwd == root
+        before = driver.record.events.read({"audit"})[-1]
+        assert before["before_rework"] and before["forbidden"] == ["protected.txt"]
+        protected.write_bytes((env.config.project("demo").repo / protected.name).read_bytes())
+        return original(driver, prompt, cwd)
+
+    monkeypatch.setattr(pipeline._TaskDriver, "_run_worker_turn", repair)
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW and not record.meta["review_pending"]
+    assert record.round == 3 and Path(record.meta["worktree"]) == root
+    first, failed, retry = env.history()
+    assert "Undo demo edit" in failed["stdin"] and "Undo demo edit" in retry["stdin"]
+    assert retry["stdin"].startswith(first["stdin"]) == switch
+    assert (retry["argv"][1] == "resume") != switch
+    after = record.events.read({"audit"})[-1]
+    assert not after["violations"] and after["round_changed"] == ["answer.txt"]

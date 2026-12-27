@@ -301,3 +301,21 @@ def test_review_notes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch
     assert invoke(env, "review", "T1", "--pass", "--notes", str(notes)) == 0
     assert (record.dir / "planner_notes.md").read_text(encoding="utf-8") == "Latest decision."
     assert record.events.read({"review"})[-1]["notes_chars"] == len("Latest decision.")
+
+
+def test_replay_request_after_review_event(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.run()
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(TaskRecord, "transition", interrupted)
+        ops.review(env.config, env.store, record.id, verdict="changes_requested", by="api", comments="Fix demo")
+    saved = env.store.load(record.id)
+    assert saved.state == State.AWAITING_REVIEW and saved.meta["review_rounds"] == 0
+    assert len(saved.events.read({"review"})) == 1
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", by="api", comments="Fix demo")
+    assert len(saved.events.read({"review"})) == 1
+    assert env.store.load(record.id).meta["review_rounds"] == 1

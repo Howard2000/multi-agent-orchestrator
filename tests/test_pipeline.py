@@ -14,7 +14,7 @@ import psutil
 import pytest
 import yaml
 
-from orch import cli, ops, packs, pipeline, planner, prepare, verified
+from orch import cli, ops, packs, pipeline, planner, prepare, recovery, verified
 from orch.config import BuildSpec, CheckSpec, Config, ConfigError, PrepareSpec, TestSpec as CommandTest, load_config
 from orch.pipeline import RunOptions, build_report, run_task
 from orch.proc import ProcResult, kill_tree
@@ -1189,7 +1189,7 @@ def test_rework_budget_base(pipeline_env: PipelineEnv, monkeypatch: pytest.Monke
     sequence(env, monkeypatch, "broken,fixed")
     pipeline.drive_task(env.config, record)
     assert record.state == State.AWAITING_REVIEW
-    assert record.meta["driver_recoveries"] == 0
+    assert record.meta["driver_recoveries"] == 1
     assert record.meta["budget_base"] == 103
     assert record.meta["tokens_billable"] == 309
     assert len(env.history()) == 3
@@ -1662,3 +1662,107 @@ def test_failure_invalidates_concurrent_success(pipeline_env: PipelineEnv, monke
     assert record.state == State.FAILED
     failure, = record.events.read({"check"})
     assert not failure["ok"] and verified.find(*keys[-1]) is None
+
+
+def test_rework_retries_keep_comments(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.run()
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", comments="Fix demo", by="api")
+    env.config.limits.quota_default_wait_min = 1
+    env.config.limits.unavailable_backoff_s = [0]
+    sequence(env, monkeypatch, "quota,unavailable,fixed")
+    now = datetime.now().astimezone()
+    monkeypatch.setattr(pipeline, "datetime", SimpleNamespace(now=lambda: now))
+
+    class AdvanceClock(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            nonlocal now
+            assert timeout is not None
+            now += timedelta(seconds=timeout)
+            return False
+
+    record = pipeline.drive_task(env.config, env.store.load(record.id), RunOptions(abort=AdvanceClock()))
+    assert [event["phase"] for event in record.events.read({"quota"})] == ["wait", "resume"]
+    assert record.state == State.AWAITING_REVIEW and not record.meta["review_pending"]
+    first, quota, unavailable, success = env.history()
+    assert "Fix demo" not in first["stdin"]
+    assert all("Fix demo" in call["stdin"] for call in (quota, unavailable, success))
+    assert "quota" in unavailable["stdin"] and "model service error" in success["stdin"]
+
+
+@pytest.mark.parametrize("reason", ["prepare_failed", "dependency_change"])
+def test_rework_after_install_failure(pipeline_env: PipelineEnv, reason: str) -> None:
+    env = pipeline_env
+    record = env.run()
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", comments="Fix demo", by="cli")
+    project = env.config.project("demo")
+    if reason == "prepare_failed":
+        project.prepare = [PrepareSpec('{python} -c "raise SystemExit(1)"')]
+    else:
+        configure_install(env)
+    record = pipeline.drive_task(env.config, env.store.load(record.id))
+    assert record.state == State.FAILED and record.events.read({"state"})[-1]["reason"] == reason
+    assert record.meta["review_pending"] and len(env.history()) == 1
+    if reason == "dependency_change":
+        digest = record.events.read({"error"})[-1]["digest"]
+        ops.accept_dependencies(env.config, env.store, record.id, digest=digest, by="cli",
+                                launch=lambda task: 123, run_schedule=lambda *args, **kwargs: [])
+        record = env.store.load(record.id)
+    else:
+        project.prepare = []
+        pipeline.reopen_task(record)
+    assert record.meta["resume_mode"] == "rework"
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW and record.round == 3
+    reopened = transitions(record)
+    start = reopened.index("failed") + 1
+    assert reopened[start:start + 3] == ["queued", "preparing", "coding"]
+    assert "Fix demo" in env.history()[-1]["stdin"] and not record.meta["review_pending"]
+
+
+@pytest.mark.parametrize("auto", [False, True])
+def test_interrupted_install_requires_explicit_reopen(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                                       auto: bool) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    record = env.run()
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", comments="Fix demo", by="cli")
+    record = env.store.load(record.id)
+    project.prepare = [PrepareSpec('{python} -c "print(1)"')]
+    root = Path(record.meta["worktree"])
+    pending = prepare.interruption_path(root)
+
+    class Interrupted(BaseException):
+        pass
+
+    def killed(*args: object, **kwargs: object) -> None:
+        (root / "demo.txt").write_bytes(b"unfinished")
+        raise Interrupted
+
+    with monkeypatch.context() as mp, pytest.raises(Interrupted):
+        mp.setattr(prepare.runner, "run_check", killed)
+        pipeline.drive_task(env.config, record)
+    # Simulate a hard kill, which also skips the driver's final cleanup.
+    record.update(pid=os.getpid())
+    env.config.limits.auto_recover_driver = int(auto)
+    assert recovery.reconcile(env.config, env.store, ignore_pid=os.getpid()) == [record.id]
+    record = env.store.load(record.id)
+    if not auto:
+        assert record.state == State.FAILED and record.events.read({"state"})[-1]["reason"] == "driver_died"
+        pipeline.reopen_task(record)
+    project.prepare = []
+    assert pending.is_file()
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.FAILED and record.meta["review_pending"]
+    assert record.events.read({"state"})[-1]["reason"] == "prepare_interrupted"
+    assert record.events.read({"error"})[-1]["paths"] == ["demo.txt"]
+    assert pending.is_file() and len(env.history()) == 1
+    if auto:
+        pipeline.reopen_task(record, by="auto")
+        pipeline.drive_task(env.config, record)
+        assert pending.is_file() and record.state == State.FAILED and len(env.history()) == 1
+    pipeline.reopen_task(record, by="api")
+    assert not pending.exists() and record.meta["resume_mode"] == "rework"
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW and (root / "demo.txt").read_bytes() == b"unfinished"
+    assert "Fix demo" in env.history()[1]["stdin"]

@@ -359,25 +359,39 @@ def test_tracking_each_command(pipeline_env: PipelineEnv, monkeypatch: pytest.Mo
                        "first", None, "second", None]
 
 
+@pytest.mark.parametrize("phase", ["before", "during", "after"])
 def test_reconcile_orphaned_rework_prepare(config: Config, store: TaskStore, dead_driver: TaskRecord,
-                                           monkeypatch: pytest.MonkeyPatch) -> None:
+                                           monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     record = dead_driver
     record.transition(State.AWAITING_REVIEW)
-    record.transition(State.CHANGES_REQUESTED)
-    kill = Mock(return_value=True)
-    monkeypatch.setattr(proc, "kill_tree", kill)
+    config.limits.auto_recover_driver = 2
+    record.update(driver_recoveries=1)
+    # The first driver died after publishing its reviewable state.
+    ops.review(config, store, record.id, verdict="changes_requested", comments="Fix demo", by="api")
+    stop = Mock()
+    monkeypatch.setattr(proc, "stop_tree", stop)
     assert reconcile(config, store) == []
-    record.update(children=[{"role": "prepare", "pid": 123, "created": 4.5}])
-    monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: True)
-    assert reconcile(config, store) == []
-    kill.assert_not_called()
-    monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: False)
-    assert reconcile(config, store) == [record.id]
-    kill.assert_called_once_with(123, created=4.5)
+    children = [{"role": "prepare", "pid": 123, "created": 4.5}] if phase == "during" else []
+    for attempt in range(3):
+        record = store.load(record.id)
+        assert record.state == State.CHANGES_REQUESTED and record.meta["review_pending"]
+        assert record.meta["driver_recoveries"] == attempt and not record.meta["pid"]
+        record.update(pid=456, children=children)
+        if phase == "after":
+            record.events.append("prepare", round=attempt + 1, ok=True)
+        monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: True)
+        assert reconcile(config, store) == []
+        stop.assert_not_called()
+        monkeypatch.setattr(scheduler, "driver_alive", lambda *args, **kwargs: False)
+        assert reconcile(config, store) == [record.id]
+        if children:
+            stop.assert_called_once_with(123, created=4.5)
+            stop.reset_mock()
+        assert reconcile(config, store) == []
     recovered = store.load(record.id)
-    assert recovered.state == State.CHANGES_REQUESTED
+    assert recovered.state == State.FAILED and recovered.meta["driver_recoveries"] == 2
+    assert recovered.events.read({"state"})[-1]["reason"] == "driver_died"
     assert recovered.meta["pid"] is None and not recovered.meta["children"]
-    assert reconcile(config, store) == []
 
 
 def test_ignore_integrating(ready: tuple) -> None:
@@ -401,3 +415,37 @@ def test_kill_tree_reports_survivors(monkeypatch: pytest.MonkeyPatch, survivor: 
     monkeypatch.setattr(psutil, "wait_procs", wait)
     assert not proc.kill_tree(123, created=42)
     wait.assert_called_once_with([child, parent], timeout=1)
+
+
+def test_recover_rework_before_and_after_delivery(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.run()
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", comments="Fix demo", by="api")
+    record = env.store.load(record.id)
+    record.transition(State.CODING)
+    env.config.limits.auto_recover_driver = 2
+    assert reconcile(env.config, env.store) == [record.id]
+    record = env.store.load(record.id)
+    assert record.meta["resume_mode"] == "rework"
+    update = TaskRecord.update
+
+    class Interrupted(BaseException):
+        pass
+
+    def after_turn(task: TaskRecord, **fields: Any) -> None:
+        update(task, **fields)
+        if fields.get("review_pending") is False:
+            assert "session" in fields and fields["tokens_billable"] == 206
+            raise Interrupted
+
+    with monkeypatch.context() as mp, pytest.raises(Interrupted):
+        mp.setattr(TaskRecord, "update", after_turn)
+        pipeline.drive_task(env.config, record)
+    assert record.state == State.CODING and not record.meta["review_pending"]
+    assert reconcile(env.config, env.store) == [record.id]
+    record = env.store.load(record.id)
+    assert record.meta["resume_mode"] == "verify" and record.meta["driver_recoveries"] == 2
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.AWAITING_REVIEW
+    first, second = env.history()
+    assert "Fix demo" in second["stdin"] and "Fix demo" not in first["stdin"]

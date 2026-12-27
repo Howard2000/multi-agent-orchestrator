@@ -34,6 +34,7 @@ CASES = {
     "task_failed:T-7:worker_error": "worker_error",
     "task_failed:T-7:dependency_change": "demo.lock",
     "task_failed:T-7:prepare_failed": "preparation failed",
+    "task_failed:T-7:prepare_interrupted": "interrupted dependency installation",
     "task_failed:T-7:sandbox_unavailable": "sandbox was unavailable",
     "task_failed:T-7:reviewer_changed_worktree": "invalidating the checks",
     "integration_conflict:T-7": "conflicted",
@@ -140,6 +141,7 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     task.append("error", reason="sandbox_unavailable", message="Sandbox setup failed",
                 hint="Repair the demo sandbox.\nAdditional diagnostics")
     task.append("prepare", ok=False, log_path="prepare.log")
+    task.append("error", reason="prepare_interrupted", paths=["demo.txt", "HEAD"])
     task.append("error", reason="reviewer_changed_worktree", paths=["demo.txt"])
     task.append("error", reason="integration_verify_failed", step="unit", log="verify.unit.log")
     history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
@@ -175,6 +177,9 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
         assert result.log == "baseline.log"
     if reason.endswith("dependency_change"):
         assert result.commands[1].command == "orch approve T-7 --dependencies"
+    if reason.endswith("prepare_interrupted"):
+        assert "demo.txt, HEAD" in result.summary and "accepts the current files" in result.summary
+        assert result.commands[:2] == [Command("orch diff T-7"), Command("orch reopen T-7")]
     if reason.endswith("prepare_failed"):
         assert result.log == "prepare.log"
     if reason.endswith("sandbox_unavailable"):

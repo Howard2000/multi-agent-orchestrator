@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+import hashlib
 from pathlib import Path
 import re
 import sys
@@ -199,7 +200,9 @@ def reopen(config: Config, store: TaskStore, task_id: str, *, reason: str = "",
         record = _load(store, task_id)
         if profile is not None and profile not in config.profiles:
             raise OpsError(f"{config.path}: unknown profile {profile!r}", 400)
-        reopen_task(record, reason, by, profile=profile)
+        previous = config.profiles.get(record.meta["profile"])
+        switch_worker = profile is not None and (previous is None or previous.worker != config.profile(profile).worker)
+        reopen_task(record, reason, by, profile=profile, switch_worker=switch_worker)
     return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
 
 
@@ -360,11 +363,20 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
         save_text(destination, comments)
         if notes is not None:
             save_text(record.dir / "planner_notes.md", notes)
-        record.update(review_rounds=cycle, review_comments_path=str(destination))
-        record.events.append("review", round=record.round, by=by, verdict=verdict,
-                             comments_path=str(destination), comments_chars=len(comments),
-                             **review_fields, **rejection_fields)
-        record.transition(State.CHANGES_REQUESTED, comments_path=str(destination))
+        # A saved planner decision can be replayed after the event but before
+        # publication. The destination identifies the review cycle.
+        decision = dict(by=by, verdict=verdict,
+                        comments_path=str(destination), comments_chars=len(comments),
+                        comments_sha256=hashlib.sha256(comments.encode("utf-8")).hexdigest(),
+                        **review_fields, **rejection_fields)
+        reviews = record.events.read({"review"})
+        if (not reviews or reviews[-1].get("round") != record.round
+                or any(reviews[-1].get(key) != value for key, value in decision.items())):
+            record.events.append("review", round=record.round, **decision)
+        record.transition(State.CHANGES_REQUESTED, comments_path=str(destination), meta_updates=dict(
+            review_rounds=cycle, review_comments_path=str(destination), review_pending=True,
+            driver_recoveries=0, pid=None, pid_created=None, foreground_command=None, children=[],
+        ))
 
     if launch is not None:
         return schedule_submission(config, store, record, launch=launch)

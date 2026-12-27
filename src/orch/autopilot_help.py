@@ -311,6 +311,11 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
         changed = f" ({paths})" if paths else ""
         return TaskExplanation(f"The reviewer modified the worktree for {subject}{changed}, invalidating the checks. "
                                "Inspect and correct the changes before reopening.", cause, [diff, reopen])
+    if failure == "prepare_interrupted":
+        paths = ", ".join(problem.get("paths", [])) or "the checkout"
+        return TaskExplanation(f"An interrupted dependency installation changed {paths} for {subject}. "
+                               "Inspect the worktree and undo unwanted changes. Reopening accepts the current files.",
+                               cause, [diff, reopen])
     if failure == "prepare_failed":
         step = _latest(task_events, type="prepare", ok=False)
         message = _detail(problem.get("message", ""))

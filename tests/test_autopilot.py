@@ -1894,3 +1894,46 @@ def test_tip_moves_before_completion(scenario: Scenario) -> None:
     with patch.object(autopilot._Loop, "event", move):
         s.stopped("integration_error:M1")
     assert not any(e["step"] == "completed" for e in s.events.read())
+
+
+@pytest.mark.parametrize("point", ["comments", "notes", "review", "meta", "state"])
+def test_resume_interrupted_request(scenario: Scenario, point: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    s = scenario
+    s.verdicts = ["changes_requested", "pass"]
+    s.env.config.limits.max_review_rounds = 1
+    write, append, update = Path.write_text, EventLog.append, TaskRecord.update
+
+    class Interrupted(BaseException):
+        pass
+
+    def after_text(path: Path, *args: Any, **kwargs: Any) -> int:
+        result = write(path, *args, **kwargs)
+        if ((point == "comments" and path.name == "r1.md" and path.parent.name == "reviews")
+                or (point == "notes" and path.name == "planner_notes.md")):
+            raise Interrupted
+        return result
+
+    def after_event(log: EventLog, /, event_type: str, *args: Any, **fields: Any) -> dict:
+        result = append(log, event_type, *args, **fields)
+        if event_type == point and fields.get("verdict", fields.get("to")) == "changes_requested":
+            raise Interrupted
+        return result
+
+    def after_meta(record: TaskRecord, **fields: Any) -> None:
+        update(record, **fields)
+        if point == "meta" and fields.get("state") == "changes_requested":
+            raise Interrupted
+
+    with monkeypatch.context() as mp, pytest.raises(Interrupted):
+        mp.setattr(Path, "write_text", after_text)
+        mp.setattr(EventLog, "append", after_event)
+        mp.setattr(TaskRecord, "update", after_meta)
+        s.run()
+    assert s.planner.review_task.call_count == 1
+    resumed = s.run(mode="resume", sleep=lambda seconds: None)
+    assert resumed.status == "completed"
+    record = s.env.store.load("A")
+    assert record.meta["review_rounds"] == 1
+    assert [event["verdict"] for event in record.events.read({"review"})] == ["changes_requested", "pass"]
+    assert s.planner.review_task.call_count == 2
+    assert s.launches == ["A", "A"]
