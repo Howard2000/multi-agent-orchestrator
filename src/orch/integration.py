@@ -1130,6 +1130,14 @@ def _cleanup_accepted(config: Config, store: TaskStore, project: Project, entry:
         warnings.append(str(exc))
 
 
+def check_acceptance(view: dict[str, Any], *, partial: bool = False) -> None:
+    reasons = list(view["blocking"])
+    if view["incomplete"] and not partial:
+        reasons.append("Incomplete milestone tasks: " + ", ".join(view["incomplete"]))
+    if reasons:
+        raise IntegrationError("; ".join(reasons))
+
+
 def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,
            partial: bool = False) -> dict[str, Any]:
     from orch import autopilot
@@ -1137,11 +1145,7 @@ def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: s
     settings = config.project(project)
     with _branch_lock(config, settings, branch), ops._changing_queue(config):
         view = acceptance(config, store, project, branch)
-        reasons = list(view["blocking"])
-        if view["incomplete"] and not partial:
-            reasons.append("Incomplete milestone tasks: " + ", ".join(view["incomplete"]))
-        if reasons:
-            raise IntegrationError("; ".join(reasons))
+        check_acceptance(view, partial=partial)
         milestone, base = view["milestone"], view["base_branch"]
         with _registry(config, settings, branch) as (path, branches):
             entry = branches[branch]

@@ -813,12 +813,17 @@ class OrchApp(App[None]):
             return
         project, milestone = run["project"], run["milestone"]
 
+        shown = autopilot.current_budgets(self.config)
+
         def launch() -> str:
             _, state = autopilot.launch_background(self.config, project, milestone, resume=run["status"] != "planned")
             return f"{project}/{milestone} running · pid {state.pid}"
 
         def confirmed(answer: bool | None) -> None:
             if answer is not None and self._reload_config():
+                if autopilot.current_budgets(self.config) != shown:
+                    self.status("Autopilot budgets changed. Review the new values before confirming.")
+                    return
                 self._execute(launch)
 
         self.push_screen(MilestoneDialog(run, self.store), confirmed)

@@ -122,7 +122,25 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-这些命令会安装 `orch-workflow` 技能和 PreToolUse 钩子，并为 Claude Code 配置 CLI 权限和拒绝规则。防护会拦截 `orch approve`、`orch merge` 和 `orch autopilot start|resume|accept`。规划者编写任务说明、提交任务、在后台等待并审查改动，由你批准。
+这些命令会安装 `orch-workflow` 技能和 PreToolUse 钩子，并为 Claude Code 配置 CLI 权限和拒绝规则。防护会拦截直接执行 `orch approve`、`orch merge`、`orch autopilot start|resume|accept` 和 `orch project add|new` 的命令。规划者编写任务说明、提交任务、在后台等待并审查改动，由你批准。
+
+### 人工确认
+
+在终端输入任务或里程碑编号，或使用 TUI 确认。添加和新建项目时，只需回答是否保存，因为配置中的命令可以在沙箱外运行。输入和显示提示的输出都必须连接到真实控制台。如果 Git Bash 的独立窗口（mintty）使用管道，请换用 Windows Terminal 或 TUI。上述命令默认禁用 `--yes`。仅在需要信任脚本自动执行时，才在配置中设置 `approvals: {allow_yes: true}`。
+
+Agent 可以运行以下任一命令请求批准。同一数据目录一次只能有一个请求。
+
+```sh
+orch request-approval task T-1 --merge
+orch request-approval dependencies T-1
+orch request-approval milestone start M1 demo
+orch request-approval milestone resume M1 demo
+orch request-approval milestone accept M1 demo
+```
+
+省略 `--merge` 就只批准、不合入。新终端显示 orch 自己的记录，请本人直接在窗口里确认。聊天里的“同意”不算批准。退出码 0 表示成功，3 表示拒绝或关闭窗口，5 表示超时（`--timeout` 默认为 600 秒），2 表示出错。超时后请求失效，仍可自行运行原命令。没有桌面会话时，orch 会打印供本人执行的命令。
+
+这些检查用于防止误操作。拥有相同权限的程序仍然可以改写文件或模拟控制台输入。
 
 ## Server 和 TUI
 
@@ -188,7 +206,7 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 ## 安全模型
 
 - Worker 在专用 worktree 里、以 Codex 的 `workspace-write` 沙箱运行；默认从不使用 `danger-full-access`。
-- 编译和测试命令只来自配置，agent 不能自己添加。
+- 编译和测试命令来自配置。请在保存项目之前核对这些命令。
 - 批准、合并和里程碑验收属于只能由人执行的 **L2** 操作，只在 CLI 和 TUI 中提供，均不通过 HTTP 暴露。Claude Code 和 Antigravity 的防护也会拦截 agent 启动、恢复和验收 Autopilot 的命令。钩子用于防止规划会话误执行这些命令。
 - 详见 [SECURITY.md](SECURITY.md)。
 

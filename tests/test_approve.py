@@ -16,9 +16,22 @@ from orch.worktree import (
 from test_pipeline import PipelineEnv, configure_install, pipeline_env
 
 
+def allow_yes(env: PipelineEnv) -> None:
+    env.config.approvals.allow_yes = True
+    with env.config.path.open("a", encoding="utf-8") as output:
+        output.write("\napprovals: {allow_yes: true}\n")
+
+
+@pytest.mark.parametrize("flags", [[], ["--merge"], ["--mark-merged"], ["--dependencies"]])
+def test_yes_requires_opt_in(pipeline_env: PipelineEnv, flags: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    assert invoke(pipeline_env, "approve", "T1", "--yes", *flags) == 2
+    assert "approvals.allow_yes: true" in capsys.readouterr().err
+
+
 @pytest.fixture
 def ready(pipeline_env: PipelineEnv) -> tuple[PipelineEnv, TaskRecord, Worktree]:
     env = pipeline_env
+    allow_yes(env)
     project = env.config.project("demo")
     wt = create_worktree(project.repo, project.worktree_root, "T1", "main")
     record = env.store.create(parse_task(env.spec), "quick")
@@ -104,7 +117,7 @@ def test_confirmation_and_state(ready: tuple, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO("T1\n"))
     assert invoke(env, "approve", "T1") == 2
     assert "--yes" in capsys.readouterr().err
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "wrong")
     assert invoke(env, "approve", "T1") == 2
     output = capsys.readouterr()
@@ -352,7 +365,7 @@ def test_retry_confirmation_without_worktree(ready: tuple, monkeypatch: pytest.M
     record_commit(record, wt)
     remove_worktree(wt)
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "T1")
     assert invoke(env, "approve", "T1", "--merge") == 0
     assert "answer.txt" in capsys.readouterr().out
@@ -370,6 +383,7 @@ def test_clean_missing_worktree_clears_pending(ready: tuple) -> None:
 def test_recorded_branches_through_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                             capsys: pytest.CaptureFixture[str], keep: bool) -> None:
     env = pipeline_env
+    env.config.approvals.allow_yes = True
     project = env.config.project("demo")
     if keep:
         project.delete_branch_after_merge = False
@@ -515,6 +529,7 @@ def test_sandbox_delete_adapter(ready: tuple, monkeypatch: pytest.MonkeyPatch) -
 @pytest.fixture
 def stopped(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> PipelineEnv:
     env = pipeline_env
+    env.config.approvals.allow_yes = True
     configure_install(env)
     assert env.run().state == State.FAILED
     monkeypatch.setattr(cli, "load_config", lambda path: env.config)
@@ -526,7 +541,7 @@ def test_accept_dependencies(stopped: PipelineEnv, monkeypatch: pytest.MonkeyPat
                              capsys: pytest.CaptureFixture[str]) -> None:
     env = stopped
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO("wrong\nT1\n"))
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     assert invoke(env, "approve", "T1", "--dependencies") == 2
     assert "accepted_prepare" not in env.store.load("T1").meta
     assert invoke(env, "approve", "T1", "--dependencies") == 0
@@ -568,7 +583,7 @@ def test_refuse_dependencies(stopped: PipelineEnv, problem: str, monkeypatch: py
     else:
         flags = []
         monkeypatch.setattr(cli.sys, "stdin", io.StringIO())
-        monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
 
         def confirm(prompt: str) -> str:
             path.write_bytes(b"different")
@@ -607,6 +622,7 @@ def test_changed_input_after_review_cannot_be_approved(ready: tuple[PipelineEnv,
 def test_approve_after_dependency_acceptance(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                                             autocrlf: str, content: bytes) -> None:
     env = pipeline_env
+    env.config.approvals.allow_yes = True
     project = env.config.project("demo")
     git(["config", "core.autocrlf", autocrlf], project.repo)
     configure_install(env)

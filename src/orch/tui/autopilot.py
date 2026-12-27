@@ -9,7 +9,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
 
-from orch import open_issues
+from orch import autopilot, open_issues
 from orch.autopilot_help import TaskExplanation, explain
 from orch.store import StoreError, TaskStore
 from orch.tui.data import Row
@@ -223,8 +223,9 @@ class MilestoneDialog(Dialog):
             yield Label(f"{self.verb} {run['project']}/{run['milestone']}", classes="heading", markup=False)
             with VerticalScroll(id="milestone-preview"):
                 if view is None:
-                    yield Static(f"{run.get('title', '')}\n{run['branch']}\n" + "\n".join(budget_lines(run)),
-                                 markup=False)
+                    old = run.get("budgets") if self.verb == "Resume" else None
+                    budgets = autopilot.budget_summary(cast("OrchApp", self.app).config, old)
+                    yield Static(f"{run.get('title', '')}\n{run['branch']}\n{budgets}", markup=False)
                 else:
                     yield Static(f"{view['branch']} → {view['base_branch']}  ·  {view['state']}", markup=False)
                     for task_id, reason in (view.get("run") or run).get("parked", {}).items():

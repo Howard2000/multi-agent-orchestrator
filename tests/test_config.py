@@ -11,6 +11,17 @@ from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, PrepareSpec
 from orch.workers import get_worker, merge_env
 
 
+def test_approval_settings(data: dict, tmp_path: Path) -> None:
+    source = tmp_path / "orch.yaml"
+    assert not parse_config(data, source).approvals.allow_yes
+    data["approvals"] = {"allow_yes": True}
+    assert parse_config(data, source).approvals.allow_yes
+    for invalid in ({"allow_yes": "true"}, {"allow_yes": 1}, {"allow": True}):
+        data["approvals"] = invalid
+        with pytest.raises(ConfigError, match="approvals"):
+            parse_config(data, source)
+
+
 def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from orch import cli
 

@@ -148,6 +148,19 @@ def test_readiness(ready: tuple, problem: str) -> None:
     assert record.events.read({"error"})[-1]["reason"] == "merge_failed"
 
 
+def test_merge_yes_requires_opt_in(ready: tuple, monkeypatch: pytest.MonkeyPatch,
+                                   capsys: pytest.CaptureFixture[str]) -> None:
+    env, record, _ = ready
+    ops.approve(env.config, env.store, record.id, by="cli")
+    monkeypatch.setattr(cli, "load_config", lambda path: env.config)
+    env.config.approvals.allow_yes = False
+    assert invoke(env, "merge", record.id, "--yes") == 2
+    assert "approvals.allow_yes" in capsys.readouterr().err
+    assert env.store.load(record.id).state == State.APPROVED
+    env.config.approvals.allow_yes = True
+    assert invoke(env, "merge", record.id, "--yes") == 0
+
+
 def test_merge_cli_confirmation(ready: tuple, monkeypatch: pytest.MonkeyPatch,
                                 capsys: pytest.CaptureFixture[str]) -> None:
     env, record, wt = ready
@@ -155,7 +168,7 @@ def test_merge_cli_confirmation(ready: tuple, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(cli.sys, "stdin", io.StringIO(""))
     assert invoke(env, "merge", record.id) == 2
     assert "--yes" in capsys.readouterr().err
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     monkeypatch.setattr("builtins.input", lambda prompt: record.id.lower())
     assert invoke(env, "merge", record.id) == 2
     assert env.store.load(record.id).state == State.APPROVED

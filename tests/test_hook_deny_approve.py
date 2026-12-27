@@ -14,10 +14,12 @@ from orch import claude_hook as hook
     "uv run python -m orch.cli approve T-1",
     "uv run python -m orch.cli --config orch.yaml approve T-1",
     "uv run orch status; uv run orch approve T-1",
+    "orch request-approval task T-1 --merge && orch approve T-1",
+    "orch request-approval dependencies T-1; python -m orch.cli --config demo.yaml approve T-1",
     "D:\\tools\\orch\\.venv\\Scripts\\orch.exe approve T-1",
     "orch APPROVE T-1",
 ])
-@pytest.mark.parametrize("action", ["approve", "merge", "autopilot accept"])
+@pytest.mark.parametrize("action", ["approve", "merge", "autopilot accept", "autopilot start", "autopilot resume", "project add", "project new"])
 def test_blocked(command: str, action: str) -> None:
     assert hook.PATTERN.search(command.lower().replace("approve", action))
 
@@ -28,6 +30,12 @@ def test_quoted_merge() -> None:
 
 @pytest.mark.parametrize("command", [
     "uv run orch status T-0001",
+    "orch request-approval task T-1 --merge",
+    "orch --config demo.yaml request-approval dependencies T-1",
+    "orch request-approval setup demo",
+    "orch request-approval milestone start M1 demo",
+    "orch request-approval milestone resume M1 demo",
+    "orch request-approval milestone accept M1 demo",
     "uv run orch review T-1 --pass",
     "uv run pytest -q tests/test_approve.py",
     "git diff src/orch/cli.py | grep approve",

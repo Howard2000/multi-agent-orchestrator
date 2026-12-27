@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from orch import autopilot, cli, tray, winfocus
+from orch import autopilot, cli, terminal, tray, winfocus
 from orch.config import parse_config
 from orch.proc import process_created
 from orch.tray import Notification, NotificationTracker, TraySummary, icon_color, summarize, tooltip
@@ -152,13 +152,15 @@ def test_tui_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tray, "console_python", lambda: "console-python")
     monkeypatch.setattr(subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
 
-    terminal = tmp_path / "wt.exe"
-    terminal.touch(mode=0o755)
+    terminal_path = tmp_path / "wt.exe"
+    terminal_path.touch(mode=0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("PATHEXT", ".EXE")
     python = ["console-python", "-m", "orch.cli", "--config", str(config_path), "tui"]
     assert tray.tui_command(config_path, "demo") == (
-        [str(terminal), "-w", "orch", "new-tab", "--title", "orch", *python, "--project", "demo"], 0)
+        [str(terminal_path), "-w", "orch", "new-tab", "--title", "orch", *python, "--project", "demo"], 0)
+    assert terminal.window_command(python) == (
+        [str(terminal_path), "-w", "new", "new-tab", "--title", "orch", *python], 0)
     empty = tmp_path / "empty"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))

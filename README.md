@@ -122,7 +122,25 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-These commands install the `orch-workflow` skill and a PreToolUse hook. Claude Code also gets CLI permissions and deny rules. The guards block `orch approve`, `orch merge`, and `orch autopilot start|resume|accept`. The planner writes specs, submits tasks, waits in the background, and reviews changes for you to approve.
+These commands install the `orch-workflow` skill and a PreToolUse hook. Claude Code also gets CLI permissions and deny rules. The guards block direct calls to `orch approve`, `orch merge`, `orch autopilot start|resume|accept` and `orch project add|new`. The planner writes specs, submits tasks, waits in the background, and reviews changes for you to approve.
+
+### Confirming an action
+
+Type the task or milestone ID in a terminal, or use the TUI. Project add and new ask a yes/no question because the saved commands can run outside the sandbox. Both input and the prompt must be on a real console. If Git Bash in mintty uses pipes, try Windows Terminal or the TUI. For trusted scripts only, set `approvals: {allow_yes: true}` to enable `--yes` for all these commands. It defaults to false.
+
+An agent can ask for one decision at a time per data directory. For example, it can run one of the following commands.
+
+```sh
+orch request-approval task T-1 --merge
+orch request-approval dependencies T-1
+orch request-approval milestone start M1 demo
+orch request-approval milestone resume M1 demo
+orch request-approval milestone accept M1 demo
+```
+
+Omit `--merge` to approve without merging. A new terminal shows orch’s own records. Only an answer there counts. A chat reply grants no approval. The caller receives exit code 0 for success, 3 for refusal or closing the window, 5 for timeout (`--timeout` defaults to 600 seconds), or 2 for an error. After expiry, run the direct command yourself if you still want to proceed. Without a desktop session, orch prints that command.
+
+These checks help prevent mistakes. A program running with your permissions could still edit files or simulate console input.
 
 ## Server and TUI
 
@@ -188,7 +206,7 @@ Automatic merges go only into the registered integration branch (`dev/demo` by d
 ## Safety model
 
 - Workers run in Codex's `workspace-write` sandbox inside a dedicated worktree; `danger-full-access` is never the default.
-- Build and test commands come only from the configuration; agents cannot add their own.
+- Build and test commands come from the configuration. Review them before saving a project.
 - Approve, merge, and milestone acceptance are human-only **L2** operations available only in the CLI and TUI. The HTTP API exposes none of them. The Claude Code and Antigravity guards also block agents from running Autopilot start, resume, and accept commands. The hooks guard against accidental invocations by planner sessions.
 - See [SECURITY.md](SECURITY.md).
 
