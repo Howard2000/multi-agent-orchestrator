@@ -92,7 +92,8 @@ tasks:
   # Found by reviewing MS-fixes as a whole, by Claude and Codex independently, and by one real stop (2026-12-26).
   - { id: O-051, milestone: MS-fixes2, title: "Five small gaps found by reviewing MS-fixes as a whole", start: 2026-12-26, days: 1 }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
-  - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }
+  - { id: O-056, milestone: MS-onboard, title: "Find programs like a shell does" }
+  - { id: O-038, milestone: MS-onboard, title: "Short commands: find the configuration and the current project without being told", depends_on: [O-056] }
   - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for", depends_on: [O-038] }
   - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038, O-041] }
   - { id: O-040, milestone: MS-onboard, title: "An agent proposes the commands of a project, and only what a person approved runs", depends_on: [O-038, O-041] }
