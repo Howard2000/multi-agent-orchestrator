@@ -1,10 +1,11 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from orch import cli, ops, pipeline
+from orch import cli, ops, pipeline, prepare, proc
 from orch.config import BuildSpec
 from orch.states import State
 from orch.store import StoreError, TaskRecord
@@ -21,6 +22,46 @@ def failed_task(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> TaskRecord
     assert record.events.tail(1)[0]["reason"] == "token_budget"
     monkeypatch.setenv("FAKE_CODEX_MODE", "fixed")
     return record
+
+
+@pytest.mark.parametrize("created", [4.5, None])
+def test_reopen_after_process_left(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                   created: float | None) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    record = pipeline.start_task(env.config, env.spec, env.store)
+    record.transition(State.PREPARING)
+    wt = pipeline.create_worktree(project.repo, project.worktree_root, record.id, project.base_branch)
+    children = [{"role": "prepare", "pid": 123, "created": created}]
+    record.update(repo=str(wt.repo), worktree=str(wt.path), branch=wt.branch, base_commit=wt.base_commit,
+                  children=children)
+    pending = prepare.interruption_path(wt.path)
+    pending.write_text(json.dumps({"head": wt.base_commit, "files": {}}), encoding="utf-8")
+    (wt.path / "demo.txt").write_bytes(b"unfinished")
+    record.transition(State.FAILED, reason="process_left")
+    stop = Mock(side_effect=proc.ProcError("Still running after cleanup: 123, 789"))
+    monkeypatch.setattr(proc, "stop_tree", stop)
+    with pytest.raises(StoreError):
+        pipeline.reopen_task(record, by="auto")
+    if created is not None:
+        with pytest.raises(StoreError, match="123.*789"):
+            pipeline.reopen_task(record)
+        stop.assert_called_once_with(123, created=created)
+        assert record.state == State.FAILED and record.meta["children"] == children
+        stop.reset_mock()
+        stop.side_effect = None
+
+    pipeline.reopen_task(record, by="api")
+    if created is None:
+        stop.assert_not_called()
+    else:
+        stop.assert_called_once_with(123, created=created)
+    assert record.state == State.QUEUED and env.store.load(record.id).meta["children"] == []
+    assert pending.is_file()
+    pipeline.drive_task(env.config, record)
+    assert record.state == State.FAILED and pending.is_file()
+    assert record.events.read({"state"})[-1]["reason"] == "prepare_interrupted"
+    assert record.events.read({"error"})[-1]["paths"] == ["demo.txt"]
 
 
 @pytest.mark.parametrize("needs_fix", [False, True])

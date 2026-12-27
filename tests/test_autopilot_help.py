@@ -31,6 +31,7 @@ CASES = {
     "review_rounds:T-7": "limits.max_review_rounds",
     "foreign_state:T-7": "another project or branch",
     "abandoned:T-7": "abandoned",
+    "task_failed:T-7:process_left": "123, 789",
     "task_failed:T-7:worker_error": "worker_error",
     "task_failed:T-7:dependency_change": "demo.lock",
     "task_failed:T-7:prepare_failed": "preparation failed",
@@ -136,7 +137,8 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     directory.mkdir(parents=True)
     (directory / "meta.json").write_text(json.dumps(dict(round=1, profile="quick")), encoding="utf-8")
     task = EventLog(directory / "events.jsonl", "T-7")
-    task.append("audit", violations=["protected.txt"])
+    task.append("audit", round=1, violations=["protected.txt"])
+    task.append("error", round=1, reason="process_left", message="Still running after cleanup: 123, 789")
     task.append("error", reason="dependency_change", changed_inputs=["demo.lock"])
     task.append("error", reason="sandbox_unavailable", message="Sandbox setup failed",
                 hint="Repair the demo sandbox.\nAdditional diagnostics")
@@ -175,6 +177,9 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
         assert result.log == "final.log" and "Repair or undo" in result.summary and "environment" in result.summary
     if reason.startswith("baseline_failed"):
         assert result.log == "baseline.log"
+    if reason.endswith("process_left"):
+        assert "end" in result.summary and "then reopen" in result.summary
+        assert result.commands[0] == Command("orch reopen T-7")
     if reason.endswith("dependency_change"):
         assert result.commands[1].command == "orch approve T-7 --dependencies"
     if reason.endswith("prepare_interrupted"):
@@ -186,6 +191,43 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
         assert "--profile quick" in result.commands[0].command
         assert "Sandbox setup failed" in result.summary and "Repair the demo sandbox" in result.summary
         assert "Additional diagnostics" not in result.summary
+
+
+@pytest.mark.parametrize("parked", [{}, {"T-7": "process_left"}])
+def test_budget_resume(tmp_path: Path, parked: dict[str, str]) -> None:
+    run = run_data("budget:max_tasks") | dict(parked=parked)
+    result = explain(run, TaskStore(tmp_path))
+    assert "Raise autopilot.max_tasks" in result.summary and "current limits" in result.summary
+    assert result.commands == [Command("orch autopilot show demo --goal M1"),
+                               Command("orch autopilot resume demo --goal M1", human_only=True)]
+
+
+@pytest.mark.parametrize("status", ["closed", "accepted"])
+def test_finished_milestone_ignores_parked(tmp_path: Path, status: str) -> None:
+    run = run_data("parked:T-7") | dict(status=status, parked={"T-7": "process_left"})
+    result = explain(run, TaskStore(tmp_path))
+    assert "M1 is finished" in result.summary and not result.parked
+    assert not any("resume" in item.command for item in result.commands)
+
+
+@pytest.mark.parametrize("kind", ["audit_violation", "dependency_merge"])
+def test_current_round_findings(tmp_path: Path, kind: str) -> None:
+    store = TaskStore(tmp_path)
+    directory = store.tasks_dir / "T-7"
+    directory.mkdir(parents=True)
+    (directory / "meta.json").write_text(json.dumps(dict(round=2)), encoding="utf-8")
+    task = EventLog(directory / "events.jsonl", "T-7")
+    run = run_data("parked:T-7") | dict(parked={"T-7": kind})
+    task.append("audit", round=1, violations=["old-audit.txt"])
+    task.append("error", round=1, reason=kind, findings=[dict(text="old-error.txt")])
+    assert "old-" not in explain(run, store).parked["T-7"].summary
+    task.append("error", round=2, reason=kind, findings=[dict(text="current-error.txt")])
+    assert "current-error.txt" in explain(run, store).parked["T-7"].summary
+    task.append("audit", round=2, violations=["current-audit.txt"])
+    summary = explain(run, store).parked["T-7"].summary
+    assert "current-audit.txt" in summary and "current-error.txt" not in summary and "old-" not in summary
+    task.append("audit", round=2, violations=[])
+    assert ".txt" not in explain(run, store).parked["T-7"].summary
 
 
 @pytest.mark.parametrize("status,reason", [

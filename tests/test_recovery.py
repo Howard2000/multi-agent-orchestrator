@@ -15,11 +15,11 @@ from orch import cli, ops, pipeline, proc, recovery, scheduler
 from orch.config import BuildSpec, Config, TestSpec as CommandTest
 from orch.recovery import reconcile
 from orch.states import State
-from orch.store import TaskRecord, TaskStore
+from orch.store import StoreError, TaskRecord, TaskStore
 from orch.worktree import git
 from test_approve import ready
 from test_pipeline import PipelineEnv, pipeline_env
-from test_scheduler import config, queued, store
+from test_scheduler import FakeDrivers, config, drivers, queued, store
 
 
 @pytest.mark.parametrize("verdict", ["pass", "changes_requested", None])
@@ -33,6 +33,49 @@ def test_reconcile_interrupted_pass(config: Config, store: TaskStore, verdict: s
     assert reconcile(config, store) == (["T1"] if passed else [])
     assert store.load(task.id).state == (State.AWAITING_HUMAN if passed else State.REVIEW_PASSED)
     assert reconcile(config, store) == []
+
+
+@pytest.mark.parametrize("schedule", [False, True])
+def test_locked_review_report(config: Config, store: TaskStore, drivers: FakeDrivers, schedule: bool) -> None:
+    record = queued(store, "A")
+    record.update(state=State.REVIEW_PASSED.value)
+    record.events.append("review", verdict="pass")
+    (record.dir / "report.md").mkdir()  # Make writes fail on every platform.
+    queued(store, "B")
+    if schedule:
+        assert scheduler.schedule(config, store, drivers.launch) == ["B"]
+    else:
+        assert reconcile(config, store) == ["A"]
+    assert store.load("A").state == State.AWAITING_HUMAN
+    error, = record.events.read({"error"})
+    assert "report.md" in error["message"]
+    events = record.events.read()
+    assert reconcile(config, store) == []
+    assert record.events.read() == events
+
+
+def test_reconcile_list_failure(config: Config, store: TaskStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(store, "list", Mock(side_effect=StoreError("cannot list tasks")))
+    with pytest.raises(StoreError, match="cannot list tasks"):
+        reconcile(config, store)
+
+
+def test_unwritable_legacy_task_does_not_block_schedule(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                                        monkeypatch: pytest.MonkeyPatch,
+                                                        caplog: pytest.LogCaptureFixture) -> None:
+    record = queued(store, "legacy")
+    record.update(state=State.MERGED.value, merged=False)
+    queued(store, "ready")
+    update = TaskRecord.update
+
+    def fail_migration(task: TaskRecord, **fields: Any) -> None:
+        if task.id == record.id:
+            raise StoreError("locked")
+        update(task, **fields)
+
+    monkeypatch.setattr(TaskRecord, "update", fail_migration)
+    assert scheduler.schedule(config, store, drivers.launch) == ["ready"]
+    assert "legacy" in caplog.text and "locked" in caplog.text
 
 
 @pytest.mark.parametrize("use_branch", [False, True])
@@ -132,6 +175,45 @@ def test_driver_birth_time(store: TaskStore) -> None:
         assert scheduler.driver_alive(record)
         record.update(pid_created=created - 2)
         assert not scheduler.driver_alive(record)
+
+
+@pytest.mark.parametrize("created", [4.5, None])
+def test_installer_blocks_only_its_task(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                        monkeypatch: pytest.MonkeyPatch, created: float | None) -> None:
+    record = queued(store, "A")
+    children = [{"role": "prepare", "pid": 123, "created": created}]
+    record.transition(State.PREPARING)
+    record.update(pid=456, pid_created=2.0, children=children, worktree=str(config.path.parent),
+                  driver_recoveries=1)
+    config.limits.auto_recover_driver = 3
+    queued(store, "B")
+    if created is None:
+        process = Mock()
+        process.is_running.return_value = True
+        monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
+    else:
+        monkeypatch.setattr(proc, "process_created", Mock(return_value=created))
+        stop = Mock(side_effect=proc.ProcError("Still running after cleanup: 123, 789"))
+        monkeypatch.setattr(proc, "stop_tree", stop)
+
+    assert scheduler.schedule(config, store, drivers.launch) == ["B"]
+    failed = store.load("A")
+    assert failed.state == State.FAILED and failed.meta["driver_recoveries"] == 1
+    assert failed.meta["pid"] is None and failed.meta["pid_created"] is None
+    assert failed.meta["children"] == children
+    assert not failed.events.read({"recovery"})
+    error, state = failed.events.tail(2)
+    assert error["type"] == "error" and error["reason"] == state["reason"] == "process_left"
+    assert "123" in error["message"]
+    if created is None:
+        process.kill.assert_not_called()
+    else:
+        assert "789" in error["message"]
+    events = failed.events.read()
+    assert scheduler.schedule(config, store, drivers.launch) == []
+    assert store.load("A").meta == failed.meta and failed.events.read() == events
+    if created is not None:
+        stop.assert_called_once_with(123, created=created)
 
 
 def test_reconcile_cycle(config: Config, store: TaskStore, dead_driver: TaskRecord) -> None:

@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues, prepare, verified
+from orch import open_issues, prepare, proc, verified
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
@@ -156,7 +156,23 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
     if previous_reason == "dependency_change" and record.meta.get("accepted_prepare"):
         restart = False
     auto = by == "auto"
-    if record.meta.get("prepare_interrupted"):
+    if auto and previous_reason == "process_left":
+        raise StoreError(f"{record.id}: check the remaining installer processes before reopening")
+    stop_errors = []
+    for child in record.meta.get("children", []):
+        if child.get("role") != "prepare" or not child.get("pid"):
+            continue
+        created = child.get("created")
+        if created is None and previous_reason == "process_left":
+            # An explicit reopen acknowledges the PID check. Never kill an unidentified process.
+            continue
+        try:
+            proc.stop_tree(child["pid"], created=created)
+        except (proc.ProcError, psutil.Error, OSError) as exc:
+            stop_errors.append(f"installer PID {child['pid']} ({exc})")
+    if stop_errors:
+        raise StoreError(f"{record.id}: cannot reopen: " + "; ".join(stop_errors))
+    if record.meta.get("prepare_interrupted") and previous_reason != "process_left":
         previous_reason = "prepare_interrupted"
     if previous_reason == "prepare_interrupted" and not auto:
         try:
@@ -179,7 +195,7 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
     mode = "rework" if pending else "restart" if restart else "verify"
     record.transition(State.QUEUED, reopened=True, reason=reason, meta_updates=dict(
         resume_mode=mode, budget_base=record.meta.get("tokens_billable", 0),
-        prepare_interrupted=False, **approval_updates,
+        prepare_interrupted=False, children=[], **approval_updates,
         **({} if auto else {"driver_recoveries": 0}),
         **({"profile": profile} if profile is not None else {}),
         **({"session": None} if switch_worker else {}),

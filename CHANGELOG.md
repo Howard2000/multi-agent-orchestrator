@@ -9,6 +9,7 @@
   默认情况下，独立任务合入其记录的基准分支（包括自定义分支）后，orch 会删除任务分支。人工或 Autopilot 合入已登记集成分支的任务会保留分支，直到里程碑验收。验收时，如无未完成的任务依赖该集成分支，orch 也会删除它。设置 `delete_branch_after_merge: false` 可保留所有分支。
 
 **Task limits and reviews**
+- Recovery errors no longer block unrelated tasks. If an installer cannot be stopped or identified, the task fails with `process_left` without using a retry. Check the listed PIDs and end any remaining installer processes before reopening. The next attempt still checks for files the installer changed.
 - Review notes now stay visible in handoff and milestone acceptance until a merged recipient answers them with `--carried` or someone runs `orch issues close`. Use `orch issues <project> --all` to see who closed each issue and why. Passing reviews can leave 20 notes of up to 2000 characters each.
 - Review requests survive interruptions and use the configured driver recovery limit. Reopening a task delivers outstanding comments until a worker turn succeeds.
 - If an interrupted dependency installation changed a task checkout, inspect the reported paths before reopening. Reopening accepts the current files. Integration resumes after you remove any reported files left by the installer.
@@ -19,6 +20,7 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Autopilot now recommends raising the configured budget and resuming after a budget stop. Finished milestones omit parked tasks from the explanation, and audit findings come from the current round.
 - A merge now succeeds when its check process exits during cleanup. If any process in the tree is still running after five seconds, Autopilot reports its PID and keeps the integration checkout blocked.
 - Merges respect `orch approve --keep-worktree` and warn when they keep a worktree with changes made after approval.
 - Before installing dependencies, Autopilot checks approved commits against the current `prepare` inputs and sets aside tasks with unapproved changes.

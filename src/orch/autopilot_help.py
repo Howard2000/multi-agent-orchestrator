@@ -64,11 +64,13 @@ def _check_log(path: str | None, fallback: str) -> str:
 
 
 def explain(run: dict[str, Any] | RunState, store: TaskStore) -> Explanation:
-    """Suggest commands only. A resume retains the run's original budget limits."""
+    """Suggest commands only. A manual resume uses the current configuration's budget limits."""
     data = run if isinstance(run, dict) else asdict(run)
     project, goal = data["project"], data["milestone"]
     directory = store.tasks_dir.parent / "autopilot" / project / milestone_slug(goal)
     history = EventLog(directory / "events.jsonl", goal)
+    if data.get("status") in {"closed", "accepted"}:
+        return Explanation(f"Milestone {goal} is finished.", str(history.path), [])
     events = data.get("events")
     if events is None:
         events = _read(history)
@@ -155,12 +157,9 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
         counts = data.get("counters" if argument == "max_tasks" else "usage", {})
         used = budget.get("used", counts.get(key, "?"))
         limit = budget.get("limit", data.get("budgets", {}).get(argument, "?"))
-        commands = [show, Command(f"orch autopilot start {target}", human_only=True)]
-        if data.get("parked"):
-            commands.append(resume)
         return Explanation(f"Autopilot reached autopilot.{argument} ({used} used, {limit} allowed). "
-                           "Resume keeps the saved limits, so review progress and budgets before starting a new run.",
-                           log, commands)
+                           f"Raise autopilot.{argument} in the configuration and resume the run. "
+                           "A manual resume uses the current limits.", log, [show, resume])
     branch = data.get("branch", "the integration branch")
     if kind == "blocked":
         blocked = _latest(events, step="blocked")
@@ -248,11 +247,16 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
         return TaskExplanation(f"Task {subject} was abandoned. Replace it in the plan or remove it and fix its dependencies.",
                                task_log, [report, progress])
     if kind in {"audit_violation", "dependency_merge"}:
-        problem = _latest(task_events, type="error", reason=kind)
-        findings = [item["text"] for item in problem.get("findings", [])]
-        if not findings:
-            findings = next((e["violations"] for e in reversed(task_events)
-                             if e["type"] == "audit" and "violations" in e), [])
+        findings = []
+        for event in reversed(task_events):
+            if event.get("round") != meta.get("round"):
+                continue
+            if event["type"] == "audit" and "violations" in event:
+                findings = event["violations"]
+                break
+            if event["type"] == "error" and event.get("reason") == kind and "findings" in event:
+                findings = [item["text"] for item in event["findings"]]
+                break
         what = f" ({', '.join(findings)})" if findings else ""
         issue = "has unreviewed dependency inputs" if kind == "dependency_merge" else "failed its worktree audit"
         summary = f"Task {subject} {issue}{what}."
@@ -311,6 +315,14 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
         changed = f" ({paths})" if paths else ""
         return TaskExplanation(f"The reviewer modified the worktree for {subject}{changed}, invalidating the checks. "
                                "Inspect and correct the changes before reopening.", cause, [diff, reopen])
+    if failure == "process_left":
+        message = problem.get("message") or ", ".join(
+            str(child["pid"]) for child in meta.get("children", []) if child.get("role") == "prepare"
+        )
+        detail = f" ({message})" if message else ""
+        return TaskExplanation(f"Installer cleanup failed for {subject}{detail}. "
+                               "Check the PIDs, end any remaining installer processes, then reopen the task.",
+                               cause, [reopen])
     if failure == "prepare_interrupted":
         paths = ", ".join(problem.get("paths", [])) or "the checkout"
         return TaskExplanation(f"An interrupted dependency installation changed {paths} for {subject}. "
