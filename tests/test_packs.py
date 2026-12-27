@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from orch.config import CheckSpec, Config
+from orch.open_issues import CarriedIssue
 from orch.packs import MAX_FIXED_BYTES, PackError, review_pack
 from orch.pipeline import build_report
 from orch.states import State
@@ -262,3 +263,39 @@ def test_dependency_evidence(review: Review) -> None:
     text = review_pack(config, record, wt).text
     evidence = text.split("## Evidence")[1].split("## Diff")[0]
     assert "demo.lock accepted by demo" in evidence
+
+
+def test_interrupted_prepare_evidence(review: Review) -> None:
+    config, record, wt = review
+    record.update(round=3)
+    record.events.append("error", round=1, reason="prepare_interrupted",
+                         paths=["demo.txt", "answer.txt", "HEAD"], message="Interrupted preparation")
+    evidence = review_pack(config, record, wt).text.split("## Evidence")[1].split("## Diff")[0]
+    assert "prepare_interrupted" in evidence and "round 1" in evidence
+    assert "demo.txt, answer.txt, HEAD" in evidence
+
+
+@pytest.mark.parametrize("remaining", [40000, 1024, 1])
+def test_carried_section_fits_remaining_budget(review: Review, remaining: int) -> None:
+    config, record, wt = review
+    first = review_pack(config, record, wt)
+    size = sum(n for name, n in first.sections.items() if name != "diff")
+    path = record.dir / "task.md"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("x" * (MAX_FIXED_BYTES - size - remaining))
+    issues = [CarriedIssue("A", "T1", "é" * 2000, f"A#{n}") for n in range(1, 21)]
+    record.events.append("pack", role="worker", carried=[i.as_event() for i in issues])
+    pack = review_pack(config, record, wt)
+    assert sum(n for name, n in pack.sections.items() if name != "diff") <= MAX_FIXED_BYTES
+    assert pack.sections.get("carried issues", 0) <= min(40960, remaining)
+    assert "not_applicable" in pack.text and "means open" in pack.text
+    full = record.dir / "carried.md"
+    assert "A#20" in full.read_text(encoding="utf-8")
+    assert "carried.md" in pack.text and "issues omitted" in pack.text
+    if remaining > 1:
+        assert str(full) in pack.text
+    else:
+        assert "20 issues omitted" in pack.text
+    assert sum(pack.sections.values()) == len(pack.text.encode("utf-8"))
+    if remaining > 10000:
+        assert "A#1 " in pack.text and "A#20 " not in pack.text

@@ -7,10 +7,11 @@ import threading
 from typing import Any
 from unittest.mock import Mock, patch
 
+import psutil
 import pytest
 
-from orch import autopilot, cli, integration, ops, pipeline, prepare, verified
-from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
+from orch import autopilot, cli, integration, ops, pipeline, prepare, proc, verified
+from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, PrepareSpec, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
 from orch.locks import FileLock, LockError, test_lock_path as project_lock_path
@@ -218,6 +219,37 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert accepted["deleted_branches"] == [wt.branch, registered.branch] and not accepted["warnings"]
     assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
     assert env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_merge_check_exits_during_cleanup(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                         ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, _ = ready
+    env.config.project("demo").checks = [CheckSpec("unit", env.command)]
+    run = integration.runner.run_check
+    check = Mock(pid=123456789)
+    check.create_time.return_value = 42
+    # The spawn callback records the PID, then it disappears between cleanup's two lookups.
+    lookups = Mock(side_effect=[check, check, psutil.NoSuchProcess(check.pid)])
+
+    def lookup(pid: int) -> psutil.Process:
+        return lookups() if pid == check.pid else psutil.Process(pid)
+
+    def run_check(spec: CheckSpec, cwd: Path, log: Path, **kwargs: Any) -> CheckResult:
+        spawned = kwargs["on_spawn"]
+        kwargs["on_spawn"] = lambda pid: spawned(check.pid)
+        return run(spec, cwd, log, **kwargs)
+
+    with patch.object(proc, "psutil", wraps=psutil) as ps, patch.object(integration.runner, "run_check", run_check):
+        ps.Process.side_effect = lookup
+        ps.NoSuchProcess = psutil.NoSuchProcess
+        ps.AccessDenied = psutil.AccessDenied
+        ps.Error = psutil.Error
+        result = integration.merge_task(env.config, env.store, record.id)
+    assert lookups.call_count == 3
+    assert result.ok and result.verified
+    entry = integration.get(env.config, "demo", registered.branch)
+    assert entry and entry.busy is None
 
 
 @pytest.mark.parametrize("detected", [False, True])
@@ -748,6 +780,7 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
                           milestone_merge: TaskRecord) -> None:
     env, record = pipeline_env, milestone_merge
     repo = env.config.project("demo").repo
+    record.events.append("review", verdict="pass", open_issues=[{"for": "Later", "text": "Check parser."}])
     # Exercise the base checkout lookup when the primary worktree is on another branch.
     git(["switch", "-c", "elsewhere"], repo)
     target = env.root / "base-checkout"
@@ -779,6 +812,8 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert not git(["branch", "--list", registered.branch], repo)
     accepted = integration.acceptance(*args)
     assert accepted["commits"] == view["commits"] and accepted["diffstat"] == view["diffstat"]
+    assert accepted["open_issue_count"] == 1 and accepted["open_issues"] == view["open_issues"]
+    assert accepted["open_issues"][0]["delivery"] == "goes to Later"
     assert accepted["files_changed"] == 1 and not accepted["ready"]
     assert tip(repo) == registered.base_commit and not Path(registered.worktree).exists()
     closed = integration.get(env.config, "demo", registered.branch)
@@ -1366,28 +1401,32 @@ def test_restore_conflict(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert tip(wt.path) == env.store.load(record.id).meta["commit"]
 
 
-@pytest.mark.parametrize("alive,stopped", [(False, True), (True, True), (True, False)])
-def test_recover_process(pipeline_env: PipelineEnv, registered: IntegrationBranch, alive: bool, stopped: bool) -> None:
+@pytest.mark.parametrize("survivor", [None, 123, 456])
+def test_recover_process(pipeline_env: PipelineEnv, registered: IntegrationBranch, survivor: int | None) -> None:
     env = pipeline_env
     project = env.config.project("demo")
     with integration._registry(env.config, project) as (path, branches):
         branches[registered.branch].busy = dict(children=[dict(pid=123, created=42)])
         integration._save(path, branches)
-    process = Mock()
+    process = Mock(pid=123)
+    child = Mock(pid=456)
     process.create_time.return_value = 42
-    gone = integration.psutil.NoSuchProcess(123)
-    with patch.object(integration, "psutil", wraps=integration.psutil) as ps, patch.object(
-            integration.proc, "kill_tree", return_value=stopped) as kill:
-        ps.Process.side_effect = [process, process if alive else gone]
-        ps.NoSuchProcess = type(gone)
-        ps.Error = type(gone).__base__
-        if alive:
-            with pytest.raises(IntegrationError, match="123"):
+    process.children.return_value = [child]
+    process.is_running.return_value = survivor == process.pid
+    child.is_running.return_value = survivor == child.pid
+    tree = [child, process]
+    alive = [p for p in tree if p.pid == survivor]
+    gone = [p for p in tree if p.pid != survivor]
+    with patch.object(psutil, "Process", return_value=process), patch.object(
+            psutil, "wait_procs", return_value=(gone, alive)) as wait:
+        if survivor is not None:
+            with pytest.raises(IntegrationError, match=str(survivor)):
                 integration.recover(env.config, env.store, "demo", registered.branch)
         else:
             integration.recover(env.config, env.store, "demo", registered.branch)
-        kill.assert_called_once_with(123, created=42)
-    assert bool(integration.get(env.config, project, registered.branch).busy) == alive
+        wait.assert_called_once_with(tree, timeout=5)
+    entry = integration.get(env.config, project, registered.branch)
+    assert entry and bool(entry.busy) == (survivor is not None)
 
 
 def test_ambiguous_publication(pipeline_env: PipelineEnv, registered: IntegrationBranch,
@@ -1563,3 +1602,118 @@ def test_task_inherited_from_base(pipeline_env: PipelineEnv, registered: Integra
     plan(env, {"id": record.id}, {"id": milestone_merge.id})
     view = integration.acceptance(env.config, env.store, "demo", registered.branch)
     assert view["ready"] and [task["task"] for task in view["tasks"]] == [milestone_merge.id]
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_interrupted_prepare_on_candidate(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                          ready: tuple[TaskRecord, Worktree], stray: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    project.prepare = [PrepareSpec('{python} -c "print(1)"')]
+    target = Path(registered.worktree)
+    (wt.path / "candidate.txt").write_bytes(b"tracked only on candidate")
+    pending = prepare.interruption_path(target)
+    extra = target / "demo.txt"
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        assert pending.exists() and not git(["branch", "--show-current"], target)
+        (target / "candidate.txt").write_bytes(b"installer edit")
+        (target / "answer.txt").write_bytes(b"installer edit")
+        if stray:
+            extra.write_bytes(b"stray")
+            git(["add", "demo.txt"], target)
+            git(["commit", "-m", "demo"], target)
+            (target / "toy.txt").write_bytes(b"untracked")
+        raise Interrupted
+
+    with patch.object(integration.runner, "run_check", interrupt), patch.object(integration._Checkout, "restore"):
+        with pytest.raises(Interrupted):
+            integration.merge_task(env.config, env.store, record.id)
+    assert pending.exists()
+    project.prepare = []
+    if stray:
+        # The switch discards the installer commit. Only the untracked file remains.
+        with pytest.raises(IntegrationError, match="toy.txt") as problem:
+            integration.recover(env.config, env.store, "demo", registered.branch)
+        assert "candidate.txt" not in str(problem.value) and not extra.exists()
+        assert not integration.get(env.config, project, registered.branch).busy
+        (target / "toy.txt").write_bytes(b"still here")
+        answer = target / "answer.txt"
+        original = answer.read_bytes()
+        answer.write_bytes(b"later edit")
+        with pytest.raises(IntegrationError, match="toy.txt"):
+            integration.verify_baseline(env.config, "demo", registered.branch, env.root, abort=threading.Event())
+        assert answer.read_bytes() == b"later edit"
+        answer.write_bytes(original)
+        (target / "toy.txt").unlink()
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    assert not pending.exists()
+    assert git(["branch", "--show-current"], target).strip() == registered.branch
+    assert tip(target) == registered.base_commit and not git(["status", "--porcelain"], target)
+    assert not integration.get(env.config, project, registered.branch).busy
+
+
+def test_out_of_scope_issue_at_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                          milestone_merge: TaskRecord, capsys: pytest.CaptureFixture[str]) -> None:
+    env, recipient = pipeline_env, milestone_merge
+    for name in ("A", "B", "C"):
+        record = env.store.create(replace(recipient.spec(), id=name, source=None,
+                                          milestone="M2" if name == "C" else "M1"), "quick")
+        record.update(state="merged")
+        record.events.append("review", verdict="pass", open_issues=[
+            {"for": recipient.id, "text": "Check parser."}, *[{"text": f"Note {n}"} for n in range(10)]])
+    recipient.events.append("pack", role="worker", carried=[
+        {"from": "A", "for": recipient.id, "text": "Check parser.", "id": "A#1", "hash": "476629003b1ff3fc"}])
+    recipient.events.append("review", verdict="pass", by="planner", carried=[
+        dict(id="A#1", hash="476629003b1ff3fc", status="open", reason="Out of scope")])
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["ready"] and view["open_issue_count"] == 22 and len(view["open_issues"]) == 20
+    rows = {row["id"]: row for row in view["open_issues"]}
+    assert rows["A#1"]["delivery"] is None
+    assert rows["B#1"]["delivery"] == f"arrived too late for {recipient.id}"
+    assert "C#1" not in rows
+    cli._print_acceptance(view)
+    output = capsys.readouterr().out
+    assert "Open issues: 22" in output and "A#1" in output and "Check parser." in output
+    integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    accepted = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert accepted["open_issues"] == view["open_issues"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "malformed", "log"])
+def test_unreadable_issue_source_does_not_block_acceptance(
+    pipeline_env: PipelineEnv, registered: IntegrationBranch, milestone_merge: TaskRecord,
+    monkeypatch: pytest.MonkeyPatch, problem: str,
+) -> None:
+    env = pipeline_env
+    milestone_merge.events.append("review", verdict="pass", open_issues=[{"text": "Check parser."}])
+    other = env.store.create(replace(milestone_merge.spec(), id="Other", source=None, milestone="M2"), "quick")
+    other.update(state="merged")
+    other.events.append("review", verdict="pass", open_issues=[{"text": "Other note."}])
+    if problem == "missing":
+        (other.dir / "task.md").unlink()
+    elif problem == "malformed":
+        (other.dir / "task.md").write_text("Invalid description", encoding="utf-8")
+    else:
+        read = EventLog.read
+
+        def read_log(log: EventLog, types: set[str] | None = None) -> list[dict]:
+            if log.path == other.events.path:
+                raise OSError("Cannot read unrelated log")
+            return read(log, types)
+
+        monkeypatch.setattr(EventLog, "read", read_log)
+        monkeypatch.setattr(integration, "_checked", lambda *args: False)
+
+    args = (env.config, env.store, "demo", registered.branch)
+    view = integration.acceptance(*args)
+    assert view["ready"] and not view["blocking"]
+    assert view["open_issue_count"] == 1
+    assert view["open_issues"][0]["id"] == f"{milestone_merge.id}#1"
+    assert "Other" in view["warning"] and "may be incomplete" in view["warning"]
+    if problem == "log":
+        assert "Cannot read unrelated log" in view["warning"] and "has not been verified" in view["warning"]
+    else:
+        assert "task.md" in view["warning"]
+    assert integration.accept(*args, by="cli")["merge_commit"]

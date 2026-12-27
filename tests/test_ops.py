@@ -101,7 +101,8 @@ def test_submission_publication(config: Config, store: TaskStore, spec: Path,
     assert record.spec().id == record.id and record.meta["base_branch"] == "main"
     draft, pack, queued, submitted = record.events.read()
     assert [draft["to"], queued["to"]] == ["draft", "queued"]
-    assert pack["carried"] == [{"from": "T-0", "for": "T-1", "text": "Check parser."}]
+    assert pack["carried"] == [{"from": "T-0", "for": "T-1", "text": "Check parser.",
+                                "id": "T-0#1", "hash": "476629003b1ff3fc"}]
     assert submitted["action"] == "submit" and submitted["by"] == "autopilot"
 
 
@@ -277,3 +278,28 @@ def test_abort_and_reopen_refuse_integrating(config: Config, store: TaskStore, f
     with pytest.raises(ops.OpsError, match="resume the run"):
         ops.reopen(config, store, failed.id, launch=launch, by="cli")
     assert store.load(failed.id).meta == failed.meta
+
+
+def test_request_changes_one_write(config: Config, store: TaskStore, spec: Path,
+                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    record = store.create(parse_task(spec), "default")
+    record.update(state="awaiting_review", round=3, driver_recoveries=2, review_rounds=1,
+                  pid=123, pid_created=4.5, foreground_command="old", children=[{"pid": 456}])
+    monkeypatch.setattr(ops.psutil, "pid_exists", lambda pid: False)
+    update = TaskRecord.update
+    writes = []
+
+    def publish(task: TaskRecord, **fields: object) -> None:
+        review, = task.events.read({"review"})
+        assert Path(review["comments_path"]).read_text(encoding="utf-8") == "Fix demo"
+        writes.append(fields)
+        update(task, **fields)
+
+    monkeypatch.setattr(TaskRecord, "update", publish)
+    ops.review(config, store, record.id, verdict="changes_requested", by="api", comments="Fix demo")
+    fields, = writes
+    assert fields["state"] == "changes_requested" and fields["review_pending"]
+    assert fields["review_rounds"] == 2 and fields["driver_recoveries"] == 0
+    assert fields["review_comments_path"] == str(record.dir / "reviews/r2.md")
+    assert not any(fields[key] for key in ("pid", "pid_created", "foreground_command", "children"))
+    assert record.events.tail(1)[0]["to"] == "changes_requested"

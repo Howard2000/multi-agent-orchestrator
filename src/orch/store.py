@@ -77,10 +77,11 @@ class TaskRecord:
         except (LockError, OSError, TypeError, ValueError) as exc:
             raise StoreError(f"{path}: {exc}") from exc
 
-    def transition(self, dst: State, **fields: Any) -> None:
+    def transition(self, dst: State, *, meta_updates: dict[str, Any] | None = None, **fields: Any) -> None:
+        """Publish the state and its metadata together, then log the transition."""
         src = self.state
         check_transition(src, dst)
-        self.update(state=dst.value)
+        self.update(state=dst.value, **(meta_updates or {}))
         self.events.append("state", round=self.round, **{**fields, "from": src.value, "to": dst.value})
 
     def update(self, **fields: Any) -> None:

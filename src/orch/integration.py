@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import ops, pipeline, prepare, proc, runner, verified
+from orch import open_issues, ops, pipeline, prepare, proc, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -270,20 +270,10 @@ def _check_target(config: Config, project: Project, branch: str, target: Path, t
 
 def _stop_children(busy: dict[str, Any]) -> None:
     for child in busy["children"]:
-        pid, created = child["pid"], child["created"]
+        pid = child["pid"]
         try:
-            current = psutil.Process(pid).create_time()
-            if created is None:
-                raise IntegrationError(f"Cannot identify integration process {pid}")
-            if current != created:
-                continue  # PID reused since the interrupted check.
-            if not proc.kill_tree(pid, created=created):
-                raise IntegrationError(f"Could not stop integration process tree {pid}")
-            if psutil.Process(pid).create_time() == created:
-                raise IntegrationError(f"Integration process {pid} is still running")
-        except psutil.NoSuchProcess:
-            continue
-        except (psutil.Error, OSError) as exc:
+            proc.stop_tree(pid, created=child["created"])
+        except (proc.ProcError, psutil.Error, OSError) as exc:
             raise IntegrationError(f"Cannot stop integration process {pid}: {exc}") from exc
 
 
@@ -312,13 +302,48 @@ class _Checkout:
         self.entry.busy["children"].append(dict(pid=pid, created=proc.process_created(pid)))
         self.save()
 
+    def _interrupted_prepare(self) -> Path:
+        """Persist candidate-relative names before a switch can change their meaning."""
+        pending = prepare.interruption_path(self.target)
+        marker = pending.with_name("orch-prepare-leftovers.json")
+        if pending.exists():
+            changes = prepare.interrupted(in_place(self.target), pending)
+            if changes:
+                tracked = git(["ls-tree", "-r", "-z", "--name-only", changes.head], self.target)
+                names = sorted(set(changes.paths).difference(tracked.split("\0")))
+                if names:
+                    temporary = marker.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(names), encoding="utf-8")
+                    temporary.replace(marker)
+                pending.unlink()
+        return marker
+
+    def _check_leftovers(self, marker: Path) -> None:
+        try:
+            names = json.loads(marker.read_text(encoding="utf-8-sig"))
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise ValueError
+        except FileNotFoundError:
+            return
+        except ValueError as exc:
+            raise IntegrationError(f"{marker}: invalid prepare leftovers") from exc
+        # The restored branch may itself own a path absent from the candidate.
+        tracked = set(git(["ls-tree", "-r", "-z", "--name-only", "HEAD"], self.target).split("\0"))
+        remaining = [name for name in names if name not in tracked
+                     and ((self.target / name).exists() or (self.target / name).is_symlink())]
+        if remaining:
+            raise IntegrationError(f"{self.target}: remove files left by interrupted preparation: {', '.join(remaining)}")
+        marker.unlink()
+
     def restore(self) -> None:
         if self.entry.busy is None:
+            self._check_leftovers(self._interrupted_prepare())
             return
         branch, target = self.entry.branch, self.target
         entry = assert_auto_merge_allowed(self.config, self.project, branch, detached_ok=True)
         if Path(entry.worktree) != target or entry.busy is None:
             raise IntegrationError(f"{branch}: integration registration changed")
+        leftovers = self._interrupted_prepare()
         git_dir = Path(git(["rev-parse", "--absolute-git-dir"], target).strip())
         for name in ("rebase-merge", "rebase-apply"):
             if (git_dir / name).is_dir():
@@ -338,6 +363,7 @@ class _Checkout:
             raise IntegrationError(f"{branch}: dirty integration worktree {target}")
         self.entry.busy = None
         self.save()
+        self._check_leftovers(leftovers)
 
 
 @contextmanager
@@ -347,13 +373,12 @@ def _checkout(config: Config, project: Project, branch: str) -> Iterator[_Checko
         entry = get(config, project, branch)
         if entry and entry.busy is not None:
             _stop_children(entry.busy)
-            checkout = _Checkout(config, project, entry)
-            checkout.restore()
         else:
             entry = assert_auto_merge_allowed(config, project, branch)
-            checkout = _Checkout(config, project, entry)
-            if git(["status", "--porcelain", "--untracked-files=no"], checkout.target):
-                raise IntegrationError(f"{project.name}/{branch}: dirty integration worktree {checkout.target}")
+        checkout = _Checkout(config, project, entry)
+        checkout.restore()
+        if git(["status", "--porcelain", "--untracked-files=no"], checkout.target):
+            raise IntegrationError(f"{project.name}/{branch}: dirty integration worktree {checkout.target}")
         entry.busy = dict(children=[])
         checkout.save()
         try:
@@ -664,9 +689,10 @@ def recover(config: Config, store: TaskStore, project_name: str, branch: str) ->
         try:
             if entry.busy is not None:
                 _Checkout(config, project, entry).restore()
-            elif published:
+            elif published or entry.state == "active":
                 assert_auto_merge_allowed(config, project, branch)
-                if git(["status", "--porcelain", "--untracked-files=no"], Path(entry.worktree)):
+                _Checkout(config, project, entry).restore()
+                if published and git(["status", "--porcelain", "--untracked-files=no"], Path(entry.worktree)):
                     raise IntegrationError(f"{project_name}/{branch}: dirty integration worktree {entry.worktree}")
         except (OSError, WorktreeError, LockError) as exc:
             raise IntegrationError(f"{project_name}/{branch}: {exc}") from exc
@@ -1011,13 +1037,19 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
                           notes_path=str(notes) if notes.is_file() else None,
                           tokens_billable=record.meta.get("tokens_billable", 0)))
     incomplete = [item["id"] for item in items if item["id"] not in finished]
-    warning = (None if _checked(settings, entry, tip) else
-               f"Warning: the current tip of {branch} has not been verified here with the current checks.")
+    warnings: list[str] = []
+    if not _checked(settings, entry, tip):
+        warnings.append(f"Warning: the current tip of {branch} has not been verified here with the current checks.")
+    issue_warnings: list[str] = []
+    issues = open_issues.for_milestone(records, plan, entry.milestone, warnings=issue_warnings)
+    if issue_warnings:
+        warnings.append("Warning: the open issue list may be incomplete.")
+        warnings.extend(issue_warnings)
     return dict(project=project, milestone=entry.milestone, branch=branch, base_branch=base,
                 state=entry.state, accepted=entry.accepted, run=run, commits=commits[:200],
                 truncated=len(commits) > 200, diffstat=diffstat, files_changed=files, tasks=tasks,
                 plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete,
-                warning=warning)
+                warning="\n".join(warnings) or None, **open_issues.preview(issues))
 
 
 def _delete_accepted_branch(config: Config, project: Project, branch: str, commit: str,

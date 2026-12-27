@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -846,8 +847,12 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     entry = integration.create(env.config, "demo", "M1", by="cli")
     git(["commit", "--allow-empty", "-m", "release"], Path(entry.worktree))
     args = ("demo", "--goal", "M1")
+    record = env.store.create(replace(parse_task(env.spec), source=None, milestone="M1"), "quick")
+    record.update(state="merged")
+    record.events.append("review", verdict="pass", open_issues=[{"for": "Later", "text": "Check parser."}])
     assert invoke(env, "autopilot", "show", *args, "--json") == 0
     view = json.loads(capsys.readouterr().out)
+    assert view["open_issue_count"] == 1 and view["open_issues"][0]["delivery"] == "goes to Later"
     assert view["branch"] == entry.branch and view["ready"]
     assert view["commits"][0]["subject"] == "release"
     repo = env.config.project("demo").repo
@@ -855,6 +860,7 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     assert invoke(env, "autopilot", "accept", *args) == 2
     captured = capsys.readouterr()
     assert "release" in captured.out and "--yes" in captured.err
+    assert "Open issues: 1" in captured.out and "Check parser." in captured.out
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "m1")
     assert invoke(env, "autopilot", "accept", *args) == 2
@@ -897,3 +903,47 @@ def test_show_manual_merge(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixt
     assert invoke(env, "autopilot", "show", "demo", "--goal", "M1") == 0
     output = capsys.readouterr().out
     assert "False" in output and "manual\tplanner" in output and "Warning:" in output
+
+
+def test_issues_filter_close_and_unreadable_task(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    plan(env, {"id": "A"})
+    for name in ("A", "B", "Broken"):
+        record = env.store.create(replace(parse_task(env.spec), id=name, source=None, milestone="M2"), "quick")
+        record.update(state="merged")
+        record.events.append("review", verdict="pass", open_issues=[{"for": "C", "text": "Check parser."}])
+        if name == "Broken":
+            (record.dir / "meta.json").write_text("{", encoding="utf-8")
+    assert invoke(env, "issues", "demo", "--milestone", "M1", "--json") == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out) == [dict(id="A#1", target="C", status="open", text="Check parser.")]
+    assert "Broken" in output.err and "may be shown as open" in output.err
+    assert invoke(env, "issues", "close", "A#2", "--reason", "Fixed") == 2
+    assert invoke(env, "issues", "close", "A#1", "--reason", " ") == 2
+    assert invoke(env, "issues", "close", "A#1", "--reason", "Fixed", "--by", "person") == 0
+    capsys.readouterr()
+    assert invoke(env, "issues", "close", "A#1", "--reason", "Again") == 0
+    assert "already closed by person" in capsys.readouterr().out
+    event, = env.store.load("A").events.read({"issue"})
+    assert event["task"] == "A" and event["reason"] == "Fixed"
+    assert invoke(env, "issues", "demo", "--json") == 0
+    assert [row["id"] for row in json.loads(capsys.readouterr().out)] == ["B#1"]
+    assert invoke(env, "issues", "demo", "--all", "--json", "--milestone", "M1") == 0
+    row, = json.loads(capsys.readouterr().out)
+    assert row == dict(id="A#1", target="C", status="closed", text="Check parser.",
+                       closed_by="person", reason="Fixed", handled_by=None)
+    assert invoke(env, "issues", "demo", "--milestone", "M2") == 0
+    assert "B#1" in capsys.readouterr().out
+
+
+def test_close_issue_reports_unreadable_source_log(pipeline_env: PipelineEnv,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="merged")
+    record.events.append("review", verdict="pass", open_issues=[{"text": "Check parser."}])
+    with patch.object(cli.EventLog, "read", side_effect=OSError("Cannot read source log")):
+        assert invoke(env, "issues", "close", f"{record.id}#1", "--reason", "Fixed") == 2
+    error = capsys.readouterr().err
+    assert "Unknown issue" in error and "Cannot read source log" in error
+    assert not record.events.read({"issue"})

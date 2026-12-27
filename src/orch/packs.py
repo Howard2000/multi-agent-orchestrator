@@ -18,6 +18,11 @@ from orch.worktree import Worktree, WorktreeError, diff, diff_files, glob_match
 
 
 MAX_FIXED_BYTES = 200 * 1024
+_CARRIED_GUIDE = (
+    "On pass, optionally answer each carried issue with an id in `carried`. Give a nonempty reason. "
+    "Use resolved for a fix and not_applicable only if the problem does not exist or no longer exists. "
+    "Not part of this task means open. Unanswered issues stay open. Omit carried for changes_requested."
+)
 
 
 class PackError(Exception):
@@ -31,6 +36,7 @@ class Pack:
     omitted: list[str]
     author_included: bool
     path: Path
+    carried: list[open_issues.CarriedIssue]
 
 
 def _issue_targets(config: Config, record: TaskRecord) -> list[str]:
@@ -39,8 +45,8 @@ def _issue_targets(config: Config, record: TaskRecord) -> list[str]:
         plan = load_plan(project.plan_path)
         if plan.project != project.name or not plan.items:
             return []
-        milestone = next((item.milestone for item in plan.items if item.id == record.id), None)
-        milestone = milestone or record.spec().milestone
+        item = next((entry for entry in plan.items if entry.id == record.id), None)
+        milestone = open_issues.milestone_for(item, record)
     except (PlanError, TaskSpecError, RecursionError):
         return []
     if milestone is None:
@@ -72,7 +78,8 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
     parts.append(
         'Reply with only this JSON object: {"verdict": "pass" | "changes_requested", '
         '"comments": str, "notes": str, "categories": [str], "lesson": str, '
-        '"open_issues": [{"for": str | null, "text": str}]}. '
+        '"open_issues": [{"for": str | null, "text": str}], '
+        '"carried": [{"id": str, "status": "resolved" | "not_applicable" | "open", "reason": str}]}. '
         "For changes_requested, comments must be non-empty "
         "and include all requested changes at once. For pass, notes must be non-empty and "
         "include decisions and reasons, along with any dropped alternatives. "
@@ -94,6 +101,7 @@ def _instructions(config: Config, record: TaskRecord, wt: Worktree, include_auth
         "Rejection categories:\n"
         + "\n".join(f"- {name}: {rejections.CATEGORY_HELP[name]}" for name in rejections.CATEGORIES)
     )
+    parts.append(_CARRIED_GUIDE)
     return "\n\n".join(parts)
 
 
@@ -162,8 +170,12 @@ def _evidence(project: Project, record: TaskRecord, events: list[dict], patches:
             lines.append(f"- Process-kill warning ({warning}): {event['cmd']}")
         else:
             result = "; ".join(event["violations"]) or "no violations"
-            lines.append(f"- Audit: {result}, ignored {len(event.get('ignored', []))} validation outputs")
+            label = "Audit before rework" if event.get("before_rework") else "Audit"
+            lines.append(f"- {label}: {result}, ignored {len(event.get('ignored', []))} validation outputs")
     for event in events:
+        if event["type"] == "error" and event.get("reason") == "prepare_interrupted":
+            affected = ", ".join(event["paths"])
+            lines.append(f"- Interrupted preparation (prepare_interrupted) in round {event['round']} changed {affected}.")
         if event["type"] == "human" and event.get("action") == "accept_dependencies":
             names = ", ".join(event["inputs"])
             lines.append(f"- Changed dependency inputs {names} accepted by {event['by']} in round {event['round']}.")
@@ -277,7 +289,7 @@ def _optional_text(path: Path) -> str:
 
 
 def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict],
-            include_author: bool) -> tuple[str, dict[str, int], list[str]]:
+            include_author: bool, issues: list[open_issues.CarriedIssue]) -> tuple[str, dict[str, int], list[str]]:
     project = config.project(record.meta["project"])
     parts: list[str] = []
     sections: dict[str, int] = {}
@@ -302,15 +314,32 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
     artifacts = record.meta.get("artifact_paths", project.artifact_paths)
     patches = diff_files(wt, exclude=exclude, artifact_paths=artifacts)
     add("evidence", _evidence(project, record, events, patches))
-    if issues := open_issues.from_pack(events):
-        add("carried issues", open_issues.render(issues)
-            + "\n\nCheck whether each issue has been handled or no longer applies.")
     if previous := record.meta.get("review_comments_path"):
         add("previous comments", _optional_text(Path(previous)))
     if include_author:
         final = _optional_text(record.round_path(record.round, "final.md"))
         if final.strip():
             add("author", "### Author's own statement (not verified)\n\n" + final)
+
+    if issues:
+        remaining = min(open_issues.MAX_BYTES, MAX_FIXED_BYTES - sum(sections.values()))
+        hint = "\n\nCheck whether each issue has been handled or no longer applies."
+        overhead = len("## Carried issues\n\n\n\n") + len(hint)
+        path = record.dir / "carried.md"
+        body = open_issues.render(issues, path=path, limit=remaining - overhead)
+        if body:
+            add("carried issues", body + hint)
+        else:
+            # Even a full fixed pack can point to the notes by shortening the guidance.
+            guide = ("On pass give reasons. Out of scope means open. Use not_applicable only for absent problems. "
+                     f"{len(issues)} issues omitted. See ")
+            for location in (str(path), "carried.md in the task directory"):
+                compact = guide + location
+                delta = len(compact.encode("utf-8")) - len(_CARRIED_GUIDE)
+                if delta <= remaining:
+                    parts[0] = parts[0].removesuffix(_CARRIED_GUIDE + "\n\n") + compact + "\n\n"
+                    sections["instructions"] += delta
+                    break
 
     if sum(sections.values()) > MAX_FIXED_BYTES:
         sizes = ", ".join(f"{name}={size}" for name, size in sections.items())
@@ -325,10 +354,11 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
 def review_pack(config: Config, record: TaskRecord, wt: Worktree, *, include_author: bool = False) -> Pack:
     """Prepare and record the exact review text, reusing an unchanged latest delivery."""
     try:
-        events = record.events.read({"check", "audit", "state", "pack", "human"})
-        text, sections, omitted = _render(config, record, wt, events, include_author)
+        events = record.events.read({"check", "audit", "state", "pack", "human", "error"})
+        issues = open_issues.received(TaskStore(config.server.data_dir), record, events)
+        text, sections, omitted = _render(config, record, wt, events, include_author, issues)
         author_included = "author" in sections
         path = _save(record, text, sections, omitted, author_included, events)
     except (OSError, UnicodeError, WorktreeError) as exc:
         raise PackError(f"{record.dir}: {exc}") from exc
-    return Pack(text, sections, omitted, author_included, path)
+    return Pack(text, sections, omitted, author_included, path, issues)

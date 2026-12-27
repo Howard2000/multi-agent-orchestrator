@@ -62,31 +62,35 @@ def collect_progress(config: Config, project_name: str, *, today: date | None = 
     items = {item.id: item for item in plan.items}
     ids = specs.keys() | records.keys() | items.keys()
     states = {task_id: records[task_id].state.value if task_id in records else "planned" for task_id in ids}
+    for issue in open_issues.collect(records):
+        target = issue.note.target
+        if not issue.closure and target is not None and target not in ids:
+            warnings.append(f"{issue.note.source}: open issue refers to unknown task {target}")
     tasks: list[TaskProgress] = []
     for task_id in sorted(ids):
         spec, record, item = specs.get(task_id), records.get(task_id), items.get(task_id)
         title = (spec.title if spec else None) or (record.meta.get("title") if record else None)
         title = title or (item.title if item else None) or task_id
-        milestone = spec.milestone if spec else item.milestone if item else None
+        try:
+            milestone = open_issues.milestone_for(item, record, spec)
+        except TaskSpecError as exc:
+            # Older records can have metadata and events without a saved task.md.
+            if not isinstance(exc.__cause__, FileNotFoundError):
+                warnings.append(str(exc))
+            milestone = open_issues.milestone_for(item, None, spec)
         dependencies = list(spec.depends_on if spec else item.depends_on if item else [])
         if spec and item:
             for field in ("milestone", "depends_on"):
                 planned, specified = getattr(item, field), getattr(spec, field)
                 if planned and specified and planned != specified:
-                    warnings.append(f"{task_id}: {field} differs between spec and plan; using spec")
+                    preferred = "plan" if field == "milestone" else "spec"
+                    warnings.append(f"{task_id}: {field} differs between spec and plan; using {preferred}")
         for dependency in dependencies:
             if dependency not in ids:
                 warnings.append(f"{task_id}: unknown dependency {dependency}")
         actual_start = actual_end = None
         if record:
-            events = record.events.read({"state", "merge", "review"})
-            if record.state == State.MERGED:
-                for issue in open_issues.last_pass(task_id, events):
-                    if issue.target is not None and issue.target not in ids:
-                        warnings.append(f"{task_id}: open issue refers to unknown task {issue.target}")
-            for event in events:
-                if event["type"] == "review":
-                    continue
+            for event in record.events.read({"state", "merge"}):
                 try:
                     timestamp = datetime.fromisoformat(event["ts"])
                 except (KeyError, TypeError, ValueError):

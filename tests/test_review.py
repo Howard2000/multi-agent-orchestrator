@@ -7,6 +7,7 @@ import time
 import pytest
 
 from orch import cli, ops, planner
+from orch.open_issues import CarriedIssue
 from orch.config import Config
 from orch.store import TaskRecord
 from orch.pipeline import build_report, drive_task, start_task
@@ -301,3 +302,43 @@ def test_review_notes(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch
     assert invoke(env, "review", "T1", "--pass", "--notes", str(notes)) == 0
     assert (record.dir / "planner_notes.md").read_text(encoding="utf-8") == "Latest decision."
     assert record.events.read({"review"})[-1]["notes_chars"] == len("Latest decision.")
+
+
+def test_replay_request_after_review_event(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    record = env.run()
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(TaskRecord, "transition", interrupted)
+        ops.review(env.config, env.store, record.id, verdict="changes_requested", by="api", comments="Fix demo")
+    saved = env.store.load(record.id)
+    assert saved.state == State.AWAITING_REVIEW and saved.meta["review_rounds"] == 0
+    assert len(saved.events.read({"review"})) == 1
+    ops.review(env.config, env.store, record.id, verdict="changes_requested", by="api", comments="Fix demo")
+    assert len(saved.events.read({"review"})) == 1
+    assert env.store.load(record.id).meta["review_rounds"] == 1
+
+
+def test_review_cli_carried(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state=State.AWAITING_REVIEW.value)
+    note = CarriedIssue("A", record.id, "Check parser.", "A#2")
+    record.events.append("pack", role="worker", carried=[note.as_event()])
+    path = env.root / "answers.yaml"
+    answer = dict(id="A#2", status="resolved", reason="Covered by tests")
+    for invalid in (None, {}, [None], [dict(answer, id="A#1")], [dict(answer, reason=" ")],
+                    [dict(answer, status="done")], [dict(answer, hash="fake")],
+                    [answer, dict(answer, status="open")]):
+        path.write_text(json.dumps(invalid), encoding="utf-8")
+        assert invoke(env, "review", record.id, "--pass", "--carried", str(path)) == 2
+        assert str(path) in capsys.readouterr().err
+    path.write_text('- id: "A#2"\n  status: resolved\n  reason: Covered by tests\n', encoding="utf-8-sig")
+    assert invoke(env, "review", record.id, "--request-changes", str(path), "--carried", str(path)) == 2
+    assert not record.events.read({"review"})
+    assert invoke(env, "review", record.id, "--pass", "--carried", str(path)) == 0
+    event, = record.events.read({"review"})
+    assert event["carried"] == [dict(answer, hash=note.hash)]

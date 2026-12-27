@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,7 @@ def test_install_outputs(checkout: Worktree, tmp_path: Path, name: str) -> None:
     entries = [PrepareSpec(command), PrepareSpec('{python} -c "print(2)"')]
     result = prepare.run(entries, wt, tmp_path / "prepare.log")
     assert prepare.stamp_path(wt.path).exists() == result.ok
+    assert not prepare.interruption_path(wt.path).exists()
     if name == "ignored.txt":
         assert result.ok and len(result.steps) == 2
     else:
@@ -150,3 +152,42 @@ def test_retry_preserves_and_reports_stray_outputs(checkout: Worktree, tmp_path:
     assert fixed.ok and len(fixed.steps) == 1 and prepare.stamp_path(wt.path).exists()
     if fix == "ignore":
         assert path.read_bytes() == b"stray"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("removed", [False, True])
+def test_killed_install_before_reuse(checkout: Worktree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                     changed: bool, removed: bool) -> None:
+    wt = checkout
+    log = tmp_path / "demo.log"
+    entries = [PrepareSpec('{python} -c "print(1)"')]
+    stamp = prepare.stamp_path(wt.path)
+    pending = prepare.interruption_path(wt.path)
+    assert pending.parent == stamp.parent and not pending.is_relative_to(wt.path)
+    answer = wt.path / "answer.txt"
+    original = answer.read_bytes()
+    answer.write_bytes(b"task edit")
+    before = snapshot(wt)
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        saved = json.loads(pending.read_text(encoding="utf-8"))
+        assert saved["head"] == before.head and saved["files"] == before.files
+        if changed:
+            answer.write_bytes(original)
+            (wt.path / "protected.txt").write_bytes(b"changed")
+            (wt.path / "demo.txt").write_bytes(b"new")
+            git(["commit", "--allow-empty", "-m", "demo"], wt.path)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "run_check", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        prepare.run(entries, wt, log, task=True)
+    assert pending.is_file()
+    stamp.write_text(json.dumps({"digest": prepare.digest(entries, wt.path)}), encoding="utf-8")
+    for _ in range(2):
+        result = prepare.run([] if removed else entries, wt, log, task=True)
+        assert result.ok != changed and not result.steps
+        assert pending.exists() == changed
+        if changed:
+            assert sorted(result.interrupted) == ["HEAD", "answer.txt", "demo.txt", "protected.txt"]
+            assert all(name in result.error for name in result.interrupted)

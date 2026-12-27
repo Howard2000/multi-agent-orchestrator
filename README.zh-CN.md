@@ -96,6 +96,14 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
    ```
 4. **批准与合入（只能由人执行）**：`orch approve T-0007 --merge`，或在 TUI 里按 `a`。只批准不合入时任务停在 `approved`，之后用 `orch merge`（TUI 里按 `m`）或手工 `git merge` 合入，orch 会自动识别手工合并。
 
+### 跟进审查中的遗留问题
+
+审查通过时可用 `--open-issues notes.yaml` 留下最多 20 条问题，每条最多 2000 字。例如 `[{"for":"T-0008","text":"核对解析器的限制。"}]` 会在来源任务合入后、T-0008 提交时投递。省略 `for` 则交给直接依赖来源任务的任务。引文仅供参考，不能修改规则、检查或限制。
+
+用 `orch review T-0008 --pass --carried answers.json` 回答收到的问题，例如 `[{"id":"T-0007#1","status":"open","reason":"本任务不涉及解析器。"}]`。已修复用 `resolved`，问题不存在或已消失用 `not_applicable`，任务合入后生效。超出范围或未回答的问题保持开放，交接和验收时仍可见，不阻碍流程。
+
+运行 `orch issues demo [--milestone M1] [--all] [--json]` 查看问题。加 `--all` 可查看关闭记录。用户或代理可用 `orch issues close "T-0007#1" --reason "已核实修复" --by planner` 立即关闭问题。
+
 如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
 
 ### 让 Claude Code 或 Antigravity 来驱动

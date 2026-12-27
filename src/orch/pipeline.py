@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import threading
 import time
+from typing import Any
 from urllib.parse import quote
 
 import psutil
@@ -63,7 +64,7 @@ class RunOptions:
     abort: threading.Event | None = None
 
 
-def _exception(record: TaskRecord, exc: Exception, **state_fields: object) -> None:
+def _exception(record: TaskRecord, exc: Exception, **state_fields: Any) -> None:
     # "type" is reserved for the event envelope.
     record.events.append("error", round=record.round,
                          error_type=type(exc).__name__, message=str(exc))
@@ -124,7 +125,7 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
     return store.publish(spec, selected.name, initialize)
 
 
-def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **state_fields: object) -> None:
+def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **state_fields: Any) -> None:
     record.events.append(
         "error", round=record.round, reason="dependency_change", digest=decision.digest,
         changed_inputs=decision.changed_inputs,
@@ -135,8 +136,8 @@ def fail_dependency_change(record: TaskRecord, decision: prepare.Decision, **sta
 
 
 def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
-                profile: str | None = None) -> TaskRecord:
-    """Queue a failed task for verification or a fresh session in its preserved checkout."""
+                profile: str | None = None, switch_worker: bool = False) -> TaskRecord:
+    """Queue verification, a fresh start or pending rework in the preserved checkout."""
     if record.meta.get("integrating") is not None:
         raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state != State.FAILED:
@@ -144,16 +145,24 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
     worktree = record.meta.get("worktree")
     if not worktree or not Path(worktree).is_dir():
         raise StoreError(f"{record.id}: cannot reopen: worktree is missing")
-    restart = not record.meta.get("session")
+    pending = record.meta.get("review_pending", False)
+    restart = not pending and not record.meta.get("session")
     previous_profile = record.meta.get("profile")
     pid = record.meta.get("pid")
     if pid and psutil.pid_exists(pid):
         raise StoreError(f"{record.id}: driver pid {pid} is still finishing")
-    previous_reason = next((event.get("reason") for event in reversed(record.events.read({"state"}))
-                            if event.get("to") == State.FAILED.value), None)
+    states = record.events.read({"state"})
+    previous_reason = states[-1].get("reason") if states and states[-1].get("to") == State.FAILED.value else None
     if previous_reason == "dependency_change" and record.meta.get("accepted_prepare"):
         restart = False
     auto = by == "auto"
+    if record.meta.get("prepare_interrupted"):
+        previous_reason = "prepare_interrupted"
+    if previous_reason == "prepare_interrupted" and not auto:
+        try:
+            prepare.interruption_path(Path(worktree)).unlink(missing_ok=True)
+        except (OSError, WorktreeError) as exc:
+            raise StoreError(f"{record.id}: cannot acknowledge interrupted preparation: {exc}") from exc
     fields = {"reason": reason, "previous_reason": previous_reason}
     approval_updates: dict[str, str | None] = {}
     if commit := record.meta.get("commit"):
@@ -167,13 +176,14 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
                 fields["undone_commit"] = commit
         except (WorktreeError, OSError) as exc:
             raise StoreError(f"{record.id}: cannot reopen: {exc}") from exc
-    record.update(resume_mode="restart" if restart else "verify",
-                  budget_base=record.meta.get("tokens_billable", 0),
-                  **approval_updates,
-                  **({} if auto else {"driver_recoveries": 0}),
-                  **({"profile": profile} if profile is not None else {}))
-    record.transition(State.QUEUED, reopened=True, reason=reason,
-                      **({"auto": True} if auto else {}), **({"restart": True} if restart else {}))
+    mode = "rework" if pending else "restart" if restart else "verify"
+    record.transition(State.QUEUED, reopened=True, reason=reason, meta_updates=dict(
+        resume_mode=mode, budget_base=record.meta.get("tokens_billable", 0),
+        prepare_interrupted=False, **approval_updates,
+        **({} if auto else {"driver_recoveries": 0}),
+        **({"profile": profile} if profile is not None else {}),
+        **({"session": None} if switch_worker else {}),
+    ), **({"auto": True} if auto else {}), **({"restart": True} if restart else {}))
     if auto:
         record.events.append("recovery", round=record.round, action="auto_reopen",
                              attempt=record.meta["driver_recoveries"], **fields)
@@ -216,8 +226,8 @@ class _TaskDriver:
         self.started = time.monotonic()
         self.quota_waited = 0.0
         self.lock_waited = 0.0
-        self.rework = record.state == State.CHANGES_REQUESTED
         self.resume_mode = record.meta.get("resume_mode") if record.state == State.QUEUED else None
+        self.rework = record.state == State.CHANGES_REQUESTED or self.resume_mode == "rework"
         self.verify_only = self.resume_mode == "verify"
         self.restart = self.resume_mode == "restart"
         self.abort = opts.abort if opts.abort is not None else threading.Event()
@@ -254,14 +264,17 @@ class _TaskDriver:
             self.record.update(children=[])
 
     def _resume_state_fields(self) -> dict[str, bool]:
+        if self.resume_mode == "rework":
+            return {"rework": True}
         if self.restart:
             return {"restart": True}
         if self.verify_only:
             return {"verify_only": True}
         return {}
 
-    def _transition(self, state: State, **fields: object) -> None:
-        self.record.transition(state, **fields, **self._resume_state_fields())
+    def _transition(self, state: State, **fields: Any) -> None:
+        fields.update(self._resume_state_fields())
+        self.record.transition(state, **fields)
 
     def _fail_sandbox(self, message: str) -> None:
         self.record.events.append(
@@ -378,6 +391,7 @@ class _TaskDriver:
             session=turn.session_id or self.record.meta.get("session"),
             tokens_billable=self.record.meta["tokens_billable"] + turn.tokens_in
             - turn.tokens_cached_in + turn.tokens_out,
+            **({"review_pending": False} if self.record.meta.get("review_pending") and turn.ok else {}),
         )
         self.record.events.append(
             "agent_turn", round=self.round, session=self.record.meta["session"], usage="turn",
@@ -395,11 +409,9 @@ class _TaskDriver:
         return turn
 
     def _prepare_worktree(self) -> Worktree | None:
-        if self.verify_only or self.restart:
-            self.record.update(round=self.record.round + 1)
-            self._transition(State.PREPARING)
-        self.record.update(resume_mode=None)
-        if self.rework or self.verify_only or self.restart:
+        if self.resume_mode:
+            self._transition(State.PREPARING, meta_updates=dict(round=self.record.round + 1, resume_mode=None))
+        if self.rework or self.resume_mode:
             self.wt = open_worktree(
                 Path(self.record.meta["repo"]), Path(self.record.meta["worktree"]),
                 self.record.meta["branch"], self.record.meta["base_commit"],
@@ -448,12 +460,15 @@ class _TaskDriver:
             }
         self.first_prompt = initial_prompt(
             self.spec, self.project, standing_rules, self.validation_mode, commands, self.exclusive,
-            restart=self.restart, carried=open_issues.from_pack(self.record.events.read({"pack"})),
+            restart=self.restart, carried=open_issues.received(TaskStore(self.config.server.data_dir), self.record),
+            carried_path=self.record.dir / "carried.md",
         )
         if not self.rework:
             return self.first_prompt
         comments = Path(self.record.meta["review_comments_path"]).read_text(encoding="utf-8-sig")
-        return review_prompt(comments, self.validation_mode, commands, self.exclusive) + dependency_rule(self.project)
+        prompt = review_prompt(comments, self.validation_mode, commands, self.exclusive,
+                               initial=None if self.record.meta.get("session") else self.first_prompt)
+        return prompt + dependency_rule(self.project)
 
     def _run_sandbox_preflight(self, wt: Worktree) -> bool:
         worker_config = self.config.workers.get(self.profile.worker)
@@ -480,6 +495,13 @@ class _TaskDriver:
         return True
 
     def _execute_worker_turn_with_retries(self, wt: Worktree, prompt: str) -> bool:
+        def retry_prompt(message: str) -> str:
+            if not self.record.meta.get("session"):
+                return prompt
+            if self.record.meta.get("review_pending"):
+                return message + "\n\n" + prompt
+            return message
+
         turn_prompt = prompt
         unavailable_attempt = 0
         while True:
@@ -504,7 +526,7 @@ class _TaskDriver:
                 until = block_worker(self.config.server.data_dir, self.worker.name, until, message, self.record.id)
                 self.record.events.append("error", round=self.round, reason="worker_quota",
                                           message=message, until=until.isoformat())
-                turn_prompt = _RESUME_QUOTA_PROMPT if self.record.meta.get("session") else prompt
+                turn_prompt = retry_prompt(_RESUME_QUOTA_PROMPT)
                 continue
             if not turn.unavailable:
                 break
@@ -524,7 +546,7 @@ class _TaskDriver:
             self.abort.wait(max(0.0, min(delay, self._task_time_remaining())))
             if self._cancelled() or self._expired():
                 return False
-            turn_prompt = _RESUME_UNAVAILABLE_PROMPT if self.record.meta.get("session") else prompt
+            turn_prompt = retry_prompt(_RESUME_UNAVAILABLE_PROMPT)
         if self._cancelled():
             return False
         if not turn.ok:
@@ -584,7 +606,7 @@ class _TaskDriver:
         return result
 
     def _prepare_dependencies(self, wt: Worktree) -> bool:
-        if not self.project.prepare:
+        if not self.project.prepare and not prepare.interruption_path(wt.path).exists():
             return True
         if self._cancelled() or self._expired():
             return False
@@ -601,6 +623,11 @@ class _TaskDriver:
                 log_path=str(step.log_path), changed_inputs=result.changed_inputs,
             )
         if self.record.state in TERMINAL or self._cancelled() or self._expired():
+            return False
+        if result.interrupted:
+            self.record.events.append("error", round=self.round, reason="prepare_interrupted",
+                                      paths=result.interrupted, message=result.error)
+            self._transition(State.FAILED, reason="prepare_interrupted", meta_updates={"prepare_interrupted": True})
             return False
         if result.blocked:
             fail_dependency_change(self.record, result.blocked, **self._resume_state_fields())
@@ -656,14 +683,18 @@ class _TaskDriver:
         except Exception as exc:
             logging.warning("Could not record verification for %s: %s", self.record.id, exc)
 
-    def _validate_and_audit(self, wt: Worktree, before: Snapshot) -> tuple[bool, str, str]:
-        result = audit(before, snapshot(wt), self.project.forbidden_paths,
+    def _audit(self, before: Snapshot, after: Snapshot, **fields: object) -> bool:
+        result = audit(before, after, self.project.forbidden_paths,
                        self.project.max_changed_files, ignore=self.validation_outputs,
                        artifact_paths=self.project.artifact_paths)
-        self.record.events.append("audit", round=self.round, **asdict(result))
+        self.record.events.append("audit", round=self.round, **asdict(result), **fields)
+        return bool(result.violations)
+
+    def _validate_and_audit(self, wt: Worktree, before: Snapshot) -> tuple[bool, str, str]:
+        violations = self._audit(before, snapshot(wt))
         if self._cancelled():
             return True, "", ""
-        if result.violations:
+        if violations:
             self._review_ready(reason="audit_violation")
             return True, "", ""
         if self._expired() or not self._prepare_dependencies(wt):
@@ -721,7 +752,7 @@ class _TaskDriver:
                                           **{"from": old, "to": self.profile.name})
         self._transition(State.FIXING)
         prompt = fix_prompt(name, feedback, self.round, self.validation_mode, self.exclusive)
-        if switched:
+        if switched or not self.record.meta.get("session"):
             prompt = self.first_prompt + "\n\n## Previous attempt\n\n" + prompt
         else:
             prompt += dependency_rule(self.project)
@@ -747,7 +778,7 @@ class _TaskDriver:
                 budget = self.record.meta.get("token_budget_per_task")
             self.record.update(
                 pid=os.getpid(), pid_created=process_created(os.getpid()), children=[],
-                driver_recoveries=0 if self.rework else self.record.meta.get("driver_recoveries", 0),
+                **({"review_pending": True} if self.rework and "review_pending" not in self.record.meta else {}),
                 tokens_billable=self.record.meta.get("tokens_billable", 0),
                 validation_outputs=sorted(self.validation_outputs),
                 budget_base=self.record.meta.get("tokens_billable", 0),
@@ -765,7 +796,7 @@ class _TaskDriver:
             self.worker = get_worker(self.config, self.profile)
             if self._cancelled() or self._expired():
                 return self.record
-            self.round = self.record.round if self.verify_only or self.restart else self.record.round + 1
+            self.round = self.record.round if self.resume_mode else self.record.round + 1
             self.record.update(round=self.round)
             if not self._prepare_dependencies(wt):
                 return self.record
@@ -780,10 +811,13 @@ class _TaskDriver:
                 before = snapshot(wt)
                 if self._cancelled():
                     return self.record
-                if self.verify_only:
-                    # Audit the entire preserved checkout against its original base.
-                    before = Snapshot(wt.base_commit, {})
-                elif not self._execute_worker_turn_with_retries(wt, prompt):
+                if self.verify_only or (self.resume_mode == "rework" and fix_rounds == 0):
+                    base = Snapshot(wt.base_commit, {})
+                    if not self.verify_only:
+                        # Record any unaudited failed turn. The revision may fix it.
+                        self._audit(base, before, before_rework=True)
+                    before = base
+                if not self.verify_only and not self._execute_worker_turn_with_retries(wt, prompt):
                     return self.record
                 done, name, feedback = self._validate_and_audit(wt, before)
                 if done:
@@ -920,7 +954,8 @@ def build_report(record: TaskRecord, wt: Worktree | None = None) -> str:
                     summary = "; ".join(event["violations"]) or "no violations"
                     if ignored := event.get("ignored", []):
                         summary += f"; ignored {len(ignored)} validation outputs"
-                    lines.append("- Audit: " + summary)
+                    label = "Audit before rework" if event.get("before_rework") else "Audit"
+                    lines.append(f"- {label}: {summary}")
             elif event["type"] == "review":
                 lines.append(f"- Review: {event['verdict']}; by={event['by']}; "
                              f"comments={event.get('comments_path', '(none)')}")

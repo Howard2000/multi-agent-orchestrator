@@ -283,3 +283,14 @@ def test_multiprocess_update_preserves_disjoint_fields(tmp_path: Path, spec: Tas
     loaded = store.load("T1")
     for w in range(4):
         assert loaded.meta[f"w{w}"] == 14
+
+
+def test_transition_publishes_metadata_before_event(tmp_path: Path, spec: TaskSpec) -> None:
+    store = TaskStore(tmp_path)
+    record = store.create(spec, "deep")
+    record.update(state="awaiting_review", review_rounds=0)
+    with patch.object(record.events, "append", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        record.transition(State.CHANGES_REQUESTED, meta_updates={"review_rounds": 1, "review_pending": True})
+    saved = store.load(record.id)
+    assert saved.state == State.CHANGES_REQUESTED
+    assert saved.meta["review_rounds"] == 1 and saved.meta["review_pending"]

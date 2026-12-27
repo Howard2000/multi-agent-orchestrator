@@ -9,6 +9,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.widgets import Button, Checkbox, DataTable, Input, Label, Static
 
+from orch import open_issues
 from orch.autopilot_help import TaskExplanation, explain
 from orch.store import StoreError, TaskStore
 from orch.tui.data import Row
@@ -230,6 +231,7 @@ class MilestoneDialog(Dialog):
                         yield Static(f"Parked: {task_id} ({reason})", markup=False)
                     if view.get("warning"):
                         yield Static(view["warning"], markup=False)
+                    yield Static(open_issues.summary(view), markup=False)
                     if view["tasks"]:
                         yield Label("Merged tasks · Enter opens planner notes and report")
                         yield DataTable(id="accepted-tasks", cursor_type="row", show_row_labels=False)

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from orch import open_issues
 from orch.config import Config
 from orch.events import TurnUsage
 from orch.plan.progress import ProjectProgress
@@ -92,6 +93,8 @@ def render_briefing(progress: ProjectProgress, config: Config, *, recent: int = 
         milestones.append([f"{milestone.id}: {milestone.title}", f"{merged_count}/{len(members)}",
                            milestone.due.isoformat() if milestone.due else "-", "late" if late else "-"])
     table(["Milestone", "Merged/total", "Due", "Flags"], milestones)
+    preview = open_issues.preview(open_issues.collect(records))
+    lines.extend(["## " + open_issues.summary(preview, {t.id: t.milestone for t in progress.tasks}), ""])
     lines.extend(["## In progress", ""])
     table(["ID", "Title", "State", "Round"], [
         [t.id, t.title, t.state, records[t.id].round] for t in progress.tasks

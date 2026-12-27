@@ -1440,6 +1440,7 @@ def test_acceptance_task_notes(config: Config) -> None:
     run = dict(project="demo", milestone="M1", branch="dev/m1", status="completed")
     view = dict(run, base_branch="main", state="active", commits=[], truncated=False, diffstat="",
                 files_changed=0, ready=True, blocking=[], incomplete=[],
+                open_issue_count=1, open_issues=[dict(id="T1#1", text="Check [parser]", delivery="goes to T2")],
                 tasks=[dict(task=record.id, title="First task", last_review_verdict="pass", review_rounds=1,
                             verified=False, method="manual", by="planner", tokens_billable=10,
                             commit="abc", merge_commit="def")], warning="Warning: unchecked tip")
@@ -1453,6 +1454,8 @@ def test_acceptance_task_notes(config: Config) -> None:
             assert table.row_count == 1
             assert [str(cell) for cell in table.get_row(record.id)[-2:]] == ["manual", "planner"]
             assert any("unchecked tip" in str(w.content) for w in app.screen.query(Static))
+            assert any("Open issues: 1" in str(w.content) and "T1#1 (goes to T2)" in str(w.content)
+                       and "Check [parser]" in str(w.content) for w in app.screen.query(Static))
             table.focus()
             await pilot.press("enter")
             assert isinstance(app.screen, NotesDialog)
