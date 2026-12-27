@@ -10,6 +10,7 @@ import subprocess
 import threading
 from typing import Mapping, Protocol, TextIO
 
+from orch import programs
 from orch.config import AntigravityConfig, ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, WorkerConfig
 from orch.proc import ProcResult
 from orch.quota import RemainingQuota, WorkerBlock, block_worker, quota_pause, worker_block
@@ -171,9 +172,10 @@ def merge_env(*layers: Mapping[str, str] | None) -> dict[str, str] | None:
 
 def _version(executable: str, encoding: str, env: Mapping[str, str] | None = None) -> str | None:
     try:
-        result = subprocess.run([executable, "--version"], capture_output=True,
+        environment = merge_env(env)
+        result = subprocess.run([programs.require(executable, environment), "--version"], capture_output=True,
                                 encoding=encoding, errors="replace", timeout=5,
-                                env=merge_env(env))
+                                env=environment)
     except (OSError, subprocess.SubprocessError, LookupError):
         return None
     lines = result.stdout.strip().splitlines()

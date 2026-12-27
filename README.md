@@ -43,6 +43,8 @@ Version 0.2 — used daily on a real C++/MSBuild code base, but young.
 - [Codex CLI](https://github.com/openai/codex), logged in. A custom wrapper script is supported (`workers.codex.wrapper` or `ORCH_CODEX_WRAPPER`).
 - Optional: [Claude Code](https://claude.com/claude-code) as the planner.
 
+With Codex on `PATH`, use `wrapper: codex`. On Windows, orch searches absolute `PATH` entries in order and tries the extensions in `PATHEXT`, so `npm test` can start `npm.cmd`. It searches the current directory only if its absolute path appears in `PATH`. Run `orch doctor demo` to see which worker it selected and any other matches. If installations have different sandbox permissions, set `workers.codex.wrapper` to the full path of the one you use.
+
 ## Install
 
 ```powershell
@@ -104,7 +106,7 @@ Use `orch review T-0008 --pass --carried answers.json` with a list such as `[{"i
 
 Run `orch issues demo [--milestone M1] [--all] [--json]` to list issues. Add `--all` to include closure details. People and agents can close an issue immediately with `orch issues close "T-0007#1" --reason "Verified the fix" --by planner`.
 
-For local dependencies, add `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
+For local dependencies, add `prepare: [{cmd: npm ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
 
 ### Let Claude Code or Antigravity drive
 

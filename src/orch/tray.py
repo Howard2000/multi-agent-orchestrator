@@ -8,7 +8,6 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -16,7 +15,7 @@ import threading
 from typing import Any
 import webbrowser
 
-from orch import autopilot, winfocus
+from orch import autopilot, programs, winfocus
 from orch.attention import light_group
 from orch.config import Config, ConfigError, load_config
 from orch.launch import console_python
@@ -312,13 +311,12 @@ def _latest_tui(data_dir: Path, config_path: Path) -> TuiInstance | None:
     return latest
 
 
-def tui_command(config_path: Path, project: str | None, *,
-                which: Callable[[str], str | None] = shutil.which) -> tuple[list[str], int]:
+def tui_command(config_path: Path, project: str | None) -> tuple[list[str], int]:
     command = [console_python(), "-m", "orch.cli", "--config", str(config_path), "tui"]
     if project is not None:
         command.extend(["--project", project])
-    if which("wt.exe"):
-        return ["wt.exe", "-w", "orch", "new-tab", "--title", "orch", *command], 0
+    if terminal := programs.resolve("wt.exe"):
+        return [str(terminal), "-w", "orch", "new-tab", "--title", "orch", *command], 0
     return command, getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 
 

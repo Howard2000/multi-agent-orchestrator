@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import yaml
 
-from orch import doctor, integration, ops, planner
+from orch import doctor, integration, ops, planner, programs
 from orch.autopilot_help import explain
 from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, parse_config, resolve_profile
 from orch.events import EventLog
@@ -32,7 +32,7 @@ from orch.server_state import read_state
 from orch.states import State
 from orch.store import StoreError, TaskRecord, TaskStore, _replace_with_retry
 from orch.taskspec import TaskSpecError, parse_task
-from orch.workers import _version, check_worker_quota, get_worker
+from orch.workers import _version, check_worker_quota, get_worker, merge_env
 
 
 _Answer = TypeVar("_Answer", bound=planner.SpecDraft | planner.PlannerReview)
@@ -396,6 +396,9 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: th
         except Exception as exc:
             status, detail = "fail", str(exc)
         if status != "ok" or not detail:
+            program = str(settings.wrapper) if isinstance(settings, CodexConfig) else settings.executable
+            if programs.resolve(program, merge_env(settings.env)) is None:
+                detail = f"{program} not found on PATH"
             problems.append(f"{label}: --version failed ({detail})")
         _check_abort(abort)
         if report_quota:
@@ -415,7 +418,9 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: th
     _check_abort(abort)
     program = config.planner.executable
     if needs_planner and not _version(program, "utf-8", config.planner.env):
-        problems.append(f"planner.executable ({program}): --version failed")
+        detail = ("--version failed" if programs.resolve(program, merge_env(config.planner.env))
+                  else f"{program} not found on PATH")
+        problems.append(f"planner.executable ({program}): {detail}")
     _check_abort(abort)
     if problems:
         raise AutopilotError("Autopilot preflight failed:\n- " + "\n- ".join(problems))

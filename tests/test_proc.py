@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import Mock, patch
@@ -6,6 +8,31 @@ import psutil
 import pytest
 
 from orch import proc
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows command scripts")
+@pytest.mark.parametrize("cwd_on_path", [False, True])
+def test_streaming_cmd_from_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd_on_path: bool) -> None:
+    folder = tmp_path / "demo tools"
+    folder.mkdir()
+    (folder / "demo.cmd").write_text("@echo selected %1\n", encoding="utf-8")
+    cwd = folder if cwd_on_path else tmp_path
+    monkeypatch.chdir(cwd)
+    if not cwd_on_path:
+        (cwd / "demo.cmd").write_text("@echo wrong\n", encoding="utf-8")
+    env = {**os.environ, "PATH": str(folder), "PATHEXT": ".CMD"}
+    args = ["demo", "test"]
+    lines: list[str] = []
+    result = proc.run_streaming(args, cwd=cwd, env=env, stdin_text=None, timeout_s=10,
+                                on_stdout_line=lines.append)
+    assert result.exit_code == 0 and "".join(lines).strip() == "selected test"
+    assert args == ["demo", "test"]
+
+
+def test_streaming_missing_program(tmp_path: Path) -> None:
+    env = {"PATH": str(tmp_path / "empty")}
+    with pytest.raises(proc.ProcError, match="missing-demo not found on PATH"):
+        proc.run_streaming(["missing-demo"], cwd=tmp_path, env=env, stdin_text=None, timeout_s=10)
 
 
 class FakeClock:

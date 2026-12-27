@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 from yaml import SafeLoader
 
+from orch import programs
 from orch.config import (AntigravityConfig, AutopilotConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
                          PassIf, PlannerConfig, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
@@ -509,7 +510,8 @@ class GitStatus(TypedDict):
 
 
 def _git(path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git.exe" if os.name == "nt" else "git", "--literal-pathspecs", *args],
+    git = programs.require("git.exe" if os.name == "nt" else "git")
+    return subprocess.run([git, "--literal-pathspecs", *args],
                           cwd=path.parent, encoding="utf-8", errors="replace", capture_output=True,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 

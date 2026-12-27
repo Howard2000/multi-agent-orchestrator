@@ -43,6 +43,8 @@
 - [Codex CLI](https://github.com/openai/codex)，并已登录。支持自定义 wrapper 脚本（`workers.codex.wrapper` 或环境变量 `ORCH_CODEX_WRAPPER`）。
 - 可选：[Claude Code](https://claude.com/claude-code)，作为规划者。
 
+如果 `PATH` 中已有 Codex，填写 `wrapper: codex` 即可。在 Windows 上，orch 按顺序查找 `PATH` 中的绝对路径，在每个目录中依次尝试 `PATHEXT` 中的扩展名。只有当 `PATH` 中明确列出当前目录的绝对路径时，orch 才会搜索该目录。因此 `npm test` 可以直接启动 `npm.cmd`。运行 `orch doctor demo` 可查看选中的 Worker 路径及其他匹配项。如果各个版本的沙箱权限不同，可以在 `workers.codex.wrapper` 中指定所需的完整路径。
+
 ## 安装
 
 ```powershell
@@ -104,7 +106,7 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 运行 `orch issues demo [--milestone M1] [--all] [--json]` 查看问题。加 `--all` 可查看关闭记录。用户或代理可用 `orch issues close "T-0007#1" --reason "已核实修复" --by planner` 立即关闭问题。
 
-如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
+如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
 
 ### 让 Claude Code 或 Antigravity 来驱动
 

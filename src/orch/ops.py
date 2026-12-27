@@ -11,7 +11,7 @@ import time
 
 import psutil
 
-from orch import open_issues as issues_log, prepare, rejections, scheduler
+from orch import open_issues as issues_log, prepare, programs, rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
 from orch.pipeline import build_report, fail_dependency_change, reopen_task, start_task
 from orch.plan.handoff import write_task_note
@@ -23,7 +23,7 @@ from orch.worktree import (
     check_merge_target, export_commit_patch, git, glob_match, merge_dir, merge_into_base, open_worktree,
     rebase_task, remove_worktree,
 )
-from orch.workers import get_worker
+from orch.workers import get_worker, merge_env
 
 
 Launch = Callable[[TaskRecord], int]
@@ -438,7 +438,8 @@ def task_report(record: TaskRecord) -> str:
 
 def sandbox_delete(config: Config, project: Project, *, worker_factory: Callable = get_worker) -> SandboxDelete | None:
     try:
-        worker = worker_factory(config, resolve_profile(config, []))
+        profile = resolve_profile(config, [])
+        worker = worker_factory(config, profile)
         if not worker.supports_sandbox_exec():
             return None
     except Exception:
@@ -447,8 +448,9 @@ def sandbox_delete(config: Config, project: Project, *, worker_factory: Callable
     def delete(target: Path, cwd: Path) -> bool:
         try:
             log = config.server.data_dir / "logs" / f"sandbox-delete-{time.time_ns()}.log"
+            cmd = programs.require("cmd", merge_env(config.workers[profile.worker].env))
             result = worker.sandbox_exec(
-                ["cmd", "/c", "rd", "/s", "/q", str(target)], cwd=cwd,
+                [cmd, "/c", "rd", "/s", "/q", str(target)], cwd=cwd,
                 sandbox=project.sandbox, env=None, timeout_s=120, log_path=log,
             )
             return result.exit_code == 0

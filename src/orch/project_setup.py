@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -16,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from orch import programs
 from orch.config import BuildSpec, ConfigError, Project, TestSpec, load_config, planning_tasks_dir
 from orch.config_doc import ConfigDoc
 from orch.worktree import git, verify_base_branch, verify_branch_name
@@ -54,10 +54,10 @@ def inspect_repo(path: Path) -> RepoInfo:
 
 def _msbuild() -> str:
     installer = Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    executable = str(installer) if installer.is_absolute() and installer.is_file() else shutil.which("vswhere.exe")
+    executable = installer if installer.is_absolute() and installer.is_file() else programs.resolve("vswhere.exe")
     if executable:
         try:
-            result = subprocess.run([executable, "-latest", "-requires", "Microsoft.Component.MSBuild",
+            result = subprocess.run([str(executable), "-latest", "-requires", "Microsoft.Component.MSBuild",
                                      "-find", r"MSBuild\**\Bin\MSBuild.exe", "-utf8"],
                                     capture_output=True, encoding="utf-8-sig", timeout=10)
             if result.returncode == 0 and result.stdout.strip():
