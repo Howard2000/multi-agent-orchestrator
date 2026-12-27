@@ -506,6 +506,10 @@ def test_autostart(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert cli.main([*args, "status"]) == 2
     assert "autostart is only supported on Windows" in capsys.readouterr().err
     monkeypatch.setattr(sys, "platform", "win32")
+    scheduler = tmp_path / ("schtasks.exe" if os.name == "nt" else "schtasks")
+    scheduler.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".EXE")
     executable = tmp_path / "with spaces" / "python.exe"
     executable.parent.mkdir()
     monkeypatch.setattr(sys, "executable", str(executable))
@@ -520,14 +524,14 @@ def test_autostart(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     for python in (executable, executable.with_name("pythonw.exe")):
         python.touch()
         assert cli.main([*args, "enable"]) == 0
-        assert commands.pop() == ["schtasks", "/Create", "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+        assert commands.pop() == [str(scheduler), "/Create", "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
                                   "/TN", "orch-server", "/TR",
                                   f'"{python}" -m orch.cli --config "{config.path}" server start']
     assert cli.main([*args, "disable"]) == 0
-    assert commands.pop() == ["schtasks", "/Delete", "/F", "/TN", "orch-server"]
+    assert commands.pop() == [str(scheduler), "/Delete", "/F", "/TN", "orch-server"]
     returncode = 1
     assert cli.main([*args, "status"]) == 2
-    assert commands.pop() == ["schtasks", "/Query", "/TN", "orch-server"]
+    assert commands.pop() == [str(scheduler), "/Query", "/TN", "orch-server"]
     assert "task scheduler output" in capsys.readouterr().err
 
 

@@ -59,6 +59,9 @@ def test_msbuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: bool) -
     (folder / "App Name.sln").touch()
     monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path))
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    monkeypatch.chdir(folder)
+    (folder / "vswhere.exe").touch(mode=0o755)
     exe = tmp_path / "vswhere.exe"
     msbuild = tmp_path / "Visual Studio" / "MSBuild.exe"
     if found:

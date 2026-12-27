@@ -3,6 +3,7 @@
 ## Unreleased
 
 **Configuration changes**
+- On Windows, orch now finds bare program names such as `npm` and `codex` using `PATH` and `PATHEXT`. It searches only absolute `PATH` entries, even when one is the current directory. `orch doctor` shows the selected worker path and other matches. A check that runs `python` now uses the interpreter on `PATH`. Windows previously also searched the directory of the Python running orch. Use `{python}` to select that interpreter explicitly.
 - orch no longer uses Codex credits unless you set `use_credits: true` for the worker. This protection depends on Codex reporting its usage windows. Checks during a turn run every two minutes. If quota is unreadable, orch continues and warns in `orch doctor` and at Autopilot start or resume.
 - Tests in `tests` now fail on timeout by default, just like `checks`. For programs that never exit on their own, set `timeout_is_pass: true` explicitly. This applies to existing configurations too.
 - By default, orch deletes standalone task branches after merging into the recorded base, including a custom base. Tasks merged into a registered integration branch by a person or by Autopilot keep their branches until acceptance. At acceptance, orch also removes the integration branch if no unfinished task needs it. Set `delete_branch_after_merge: false` to keep all branches.

@@ -1,4 +1,5 @@
 import io
+import os
 from pathlib import Path
 
 import pytest
@@ -480,6 +481,9 @@ def test_sandbox_delete_adapter(ready: tuple, monkeypatch: pytest.MonkeyPatch) -
 
     env, _, wt = ready
     project = env.config.project("demo")
+    cmd = env.root / ("cmd.exe" if os.name == "nt" else "cmd")
+    cmd.touch(mode=0o755)
+    env.config.codex.env.update(PATH=str(env.root), PATHEXT=".EXE")
     calls: list[tuple[list[str], dict]] = []
 
     def execute(args: list[str], **kwargs: object) -> object:
@@ -493,7 +497,7 @@ def test_sandbox_delete_adapter(ready: tuple, monkeypatch: pytest.MonkeyPatch) -
     assert delete(wt.path, wt.path.parent)
     assert delete(wt.path, wt.path.parent)
     args, kwargs = calls[0]
-    assert args == ["cmd", "/c", "rd", "/s", "/q", str(wt.path)]
+    assert args == [str(cmd), "/c", "rd", "/s", "/q", str(wt.path)]
     assert kwargs["cwd"] == wt.path.parent and kwargs["sandbox"] == project.sandbox
     assert kwargs["timeout_s"] == 120
     assert kwargs["log_path"].parent == env.config.server.data_dir / "logs"

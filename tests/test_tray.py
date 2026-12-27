@@ -152,16 +152,19 @@ def test_tui_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tray, "console_python", lambda: "console-python")
     monkeypatch.setattr(subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
 
-    def find_terminal(name: str) -> str:
-        assert name == "wt.exe"
-        return "C:/WindowsApps/wt.exe"
-
+    terminal = tmp_path / "wt.exe"
+    terminal.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".EXE")
     python = ["console-python", "-m", "orch.cli", "--config", str(config_path), "tui"]
-    assert tray.tui_command(config_path, "demo", which=find_terminal) == (
-        ["wt.exe", "-w", "orch", "new-tab", "--title", "orch", *python, "--project", "demo"], 0)
-    assert tray.tui_command(config_path, None, which=lambda _: None) == (python, 16)
+    assert tray.tui_command(config_path, "demo") == (
+        [str(terminal), "-w", "orch", "new-tab", "--title", "orch", *python, "--project", "demo"], 0)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    assert tray.tui_command(config_path, None) == (python, 16)
     monkeypatch.delattr(subprocess, "CREATE_NEW_CONSOLE")
-    assert tray.tui_command(config_path, "demo", which=lambda _: None) == (
+    assert tray.tui_command(config_path, "demo") == (
         [*python, "--project", "demo"], 0)
 
 

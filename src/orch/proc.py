@@ -16,6 +16,8 @@ from typing import Any
 
 import psutil
 
+from orch import programs
+
 
 class ProcError(Exception):
     """An error occurred while starting, stopping or streaming a process."""
@@ -156,7 +158,8 @@ def run_streaming(
             stderr = (stack.enter_context(stderr_path.open("wb"))
                       if stderr_path is not None else subprocess.DEVNULL)
             process = subprocess.Popen(
-                args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [programs.require(args[0], env), *args[1:]],
+                cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=stderr, env=env,
             )
             assert process.stdin is not None and process.stdout is not None

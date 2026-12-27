@@ -16,11 +16,11 @@ import time
 from urllib.parse import quote
 from uuid import uuid4
 
-from orch import prepare, runner
+from orch import prepare, programs, runner
 from orch.config import CheckSpec, CodexConfig, Config, Project, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
-from orch.workers import Worker, get_worker
+from orch.workers import Worker, get_worker, merge_env
 from orch.worktree import ORCH_TMP, Worktree, WorktreeError, _untracked, create_worktree, git, remove_worktree
 
 
@@ -191,6 +191,11 @@ def sandbox_repair_hint(config: WorkerConfig | None) -> str:
     return _SANDBOX_REPAIR_HINT
 
 
+def _sandbox_args(args: list[str], config: WorkerConfig | None, env: dict[str, str] | None) -> list[str]:
+    environment = merge_env(config.env if config else None, env)
+    return [programs.require(args[0], environment), *args[1:]]
+
+
 def run_sandbox_preflight(
     worker: Worker, config: CodexConfig, *, cwd: Path, sandbox: str,
     env: dict[str, str] | None, log_path: Path, abort: threading.Event,
@@ -199,9 +204,12 @@ def run_sandbox_preflight(
     started = time.monotonic()
     message = ""
     try:
-        result = worker.sandbox_exec(config.sandbox_preflight_cmd, cwd=cwd, sandbox=sandbox,
+        args = _sandbox_args(config.sandbox_preflight_cmd, config, env)
+        result = worker.sandbox_exec(args, cwd=cwd, sandbox=sandbox,
                                      env=env, timeout_s=60, log_path=log_path,
                                      abort=abort, on_spawn=on_spawn)
+    except FileNotFoundError as exc:
+        return SandboxPreflight(False, time.monotonic() - started, False, str(exc))
     except ProcError as exc:
         result = ProcResult(None, False, False, time.monotonic() - started)
         message = str(exc)
@@ -367,6 +375,15 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         status, detail = probe_version(worker)
         if status == "ok":
             report.worker_version = detail
+        if worker_config is not None:
+            name = (str(worker_config.wrapper) if isinstance(worker_config, CodexConfig)
+                    else worker_config.executable)
+            matches = programs.resolve_all(name, merge_env(worker_config.env))
+            if not matches:
+                return "fail", f"{name} not found on PATH"
+            detail += f" ({matches[0]})"
+            if len(matches) > 1:
+                detail += "\nAlso on PATH: " + ", ".join(map(str, matches[1:]))
         return status, detail
 
     def sandbox() -> tuple[str, str]:
@@ -401,6 +418,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
                         timeout: float, name: str) -> tuple[ProcResult, str, Path]:
         assert wt is not None
         log = wt.path / ORCH_TMP / "doctor" / f"{name}.log"
+        args = _sandbox_args(args, worker_config, env)
         result = worker.sandbox_exec(args, cwd=cwd, sandbox=project.sandbox,
                                      env=env, timeout_s=timeout, log_path=log, abort=abort)
         if result.aborted:

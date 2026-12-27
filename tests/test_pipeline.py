@@ -248,6 +248,9 @@ def test_sandbox_preflight(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
     project = env.config.project("demo")
     project.sandbox = sandbox
     env.config.codex.sandbox_preflight = enabled
+    probe = env.root / ("custom.cmd" if os.name == "nt" else "custom")
+    probe.touch(mode=0o755)
+    env.config.codex.env.update(PATH=str(env.root), PATHEXT=".CMD")
     env.config.codex.sandbox_preflight_cmd = ["custom", "probe"]
     env.config.codex.sandbox_repair_hint = hint
     calls: list[str] = []
@@ -255,7 +258,7 @@ def test_sandbox_preflight(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
 
     def sandbox_exec(args: list[str], **kwargs: Any) -> ProcResult:
         calls.append("preflight")
-        assert args == ["custom", "probe"]
+        assert args == [str(probe), "probe"]
         assert kwargs["cwd"] == project.worktree_root / "T1"
         assert kwargs["sandbox"] == sandbox and kwargs["timeout_s"] == 60
         assert Path(kwargs["env"]["TEMP"]).parent == kwargs["cwd"]

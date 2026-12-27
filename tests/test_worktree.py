@@ -265,7 +265,7 @@ def test_in_place(repo: Path) -> None:
 
 
 def test_git_error(repo: Path) -> None:
-    with pytest.raises(WorktreeError, match="git.exe.*stderr:"):
+    with pytest.raises(WorktreeError, match=r"git(?:\.exe)?'.*stderr:"):
         git(["rev-parse", "--verify", "missing-ref"], repo)
     assert git(["rev-parse", "--verify", "missing-ref"], repo, check=False) == ""
 

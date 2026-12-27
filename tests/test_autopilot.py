@@ -1072,20 +1072,21 @@ def test_preflight_reports_all_errors_without_starting(scenario: Scenario, resum
         (s.directory / "STOP").touch()
     before = {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}
     for name in ("coding", "review", "unused"):
-        config.workers[name] = ClaudeCodeConfig(name, str(env.root / f"missing-{name}"), [])
+        executable = "missing-coding" if name == "coding" else str(env.root / f"missing-{name}")
+        config.workers[name] = ClaudeCodeConfig(name, executable, [], env={"PATH": str(env.root)})
         config.profiles[name] = Profile(name, "demo", "high", name)
     config.routing.default = "coding"
     config.roles.reviewer = ReviewerConfig("review")
-    config.planner = replace(config.planner, executable=str(env.root / "missing-planner"))
+    config.planner = replace(config.planner, executable="missing-planner", env={"PATH": str(env.root)})
     config.codex.env["FAKE_CODEX_PREFLIGHT_FAIL"] = "1"
     config.codex.sandbox_repair_hint = "Repair the demo sandbox"
     with patch.object(autopilot, "subprocess") as processes, pytest.raises(autopilot.AutopilotError) as problem:
         autopilot.launch_background(config, "demo", "M1", resume=resume)
     processes.Popen.assert_not_called()
     message = str(problem.value)
-    for text in ("workers.coding.executable", "missing-coding", "roles.reviewer.profile",
+    for text in ("workers.coding.executable", "missing-coding not found on PATH", "roles.reviewer.profile",
                  "workers.review.executable", "missing-review", "workers.codex.wrapper", str(config.codex.wrapper),
-                 "Repair the demo sandbox", "planner.executable", "missing-planner"):
+                 "Repair the demo sandbox", "planner.executable", "missing-planner not found on PATH"):
         assert text in message
     assert "unused" not in message and not s.launches
     assert before == {p: p.read_bytes() for p in s.directory.glob("*") if p.is_file()}

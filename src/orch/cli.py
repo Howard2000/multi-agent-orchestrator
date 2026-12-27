@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import psutil
 import yaml
 
-from orch import __version__, autopilot, integration, open_issues, ops, packs, planner, rejections, stats, winfocus
+from orch import __version__, autopilot, integration, open_issues, ops, packs, planner, programs, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -685,7 +685,7 @@ def _server_autostart(config: Config, action: str) -> int:
         args = ["/Delete", "/F", "/TN", "orch-server"]
     else:
         args = ["/Query", "/TN", "orch-server"]
-    result = subprocess.run(["schtasks", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    result = subprocess.run([programs.require("schtasks"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     print(result.stdout, end="", file=sys.stderr if result.returncode else sys.stdout)
     return 2 if result.returncode else 0

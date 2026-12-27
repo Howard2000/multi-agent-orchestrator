@@ -51,6 +51,65 @@ def assert_removed(env: PipelineEnv) -> None:
     assert not git(["branch", "--list", "orch/_doctor-*"], project.repo).strip()
 
 
+def test_worker_installations(env: PipelineEnv) -> None:
+    config = env.config.codex
+    first = env.root / ("codex.cmd" if os.name == "nt" else "codex")
+    first.write_bytes(config.wrapper.read_bytes())
+    first.chmod(0o755)
+    second = env.root / "other" / first.name
+    second.parent.mkdir()
+    second.touch(mode=0o755)
+    config.wrapper = Path("codex")
+    config.env.update(PATH=os.pathsep.join([str(first.parent), str(second.parent)]), PATHEXT=".CMD")
+    config.sandbox_preflight = False
+    report = run_doctor(env.config, "demo", build=False)
+    version = report.checks[NAMES.index("worker_version")]
+    assert version.status == "ok" and report.worker_version == "codex-cli 0.167.0"
+    assert version.detail.index(str(first)) < version.detail.index(str(second))
+    assert config.wrapper == Path("codex")
+    assert_removed(env)
+
+
+def test_resolved_sandbox_commands(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = env.config.codex
+    program = env.root / ("demo.cmd" if os.name == "nt" else "demo")
+    program.touch(mode=0o755)
+    config.env.update(PATH=str(env.root), PATHEXT=".CMD")
+    config.sandbox_preflight_cmd = ["demo", "probe"]
+    project = env.config.project("demo")
+    project.build = None
+    project.checks = [CheckSpec("unit", "demo test")]
+    calls: list[list[str]] = []
+
+    def sandbox_exec(self: CodexWorker, args: list[str], **kwargs: Any) -> ProcResult:
+        if args[1:2] == ["-I"]:
+            return run_write_probe(args, **kwargs)
+        calls.append(args)
+        log = kwargs["log_path"]
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.touch()
+        return ProcResult(0, False, False, 0)
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", sandbox_exec)
+    report = run_doctor(env.config, "demo")
+    assert report.capabilities["sandbox_checks"] is True
+    assert calls == [[str(program), "probe"], [str(program), "test"]]
+    assert config.sandbox_preflight_cmd == ["demo", "probe"]
+    assert project.checks[0].cmd == "demo test"
+    assert_removed(env)
+
+
+def test_missing_sandbox_program(env: PipelineEnv) -> None:
+    config = env.config.codex
+    config.env["PATH"] = str(env.root)
+    config.sandbox_preflight_cmd = ["missing-demo"]
+    result = doctor.run_sandbox_preflight(
+        CodexWorker(config), config, cwd=env.config.project("demo").repo, sandbox="workspace-write",
+        env=None, log_path=env.root / "demo.log", abort=threading.Event(),
+    )
+    assert not result.ok and "missing-demo not found on PATH" in result.message
+
+
 @pytest.mark.parametrize("isolation,use_log", [("worktree", False), ("in-place", False), ("worktree", True)])
 def test_sandbox_write_probe(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
                              isolation: str, use_log: bool) -> None:
