@@ -100,6 +100,6 @@ tasks:
   - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038, O-041] }
   - { id: O-040, milestone: MS-onboard, title: "An agent proposes the commands of a project, and only what a person approved runs", depends_on: [O-038, O-041] }
   - { id: O-055, milestone: MS-onboard, title: "orch guide tells any agent the next step", depends_on: [O-039, O-040] }
-  # Cross-checks between vendors (docs/cross-review.md). The descriptions still have to be written by hand.
-  - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts" }
+  # Cross-checks between vendors (docs/cross-review.md).
+  - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts", depends_on: [O-055] }
   - { id: O-053, milestone: MS-cross, title: "Another vendor checks a whole milestone before a person accepts it", depends_on: [O-052] }

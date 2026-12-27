@@ -546,7 +546,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 ## 16. 交叉验证（MS-cross，2026-12-27 定；未实现）
 
-设计见 [docs/cross-review.md](docs/cross-review.md)，任务为 O-052、O-053，说明待写。
+设计见 [docs/cross-review.md](docs/cross-review.md)，任务为 O-052、O-053。
 
 - 现状：代码由 Codex 写、Claude 审，已经换了一家；任务说明和整个里程碑还没有第二家来看。
 - 方向：先补这两处，不给每个任务都加审查者。按标签给高风险任务加第二意见这次不做。
