@@ -270,20 +270,10 @@ def _check_target(config: Config, project: Project, branch: str, target: Path, t
 
 def _stop_children(busy: dict[str, Any]) -> None:
     for child in busy["children"]:
-        pid, created = child["pid"], child["created"]
+        pid = child["pid"]
         try:
-            current = psutil.Process(pid).create_time()
-            if created is None:
-                raise IntegrationError(f"Cannot identify integration process {pid}")
-            if current != created:
-                continue  # PID reused since the interrupted check.
-            if not proc.kill_tree(pid, created=created):
-                raise IntegrationError(f"Could not stop integration process tree {pid}")
-            if psutil.Process(pid).create_time() == created:
-                raise IntegrationError(f"Integration process {pid} is still running")
-        except psutil.NoSuchProcess:
-            continue
-        except (psutil.Error, OSError) as exc:
+            proc.stop_tree(pid, created=child["created"])
+        except (proc.ProcError, psutil.Error, OSError) as exc:
             raise IntegrationError(f"Cannot stop integration process {pid}: {exc}") from exc
 
 
