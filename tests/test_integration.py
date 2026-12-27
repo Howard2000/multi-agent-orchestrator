@@ -780,6 +780,7 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
                           milestone_merge: TaskRecord) -> None:
     env, record = pipeline_env, milestone_merge
     repo = env.config.project("demo").repo
+    record.events.append("review", verdict="pass", open_issues=[{"for": "Later", "text": "Check parser."}])
     # Exercise the base checkout lookup when the primary worktree is on another branch.
     git(["switch", "-c", "elsewhere"], repo)
     target = env.root / "base-checkout"
@@ -811,6 +812,8 @@ def test_accept_milestone(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert not git(["branch", "--list", registered.branch], repo)
     accepted = integration.acceptance(*args)
     assert accepted["commits"] == view["commits"] and accepted["diffstat"] == view["diffstat"]
+    assert accepted["open_issue_count"] == 1 and accepted["open_issues"] == view["open_issues"]
+    assert accepted["open_issues"][0]["delivery"] == "goes to Later"
     assert accepted["files_changed"] == 1 and not accepted["ready"]
     assert tip(repo) == registered.base_commit and not Path(registered.worktree).exists()
     closed = integration.get(env.config, "demo", registered.branch)
@@ -1649,3 +1652,68 @@ def test_interrupted_prepare_on_candidate(pipeline_env: PipelineEnv, registered:
     assert git(["branch", "--show-current"], target).strip() == registered.branch
     assert tip(target) == registered.base_commit and not git(["status", "--porcelain"], target)
     assert not integration.get(env.config, project, registered.branch).busy
+
+
+def test_out_of_scope_issue_at_acceptance(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                          milestone_merge: TaskRecord, capsys: pytest.CaptureFixture[str]) -> None:
+    env, recipient = pipeline_env, milestone_merge
+    for name in ("A", "B", "C"):
+        record = env.store.create(replace(recipient.spec(), id=name, source=None,
+                                          milestone="M2" if name == "C" else "M1"), "quick")
+        record.update(state="merged")
+        record.events.append("review", verdict="pass", open_issues=[
+            {"for": recipient.id, "text": "Check parser."}, *[{"text": f"Note {n}"} for n in range(10)]])
+    recipient.events.append("pack", role="worker", carried=[
+        {"from": "A", "for": recipient.id, "text": "Check parser.", "id": "A#1", "hash": "476629003b1ff3fc"}])
+    recipient.events.append("review", verdict="pass", by="planner", carried=[
+        dict(id="A#1", hash="476629003b1ff3fc", status="open", reason="Out of scope")])
+    view = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert view["ready"] and view["open_issue_count"] == 22 and len(view["open_issues"]) == 20
+    rows = {row["id"]: row for row in view["open_issues"]}
+    assert rows["A#1"]["delivery"] is None
+    assert rows["B#1"]["delivery"] == f"arrived too late for {recipient.id}"
+    assert "C#1" not in rows
+    cli._print_acceptance(view)
+    output = capsys.readouterr().out
+    assert "Open issues: 22" in output and "A#1" in output and "Check parser." in output
+    integration.accept(env.config, env.store, "demo", registered.branch, by="cli")
+    accepted = integration.acceptance(env.config, env.store, "demo", registered.branch)
+    assert accepted["open_issues"] == view["open_issues"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "malformed", "log"])
+def test_unreadable_issue_source_does_not_block_acceptance(
+    pipeline_env: PipelineEnv, registered: IntegrationBranch, milestone_merge: TaskRecord,
+    monkeypatch: pytest.MonkeyPatch, problem: str,
+) -> None:
+    env = pipeline_env
+    milestone_merge.events.append("review", verdict="pass", open_issues=[{"text": "Check parser."}])
+    other = env.store.create(replace(milestone_merge.spec(), id="Other", source=None, milestone="M2"), "quick")
+    other.update(state="merged")
+    other.events.append("review", verdict="pass", open_issues=[{"text": "Other note."}])
+    if problem == "missing":
+        (other.dir / "task.md").unlink()
+    elif problem == "malformed":
+        (other.dir / "task.md").write_text("Invalid description", encoding="utf-8")
+    else:
+        read = EventLog.read
+
+        def read_log(log: EventLog, types: set[str] | None = None) -> list[dict]:
+            if log.path == other.events.path:
+                raise OSError("Cannot read unrelated log")
+            return read(log, types)
+
+        monkeypatch.setattr(EventLog, "read", read_log)
+        monkeypatch.setattr(integration, "_checked", lambda *args: False)
+
+    args = (env.config, env.store, "demo", registered.branch)
+    view = integration.acceptance(*args)
+    assert view["ready"] and not view["blocking"]
+    assert view["open_issue_count"] == 1
+    assert view["open_issues"][0]["id"] == f"{milestone_merge.id}#1"
+    assert "Other" in view["warning"] and "may be incomplete" in view["warning"]
+    if problem == "log":
+        assert "Cannot read unrelated log" in view["warning"] and "has not been verified" in view["warning"]
+    else:
+        assert "task.md" in view["warning"]
+    assert integration.accept(*args, by="cli")["merge_commit"]

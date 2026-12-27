@@ -916,6 +916,9 @@ def test_resume_saved_review(scenario: Scenario, legacy: bool) -> None:
                          abort: threading.Event, **kwargs: Any) -> planner.PlannerReview:
         result = s.review(config, store, task_id, abort=abort)
         result.open_issues.append({"for": "C", "text": "Check parser."})
+        store.load(task_id).events.append("pack", role="worker", carried=[
+            {"from": "B", "for": "A", "text": "Check parser.", "id": "B#1", "hash": "476629003b1ff3fc"}])
+        result.carried.append(dict(id="B#1", status="resolved", reason="Checked"))
         stop.set()
         return result
 
@@ -929,11 +932,14 @@ def test_resume_saved_review(scenario: Scenario, legacy: bool) -> None:
     assert issues == [{"for": "C", "text": "Check parser."}]
     if legacy:
         del saved["pending_planner"]["review"]["open_issues"]
+        del saved["pending_planner"]["review"]["carried"]
         path.write_text(json.dumps(saved), encoding="utf-8")
     resumed = s.run(mode="resume")
     assert resumed.status == "completed"
     event, = s.env.store.load("A").events.read({"review"})
     assert event.get("open_issues", []) == ([] if legacy else issues)
+    assert event.get("carried", []) == ([] if legacy else [
+        dict(id="B#1", status="resolved", reason="Checked", hash="476629003b1ff3fc")])
     assert resumed.counters["planner_calls"] == 2
     assert resumed.usage["planner_tokens"] == 24
     s.planner.review_task.assert_called_once()

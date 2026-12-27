@@ -1044,7 +1044,8 @@ class _Loop:
             self.state.pending_planner = {
                 "cycle": cycle, "usage": asdict(review.usage),
                 "review": dict(verdict=review.verdict, comments=review.comments, notes=review.notes,
-                               categories=review.categories, lesson=review.lesson, open_issues=review.open_issues),
+                               categories=review.categories, lesson=review.lesson, open_issues=review.open_issues,
+                               carried=review.carried),
             }
             self.account(review.usage)
         self.checkpoint(spending=review.verdict == "changes_requested")

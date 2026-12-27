@@ -17,6 +17,7 @@ from orch import ops, pipeline, planner, rejections, scheduler
 from orch.config import (
     AntigravityConfig, CheckSpec, ClaudeCodeConfig, PlannerConfig, Profile, ReviewerConfig, load_config,
 )
+from orch.open_issues import CarriedIssue
 from orch.proc import ProcResult, run_streaming
 from orch.quota import claude_failure, worker_block
 from orch.states import State
@@ -739,3 +740,37 @@ def test_quota_precedes_unavailable_across_streams(tmp_path: Path) -> None:
     stderr.write_text("429 retry in 5 min", encoding="utf-8")
     kind, reset, _ = claude_failure(["overloaded"], stderr)
     assert kind == "quota" and reset is not None
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["planner", "worker"])
+@pytest.mark.parametrize("mode", ["mixed", "malformed", "missing", "changes"])
+def test_headless_carried_answers_never_retry(planner_env: PipelineEnv, worker: bool, mode: str) -> None:
+    env = planner_env
+    record = env.run()
+    if worker:
+        env.config.roles.reviewer = ReviewerConfig("deep")
+        env.config.codex.env["FAKE_CODEX_MODE"] = "review-pass"
+    notes = [CarriedIssue("A", record.id, str(n), f"A#{n}") for n in range(1, 4)]
+    record.events.append("pack", role="worker", carried=[i.as_event() for i in notes])
+    valid = dict(id="A#1", status="resolved", reason="Tests pass")
+    conflict = dict(valid, id="A#2")
+    answer: dict = dict(verdict="pass", comments="Fix it.", notes="Checked.")
+    if mode == "mixed":
+        answer["carried"] = [valid, conflict, dict(conflict, status="open"), None,
+                             dict(valid, id="A#4"), dict(valid, id="A#3", reason=""),
+                             dict(valid, status=[])]
+    elif mode == "malformed":
+        answer["carried"] = "bad"
+    elif mode == "changes":
+        answer.update(verdict="changes_requested", carried=[valid], categories=["tests"])
+    with patch.object(planner, "extract_answer", return_value=answer) as extract:
+        review = planner.review_task(env.config, env.store, record.id)
+    assert extract.call_count == 1
+    assert review.carried == ([valid] if mode == "mixed" else [])
+    event, = record.events.read({"planner"})
+    assert bool(event.get("warnings")) == (mode != "missing")
+    if mode == "mixed":
+        assert len(event["warnings"]) == 5
+    planner.apply_review(env.config, env.store, record.id, review)
+    applied, = record.events.read({"review"})
+    assert applied.get("carried", []) == ([dict(valid, hash=notes[0].hash)] if mode == "mixed" else [])

@@ -1,5 +1,7 @@
 """English worker instructions with task text preserved verbatim."""
 
+from pathlib import Path
+
 import yaml
 
 from orch import open_issues
@@ -39,7 +41,8 @@ def dependency_rule(project: Project) -> str:
 def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
                    mode: str = "orchestrator",
                    commands: list[tuple[str, str, str]] | None = None, exclusive: bool = False, *,
-                   restart: bool = False, carried: list[open_issues.CarriedIssue] | None = None) -> str:
+                   restart: bool = False, carried: list[open_issues.CarriedIssue] | None = None,
+                   carried_path: Path | None = None) -> str:
     forbidden = ", ".join(project.forbidden_paths) or "(none)"
     validation_rule = _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive)
     validation_rule += dependency_rule(project)
@@ -62,7 +65,7 @@ def initial_prompt(spec: TaskSpec, project: Project, standing_rules: str | None,
         sections.append("Standing rules:\n" + standing_rules)
     sections.extend(["Task: " + spec.title, spec.body])
     if carried:
-        sections.append(open_issues.render(carried))
+        sections.append(open_issues.render(carried, path=carried_path))
     sections.extend([
         "Files hint:\n" + "\n".join(f"- {path}" for path in spec.files_hint),
         "Acceptance:\n" + yaml.safe_dump(spec.acceptance, allow_unicode=True, sort_keys=False).rstrip(),

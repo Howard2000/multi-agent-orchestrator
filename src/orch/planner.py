@@ -93,6 +93,7 @@ class PlannerReview:
     categories: list[str] = field(default_factory=list)
     lesson: str = ""
     open_issues: list[dict[str, str | None]] = field(default_factory=list)
+    carried: list[dict[str, str]] = field(default_factory=list)
 
 
 def build_args(config: PlannerConfig, resume_session: str | None = None) -> list[str]:
@@ -185,7 +186,7 @@ def validate_spec(answer: dict) -> None:
         raise ValueError("body must be non-empty markdown")
 
 
-def validate_review(answer: dict) -> None:
+def validate_review(answer: dict, received: list[open_issues.CarriedIssue] | None = None) -> None:
     """Validate the verdict and normalize headless review metadata in place for logging and application."""
     verdict = _string(answer, "verdict")
     if verdict not in ("pass", "changes_requested"):
@@ -212,7 +213,8 @@ def validate_review(answer: dict) -> None:
     if lesson and verdict == "pass":
         warnings.append("Dropped lesson for pass")
         lesson = ""
-    answer.update(categories=categories, lesson=lesson, open_issues=issues, warnings=warnings)
+    carried = open_issues.answers(answer.get("carried", []), verdict, received_issues=received, warnings=warnings)
+    answer.update(categories=categories, lesson=lesson, open_issues=issues, carried=carried, warnings=warnings)
 
 
 def _usage(result: dict, duration: float) -> PlannerUsage:
@@ -354,7 +356,7 @@ def build_spec_prompt(config: Config, project: Project, task_id: str, *, title: 
         sections.append(f"Goal:\n{goal}")
     issues = open_issues.carried(TaskStore(config.server.data_dir), project.name, task_id, depends_on)
     if issues:
-        sections.append(open_issues.render(issues))
+        sections.append(open_issues.render(issues, limit=None))
     for label, path in (("Standing rules", project.standing_rules),
                         ("Planner instructions", config.planner.instructions)):
         if path is not None:
@@ -433,7 +435,7 @@ def _turn_error(turn: WorkerTurn, usage: PlannerUsage) -> PlannerError:
 
 
 def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Worktree,
-                   worker: Worker, profile: Profile, prompt: str, *, timeout_s: int,
+                   worker: Worker, profile: Profile, prompt: str, validate: Callable[[dict], None], *, timeout_s: int,
                    abort: threading.Event | None,
                    on_spawn: Callable[[int], None] | None,
                    can_retry: RetryAllowed | None = None) -> tuple[dict, PlannerUsage]:
@@ -473,7 +475,7 @@ def _worker_review(config: Config, store: TaskStore, record: TaskRecord, wt: Wor
                                  turn.quota_message, record.id)
                 raise _turn_error(turn, usage)
             try:
-                return _validated_answer(turn.final_message, validate_review), usage
+                return _validated_answer(turn.final_message, validate), usage
             except (ValueError, RecursionError) as exc:
                 prompt = _retry_prompt(exc, attempt, out, usage, can_retry)
         raise AssertionError("review attempts exhausted")
@@ -541,11 +543,15 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         wt = open_worktree(project.repo, Path(record.meta["worktree"]),
                            record.meta["branch"], record.meta["base_commit"])
         pack = review_pack(config, record, wt)
+
+        def validate(answer: dict) -> None:
+            validate_review(answer, pack.carried)
+
         if role is None:
             answer, usage = _run(config, project.name, task_id, "review", pack.text, wt.path,
-                                 validate_review, abort=abort, on_spawn=on_spawn, can_retry=can_retry)
+                                 validate, abort=abort, on_spawn=on_spawn, can_retry=can_retry)
         else:
-            answer, usage = _worker_review(config, store, record, wt, worker, profile, pack.text,
+            answer, usage = _worker_review(config, store, record, wt, worker, profile, pack.text, validate,
                                            timeout_s=role.timeout_min * 60, abort=abort, on_spawn=on_spawn,
                                            can_retry=can_retry)
     except PlannerError as exc:
@@ -559,7 +565,8 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
         reviewer_fields["warnings"] = answer["warnings"]
     log(True, usage, answer["verdict"])
     return PlannerReview(answer["verdict"], answer["comments"], answer["notes"], usage,
-                         categories=answer["categories"], lesson=answer["lesson"], open_issues=answer["open_issues"])
+                         categories=answer["categories"], lesson=answer["lesson"],
+                         open_issues=answer["open_issues"], carried=answer["carried"])
 
 
 def apply_review(config: Config, store: TaskStore, task_id: str, review: PlannerReview, *,
@@ -573,4 +580,6 @@ def apply_review(config: Config, store: TaskStore, task_id: str, review: Planner
     return ops.review(config, store, task_id, verdict=review.verdict,
                       comments=review.comments, notes=notes, by=by, launch=launch,
                       categories=answer["categories"] or None, lesson=answer["lesson"] or None,
-                      open_issues=answer["open_issues"], max_review_rounds=config.limits.max_review_rounds)
+                      open_issues=answer["open_issues"], carried=answer["carried"] or None,
+                      carried_warnings=answer["warnings"],
+                      max_review_rounds=config.limits.max_review_rounds)

@@ -130,12 +130,13 @@ def test_conflicts_cycles_and_order(planning_config: Config) -> None:
         {"id": "E"},
     ], [{"id": "M1", "title": "One"}, {"id": "M2", "title": "Two"}])
     progress = collect_progress(config, "demo")
-    assert [t.id for t in progress.tasks] == ["Z", "A", "B", "C", "D", "E"]
+    assert [t.id for t in progress.tasks] == ["Z", "A", "B", "D", "C", "E"]
     assert sum("B: milestone" in w for w in progress.warnings) == 1
     assert sum("B: depends_on" in w for w in progress.warnings) == 1
     assert any("B -> C -> B" in w for w in progress.warnings)
     assert progress.tasks[2].title == "Spec title"
-    assert progress.tasks[-2].ready  # A spec's empty dependencies override the plan too.
+    assert progress.tasks[2].milestone == "M1"
+    assert progress.tasks[3].ready  # A spec's empty dependencies override the plan too.
 
 
 def test_project_mismatch(planning_config: Config) -> None:
@@ -176,3 +177,36 @@ def test_setup_uses_planning_dir(planning_config: Config, capsys: pytest.Capture
     assert cli.main(["--config", str(config.path), "setup-claude", str(config.path.parent),
                      "--project", "demo", "--dry-run"]) == 0
     assert str(config.project("demo").tasks_dir) in capsys.readouterr().out
+
+
+def test_milestone_from_submitted_description_only_without_item(planning_config: Config) -> None:
+    add_record(planning_config, "A", "milestone: M1")
+    add_record(planning_config, "B", "milestone: M1")
+    write_plan(planning_config, [{"id": "B"}])
+    progress = collect_progress(planning_config, "demo")
+    assert {t.id: t.milestone for t in progress.tasks} == {"A": "M1", "B": None}
+
+
+@pytest.mark.parametrize("description", [None, b"Invalid description", b"\xff"], ids=["missing", "malformed", "encoding"])
+def test_progress_without_saved_description(planning_config: Config, description: bytes | None) -> None:
+    config = planning_config
+    for name in ("A", "B"):
+        record = add_record(config, name)
+        merge(record)
+        path = record.dir / "task.md"
+        if description is None:
+            path.unlink()
+        else:
+            path.write_bytes(description)
+    directory = config.project("demo").tasks_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "B.md").write_text(task_text("B", "milestone: M1"), encoding="utf-8")
+
+    progress = collect_progress(config, "demo")
+    assert {t.id: (t.state, t.milestone) for t in progress.tasks} == {
+        "A": ("merged", None), "B": ("merged", "M1")}
+    if description is None:
+        assert not progress.warnings
+    else:
+        assert len(progress.warnings) == 2
+        assert all("task.md" in warning for warning in progress.warnings)

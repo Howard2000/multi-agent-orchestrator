@@ -11,9 +11,8 @@ import time
 
 import psutil
 
-from orch import prepare, rejections, scheduler
+from orch import open_issues as issues_log, prepare, rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
-from orch.open_issues import normalize as normalize_open_issues
 from orch.pipeline import build_report, fail_dependency_change, reopen_task, start_task
 from orch.plan.handoff import write_task_note
 from orch.states import State, TERMINAL
@@ -292,10 +291,39 @@ def fail_review(config: Config, store: TaskStore, task_id: str, paths: list[str]
             raise StoreError(f"{record.dir / 'report.md'}: {exc}") from exc
 
 
+def close_issue(config: Config, store: TaskStore, identity: str, *, reason: str, by: str,
+                warnings: list[str]) -> str:
+    if not reason.strip() or not by.strip():
+        raise StoreError("Issue reason and by must be nonempty")
+    with _changing_queue(config):
+        source = identity.partition("#")[0]
+        if not issues_log.ISSUE_ID.fullmatch(identity) or not store.exists(source):
+            raise StoreError(f"Unknown issue {identity!r}")
+        origin = store.load(source)
+        project = origin.meta.get("project")
+        if not isinstance(project, str):
+            raise StoreError(f"{origin.dir / 'meta.json'}: missing or invalid project")
+        records = issues_log.scan(store, project, warnings)
+        for issue in issues_log.collect(records, warnings=warnings):
+            if issue.note.id != identity:
+                continue
+            if issue.closure:
+                return f"{identity} already closed by {issue.closure.closed_by}"
+            try:
+                origin.events.append("issue", action="close", id=identity, hash=issue.note.hash,
+                                     by=by.strip(), reason=reason.strip())
+            except OSError as exc:
+                raise StoreError(f"{origin.events.path}: {exc}") from exc
+            return f"{identity} closed by {by.strip()}"
+        details = "".join(f"\nWarning: {warning}" for warning in warnings)
+        raise StoreError(f"Unknown issue {identity!r}{details}")
+
+
 def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
            comments: str | None = None, notes: str | None = None, by: str,
            launch: Launch | None = None, categories: list[str] | None = None,
            lesson: str | None = None, open_issues: list[dict[str, str | None]] | None = None,
+           carried: list[dict[str, str]] | None = None, carried_warnings: list[str] | None = None,
            max_review_rounds: int | None = None) -> TaskRecord | Submitted:
     """Record a review and optionally schedule a requested revision immediately."""
     if verdict != "changes_requested" and (categories is not None or lesson is not None):
@@ -303,7 +331,7 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
     try:
         normalized_categories = rejections.normalize_categories(categories or [])
         normalized_lesson = rejections.normalize_lesson(lesson) if lesson is not None else None
-        issues = normalize_open_issues(open_issues) if open_issues is not None else []
+        issues = issues_log.normalize(open_issues) if open_issues is not None else []
     except ValueError as exc:
         raise StoreError(f"{task_id}: {exc}") from exc
     if issues and verdict != "pass":
@@ -331,6 +359,18 @@ def review(config: Config, store: TaskStore, task_id: str, *, verdict: str,
         if verdict not in {"pass", "changes_requested"}:
             raise StoreError(f"{record.id}: invalid review verdict {verdict!r}")
         review_fields: dict[str, object] = {}
+        if carried is not None:
+            snapshot = issues_log.received(store, record)
+            try:
+                answers = issues_log.answers(carried, verdict, received_issues=snapshot, warnings=carried_warnings)
+            except ValueError as exc:
+                raise StoreError(f"{record.id}: {exc}") from exc
+            # A saved headless decision can outlive a legacy snapshot's unique match.
+            if carried_warnings:
+                review_fields["warnings"] = carried_warnings
+            hashes = {i.id: i.hash for i in snapshot}
+            if answers:
+                review_fields["carried"] = [dict(item, hash=hashes[item["id"]]) for item in answers]
         if notes is not None:
             if not notes.strip():
                 raise StoreError(f"{record.id}: planner notes must be non-empty")

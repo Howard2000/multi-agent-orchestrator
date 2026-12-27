@@ -460,7 +460,8 @@ class _TaskDriver:
             }
         self.first_prompt = initial_prompt(
             self.spec, self.project, standing_rules, self.validation_mode, commands, self.exclusive,
-            restart=self.restart, carried=open_issues.from_pack(self.record.events.read({"pack"})),
+            restart=self.restart, carried=open_issues.received(TaskStore(self.config.server.data_dir), self.record),
+            carried_path=self.record.dir / "carried.md",
         )
         if not self.rework:
             return self.first_prompt

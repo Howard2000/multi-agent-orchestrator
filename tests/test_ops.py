@@ -101,7 +101,8 @@ def test_submission_publication(config: Config, store: TaskStore, spec: Path,
     assert record.spec().id == record.id and record.meta["base_branch"] == "main"
     draft, pack, queued, submitted = record.events.read()
     assert [draft["to"], queued["to"]] == ["draft", "queued"]
-    assert pack["carried"] == [{"from": "T-0", "for": "T-1", "text": "Check parser."}]
+    assert pack["carried"] == [{"from": "T-0", "for": "T-1", "text": "Check parser.",
+                                "id": "T-0#1", "hash": "476629003b1ff3fc"}]
     assert submitted["action"] == "submit" and submitted["by"] == "autopilot"
 
 

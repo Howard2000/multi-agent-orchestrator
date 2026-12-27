@@ -22,14 +22,13 @@ from urllib.parse import urlsplit
 import psutil
 import yaml
 
-from orch import __version__, autopilot, integration, ops, packs, planner, rejections, stats, winfocus
+from orch import __version__, autopilot, integration, open_issues, ops, packs, planner, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
 from orch.launch import background_options, console_python, launch_driver as _launch_driver
 from orch.locks import LockError
-from orch.open_issues import normalize as normalize_open_issues
 from orch.doctor import DoctorError, DoctorReport, run_doctor
 from orch.pipeline import RunOptions, drive_task, run_task
 from orch.plan.handoff import render_briefing, write_task_note
@@ -188,24 +187,33 @@ def _review(config: Config, store: TaskStore, task_id: str, args: argparse.Names
             raise StoreError(f"{path}: {label} must be non-empty")
         return text
 
-    issues = []
-    if text := read_review_text(args.open_issues, "open issues"):
+    def read_list(path: Path | None, label: str) -> list:
+        text = read_review_text(path, label)
+        if text is None:
+            return []
         try:
             try:
                 value = json.loads(text)
             except json.JSONDecodeError:
                 value = yaml.safe_load(text)
-            issues = normalize_open_issues(value)
+            if label == "open_issues":
+                return open_issues.normalize(value)
+            return open_issues.answers(value, "pass", received_issues=open_issues.received(store, ops._load(store, task_id)))
         except (ValueError, yaml.YAMLError, RecursionError) as exc:
-            raise StoreError(f"{args.open_issues}: {exc}") from exc
-        if issues and not args.pass_review:
-            raise StoreError(f"{args.open_issues}: --open-issues requires --pass")
+            raise StoreError(f"{path}: {exc}") from exc
+
+    issues = read_list(args.open_issues, "open_issues")
+    if issues and not args.pass_review:
+        raise StoreError(f"{args.open_issues}: --open-issues requires --pass")
+    if args.carried and not args.pass_review:
+        raise StoreError(f"{args.carried}: --carried requires --pass")
+    carried = read_list(args.carried, "carried")
     categories = [name for value in args.category for name in value.split(",")] if args.category else None
     result = ops.review(
         config, store, task_id, verdict="pass" if args.pass_review else "changes_requested",
         notes=read_review_text(args.notes, "planner notes"),
         comments=read_review_text(args.request_changes, "review comments"), by=args.by,
-        categories=categories, lesson=args.lesson, open_issues=issues,
+        categories=categories, lesson=args.lesson, open_issues=issues, carried=carried or None,
         launch=lambda candidate: _launch_driver(config, candidate),
     )
     if isinstance(result, ops.Submitted):
@@ -235,6 +243,7 @@ def _print_acceptance(view: dict[str, Any]) -> None:
               task["tokens_billable"], task["merge_commit"], task.get("method") or "-", task.get("by") or "-", sep="\t")
     if view.get("warning"):
         print(view["warning"])
+    print(open_issues.summary(view))
     print("Commits" + (" (newest 200)" if view["truncated"] else ""))
     for commit in view["commits"]:
         print(f"{commit['sha']}  {commit['subject']}")
@@ -343,6 +352,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 output.pop("lesson")
             if not review.open_issues:
                 output.pop("open_issues")
+            if not review.carried:
+                output.pop("carried")
             if isinstance(applied, ops.Submitted):
                 output["applied"] = _submission_fields(applied)
             elif applied is not None:
@@ -356,6 +367,8 @@ def _planner_command(config: Config, store: TaskStore, args: argparse.Namespace)
                 print(f"Notes:\n{review.notes}")
             if review.open_issues:
                 print(f"Open issues:\n{_json(review.open_issues)}")
+            if review.carried:
+                print(f"Carried answers:\n{_json(review.carried)}")
             print(f"Usage: {_json(asdict(review.usage))}")
             if isinstance(applied, ops.Submitted):
                 _submitted(applied, False)
@@ -947,6 +960,38 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     return 0
 
 
+def _issues_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
+    warnings: list[str] = []
+    if args.project == "close" and args.issue_id:
+        if args.reason is None or args.milestone or args.all or args.json:
+            raise StoreError("Use orch issues close ID --reason TEXT [--by NAME]")
+        print(ops.close_issue(config, store, args.issue_id, reason=args.reason,
+                              by=args.by if args.by is not None else "claude", warnings=warnings))
+    else:
+        if args.issue_id or args.reason is not None or args.by is not None:
+            raise StoreError("Use orch issues PROJECT [--milestone ID] [--all] [--json]")
+        project = config.project(args.project)
+        records = open_issues.scan(store, project.name, warnings)
+        if args.milestone:
+            plan = load_plan(project.plan_path)
+            if plan.project != project.name:
+                raise PlanError(f"{project.plan_path}: expected project {project.name}")
+            issues = open_issues.for_milestone(records, plan, args.milestone, warnings=warnings)
+        else:
+            issues = open_issues.collect(records, warnings=warnings)
+        rows = [issue.row() for issue in issues if args.all or not issue.closure]
+        if args.json:
+            print(_json(rows))
+        else:
+            print("ID\tTarget\tStatus\tText\tClosed by\tReason\tHandled by")
+            for row in rows:
+                print(row["id"], row["target"] or "-", row["status"], json.dumps(row["text"], ensure_ascii=False),
+                      row.get("closed_by") or "-", row.get("reason") or "-", row.get("handled_by") or "-", sep="\t")
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    return 0
+
+
 def _rejections_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
     project = config.project(args.project)
     path = project.standing_rules
@@ -1140,6 +1185,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     wait.add_argument("--timeout", type=float)
     wait.add_argument("--interval", type=float, default=2)
     wait.add_argument("--json", action="store_true")
+    issues = commands.add_parser("issues", help="List project issues or close one with a reason")
+    issues.add_argument("project", metavar="PROJECT|close")
+    issues.add_argument("issue_id", nargs="?", metavar="ID")
+    issues.add_argument("--milestone")
+    issues.add_argument("--all", action="store_true")
+    issues.add_argument("--json", action="store_true")
+    issues.add_argument("--reason")
+    issues.add_argument("--by")
     review = commands.add_parser("review", help="Pass a task or request changes")
     review.add_argument("id")
     verdict = review.add_mutually_exclusive_group(required=True)
@@ -1151,6 +1204,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     review.add_argument("--notes", type=Path)
     review.add_argument("--open-issues", type=Path, metavar="FILE",
                         help="YAML or JSON list of notes for later tasks (with --pass)")
+    review.add_argument("--carried", type=Path, metavar="FILE",
+                        help="YAML or JSON list of answers to received issues (with --pass)")
     review.add_argument("--category", action="append", metavar="NAME", help="Repeat or give comma-separated names")
     review.add_argument("--lesson", metavar="TEXT")
     auto_parser = commands.add_parser("autopilot", help="Work through a milestone on its integration branch")
@@ -1379,6 +1434,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise autopilot.AutopilotError(str(exc)) from exc
         if args.command == "planner":
             return _planner_command(config, store, args)
+        if args.command == "issues":
+            return _issues_command(config, store, args)
         if args.command == "stats":
             return _stats_command(config, store, args)
         if args.command == "rejections":
@@ -1526,7 +1583,7 @@ def main(argv: list[str] | None = None) -> int:
             document = packs.review_pack(config, record, _task_worktree(config, record),
                                          include_author=args.author_summary)
             print(document.text, end="")
-            print(f"Answer with orch review {record.id} --pass --notes FILE [--open-issues FILE] or "
+            print(f"Answer with orch review {record.id} --pass --notes FILE [--open-issues FILE] [--carried FILE] or "
                   f"orch review {record.id} --request-changes FILE", file=sys.stderr)
         elif args.command == "diff":
             print(_task_diff(config, record, stat=args.stat), end="")

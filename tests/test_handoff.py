@@ -122,3 +122,18 @@ def test_note_default_decisions(planning_config: Config) -> None:
     merge(record)
     path = write_task_note(planning_config, record, diffstat="")
     assert "## Decisions\n\n_Not recorded._" in path.read_text(encoding="utf-8")
+
+
+def test_handoff_open_issue_preview(planning_config: Config) -> None:
+    config = planning_config
+    for name, day in (("A", 1), ("B", 2)):
+        record = add_record(config, name, "milestone: M1")
+        record.update(created=f"2026-01-0{day}T12:00:00+00:00")
+        merge(record)
+        record.events.append("review", verdict="pass", open_issues=[
+            {"for": "Later" if n == 0 else "Submitted", "text": f"Note {name}-{n}."} for n in range(11)])
+    add_record(config, "Submitted")
+    text = render_briefing(collect_progress(config, "demo"), config)
+    assert "Open issues: 22" in text and text.count("Note ") == 20
+    assert "A#1 (M1) (goes to Later)" in text and "arrived too late for Submitted" in text
+    assert "Note B-10." not in text
