@@ -99,6 +99,8 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
     changed: list[str] = []
     for record in store.list():
         try:
+            if record.state in scheduler.WAITING_STATES and not scheduler.matches_config(config, record):
+                continue
             if _reconcile_task(config, store, record, ignore_pid):
                 changed.append(record.id)
         except (OSError, StoreError, psutil.Error) as exc:

@@ -60,13 +60,24 @@ def active_drivers(store: TaskStore, *, ignore_pid: int | None = None) -> list[T
     return [record for record in store.list() if _driver_busy(record, ignore_pid)]
 
 
-def runnable(store: TaskStore, *, ignore_pid: int | None = None,
+def matches_config(config: Config, record: TaskRecord) -> bool:
+    """Older tasks only recorded their project name until the first worker started."""
+    project = config.projects.get(record.meta["project"])
+    repo = record.meta.get("repo")
+    return project is not None and (repo is None or Path(repo).resolve() == project.repo.resolve())
+
+
+def runnable(store: TaskStore, *, config: Config | None = None, ignore_pid: int | None = None,
              exclude: Set[str] = frozenset()) -> list[TaskRecord]:
     records = store.list()
     states = {record.id: record.state for record in records}
     waiting: list[tuple[datetime, TaskRecord]] = []
     for record in records:
-        if record.id in exclude or record.state not in WAITING_STATES or _driver_busy(record, ignore_pid):
+        if record.id in exclude or record.state not in WAITING_STATES:
+            continue
+        if config is not None and not matches_config(config, record):
+            continue
+        if _driver_busy(record, ignore_pid):
             continue
         try:
             # `submit --ignore-deps` records the override; honour it here too.
@@ -105,7 +116,7 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
         free = config.limits.max_parallel_workers - len(active)
         if free <= 0:
             return launched
-        for record in runnable(store, ignore_pid=ignore_pid, exclude=failed):
+        for record in runnable(store, config=config, ignore_pid=ignore_pid, exclude=failed):
             if len(launched) >= free:
                 break
             profile_name = record.meta.get("profile")
@@ -113,9 +124,8 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
             if profile and worker_block(config.server.data_dir, profile.worker, datetime.now().astimezone()):
                 continue
             project_name = record.meta["project"]
-            project = config.projects.get(project_name)
-            if (project is not None and project.max_parallel_tasks is not None
-                    and live[project_name] >= project.max_parallel_tasks):
+            project = config.projects[project_name]
+            if project.max_parallel_tasks is not None and live[project_name] >= project.max_parallel_tasks:
                 continue
             try:
                 launch(record)

@@ -110,7 +110,7 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
         issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
         if issues:
             record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
-        record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
+        record.update(repo=str(project.repo.resolve()), base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
                       driver_recoveries=0, children=[],
                       token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
         if ignore_deps:
@@ -411,7 +411,7 @@ class _TaskDriver:
         )
         self.record.events.append(
             "agent_turn", round=self.round, session=self.record.meta["session"], usage="turn",
-            profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
+            profile=self.profile.name, model=self.profile.model_label, effort=self.profile.effort_label,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
             duration_s=turn.duration_s, exit=turn.exit_code, ok=turn.ok,

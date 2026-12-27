@@ -3,6 +3,9 @@
 ## Unreleased
 
 **Configuration changes**
+- `orch project add demo --repo .` creates a home configuration when none exists. Use `ORCH_HOME` to override `~/.orch`. Registered repositories can no longer override that configuration just by adding a local `orch.yaml`.
+- Run `orch` for an overview. Commands such as `orch progress` and `orch autopilot start --goal M1` recognize the repository across Git worktrees. Scheduling skips waiting tasks belonging to other projects or repositories.
+- Profiles can omit `model` and `effort` to use worker defaults. Codex now gets `--json` automatically for session tracking and usage reporting.
 - On Windows, orch now finds bare program names such as `npm` and `codex` using `PATH` and `PATHEXT`. It searches only absolute `PATH` entries, even when one is the current directory. `orch doctor` shows the selected worker path and other matches. A check that runs `python` now uses the interpreter on `PATH`. Windows previously also searched the directory of the Python running orch. Use `{python}` to select that interpreter explicitly.
 - orch no longer uses Codex credits unless you set `use_credits: true` for the worker. This protection depends on Codex reporting its usage windows. Checks during a turn run every two minutes. If quota is unreadable, orch continues and warns in `orch doctor` and at Autopilot start or resume.
 - Tests in `tests` now fail on timeout by default, just like `checks`. For programs that never exit on their own, set `timeout_is_pass: true` explicitly. This applies to existing configurations too.

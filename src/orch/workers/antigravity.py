@@ -226,11 +226,11 @@ def build_args(
     if effective_mode != "plan":
         # agy ignores --mode plan when slash command expansion is disabled.
         args.append("--disable-slash-commands")
-    args.extend([
-        "--mode", effective_mode,
-        "--model", profile.model,
-        "--effort", profile.effort,
-    ])
+    args.extend(["--mode", effective_mode])
+    if profile.model is not None:
+        args.extend(["--model", profile.model])
+    if profile.effort is not None:
+        args.extend(["--effort", profile.effort])
     if use_sandbox:
         args.append("--sandbox")
     args.extend(config.common_args)

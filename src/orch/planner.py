@@ -531,8 +531,9 @@ def review_task(config: Config, store: TaskStore, task_id: str, *,
             worker = get_worker(config, profile)
             turns = record.events.read({"agent_turn"})
             last = turns[-1] if turns else {}
-            reviewer_fields = dict(worker=worker.name, profile=profile.name, model=profile.model,
-                                   same_model=(worker.name == last.get("worker")
+            reviewer_fields = dict(worker=worker.name, profile=profile.name, model=profile.model_label,
+                                   same_model=(profile.model is not None and last.get("model") not in (None, "default")
+                                               and worker.name == last.get("worker")
                                                and profile.model == last.get("model")))
             if not worker.supports_read_only():
                 raise PlannerError(f"roles.reviewer.profile {profile.name!r}: "

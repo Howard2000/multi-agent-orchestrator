@@ -278,9 +278,16 @@ def build_args(
     args = [str(codex.wrapper), "exec"]
     if resume_session is not None:
         args.append("resume")
-    args.extend(codex.common_args)
-    args.extend(["-m", profile.model, "-c", f"model_reasoning_effort={profile.effort}",
-                 "-c", f"sandbox_mode={sandbox}", "-o", str(final_path)])
+    for arg in codex.common_args:
+        if arg != "--json" or arg not in args:
+            args.append(arg)
+    if "--json" not in args:
+        args.append("--json")
+    if profile.model is not None:
+        args.extend(["-m", profile.model])
+    if profile.effort is not None:
+        args.extend(["-c", f"model_reasoning_effort={profile.effort}"])
+    args.extend(["-c", f"sandbox_mode={sandbox}", "-o", str(final_path)])
     args.extend(["--cd", str(cwd)] if resume_session is None else [resume_session])
     args.append("-")
     return args

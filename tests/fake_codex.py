@@ -93,7 +93,7 @@ def main() -> int:
         remaining = remaining[1:]
     parser = argparse.ArgumentParser()
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("-m", required=True)
+    parser.add_argument("-m")
     parser.add_argument("-c", action="append", default=[])
     parser.add_argument("-o", type=Path, required=True)
     parser.add_argument("--cd", type=Path)

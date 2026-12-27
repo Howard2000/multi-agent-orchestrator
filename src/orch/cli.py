@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import psutil
 import yaml
 
-from orch import __version__, autopilot, integration, open_issues, ops, packs, planner, programs, rejections, stats, winfocus
+from orch import __version__, autopilot, home, integration, open_issues, ops, packs, planner, programs, rejections, stats, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -38,7 +38,7 @@ from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
 from orch.quota import RemainingQuota, clear_worker, worker_blocks
-from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
+from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, matches_config, schedule
 from orch.server_state import ServerError, ServerState, live_process, read_state
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -67,17 +67,49 @@ class _ConsoleStore(TaskStore):
 
 
 def _default_config_path() -> Path:
-    """Look in the current directory, then at the package's repository root."""
-    local = Path("orch.yaml")
-    if local.is_file():
-        return local
-    repository = Path(__file__).resolve().parents[2] / "orch.yaml"
-    if repository.is_file():
-        return repository
-    raise ConfigError(
-        f"No config found at {local.resolve()} or {repository}; "
-        "use --config or the ORCH_CONFIG environment variable."
-    )
+    return home.default_config_path(Path(__file__))
+
+
+def _infer_project(config: Config, *, allow_outside: bool = False) -> str | None:
+    matches = home.matching_projects(config)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and allow_outside:
+        return None
+    reason = "Multiple projects match" if matches else "No project matches"
+    raise ConfigError(f"{reason} {Path.cwd()}. Specify a project. Configured projects: "
+                      + (", ".join(config.projects) or "(none)"))
+
+
+def _overview(config: Config) -> int:
+    matches = home.matching_projects(config)
+    if len(matches) != 1:
+        if matches:
+            print("Multiple projects match this repository. Specify a project name.")
+        print("Configured projects:")
+        for project in config.projects.values():
+            print(f"  {project.name}  {project.repo}")
+        if not config.projects:
+            print("  (none)  Run orch project add demo --repo . in a Git repository.")
+        return 0
+
+    name = matches[0]
+    print(f"Project: {name}")
+    running = [run["milestone"] for run in autopilot.list_runs(config, name)
+               if run["status"] == "running" and not run.get("dead")]
+    print("Running milestone: " + (", ".join(running) or "(none)"))
+    attention = {State.AWAITING_REVIEW, State.AWAITING_HUMAN, State.FAILED, State.APPROVED}
+    tasks = [record for record in TaskStore(config.server.data_dir).list()
+             if record.meta["project"] == name and record.state in attention and matches_config(config, record)]
+    print("Needs attention: " + (", ".join(f"{r.id} ({r.state.value})" for r in tasks) or "(none)"))
+    commands = []
+    if tasks:
+        commands.append(f"orch report {tasks[0].id}")
+    if running:
+        commands.append("orch autopilot status")
+    commands.extend(["orch progress", "orch handoff"])
+    print("Next:", *commands[:3], sep="\n  ")
+    return 0
 
 
 def _json(value: Any) -> str:
@@ -301,7 +333,10 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             if run["dead"]:
                 run["status"] = "dead"
             if run["status"] in {"stopped", "completed"}:
-                base = run.get("base_branch") or config.project(run["project"]).base_branch
+                project = config.projects.get(run["project"])
+                base = run.get("base_branch") or (project.base_branch if project else None)
+                if not base:
+                    continue
                 branch = run["branch"]
                 run["review_commands"] = [f"git log --oneline {base}..{branch}",
                                           f"git diff --stat {base}...{branch}"]
@@ -819,16 +854,19 @@ def _doctor_table(report: DoctorReport) -> None:
 
 
 def _project_command(config: Config, args: argparse.Namespace) -> int:
-    from orch.config_doc import ConfigDoc
+    from orch.config_doc import ConfigDoc, ConfigFile
+    from orch.locks import read_bytes_with_retry
     from orch import project_setup as setup
     from orch.worktree import verify_base_branch
 
     try:
-        doc = ConfigDoc.load(config.path)
+        doc: ConfigFile = ConfigDoc.load(config.path)
     except ImportError as exc:
-        if exc.name and exc.name.split(".")[0] == "ruamel":
+        if not exc.name or exc.name.split(".")[0] != "ruamel":
+            raise
+        if args.project_command != "add" or config.projects or not home.is_home_config(config.path):
             raise ConfigError('orch project needs the optional dependency: pip install "orch[tui]"') from exc
-        raise
+        doc = ConfigFile(config.path.resolve(), read_bytes_with_retry(config.path))
 
     name = args.name
     setup.validate_name(name, config.projects)
@@ -868,9 +906,9 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
                 raise ConfigError("--test requires NAME=CMD")
             tests.append(dict(name=test_name, cmd=cmd))
         overrides["tests"] = tests
-    snippet = setup.project_snippet(name, repo, base, guess, **overrides)
+    snippet = setup.project_snippet(name, repo, base, guess, config_path=config.path, **overrides)
     text = setup.preview_project(doc, name, snippet)
-    pending = [] if args.no_scaffold else setup.pending_planning(config.path, name)
+    pending = [] if args.no_scaffold else setup.pending_planning(config.path, name, snippet.get("planning_dir"))
     preview_out = sys.stderr if args.json else sys.stdout
     print(yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False), end="", file=preview_out)
     if pending:
@@ -948,15 +986,19 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     elif not tasks:
         print("No tasks.")
     else:
+        settings_header = ["MODEL / EFFORT"] if total.model_settings else []
         print("\t".join([*(column.upper() for column in by), "TASKS", "MERGED", "REJECT%",
-                         "TOKENS/MERGED", "WALL/MERGED", "TURNS/MERGED"]))
+                         "TOKENS/MERGED", "WALL/MERGED", "TURNS/MERGED", *settings_header]))
         for group in [*groups, total]:
             key = [group.key[column] for column in by] if group.key else ["TOTAL"] + [""] * (len(by) - 1)
             rate = "-" if group.rejection_rate is None else f"{group.rejection_rate:.0%}"
             tokens = "-" if group.tokens_per_merged is None else str(round(group.tokens_per_merged))
             turns = "-" if group.turns_per_merged is None else f"{group.turns_per_merged:.1f}"
-            print("\t".join([*key, str(group.tasks), str(group.merged), rate, tokens,
-                             _stats_wall_time(group.wall_s_per_merged), turns]))
+            row = [*key, str(group.tasks), str(group.merged), rate, tokens,
+                   _stats_wall_time(group.wall_s_per_merged), turns]
+            if settings_header:
+                row.append(", ".join(f"{m} / {e}" for m, e in group.model_settings) or "-")
+            print("\t".join(row))
     return 0
 
 
@@ -1095,7 +1137,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         command.add_argument("--build")
         command.add_argument("--test", action="append", metavar="NAME=CMD")
         command.add_argument("--no-scaffold", action="store_true")
-        command.add_argument("--doctor", choices=("quick", "full", "none"), default="quick")
+        command.add_argument("--doctor", choices=("quick", "full", "none"))
         command.add_argument("--yes", action="store_true")
         command.add_argument("--json", action="store_true")
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
@@ -1114,7 +1156,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     run.add_argument("task", type=Path)
     run.add_argument("--profile")
     doctor = commands.add_parser("doctor", help="Probe sandbox build and test capabilities")
-    doctor.add_argument("project")
+    doctor.add_argument("project", nargs="?")
     doctor.add_argument("--profile")
     doctor.add_argument("--no-build", action="store_true")
     doctor.add_argument("--keep-worktree", action="store_true")
@@ -1123,7 +1165,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     status.add_argument("id", nargs="?")
     status.add_argument("--json", action="store_true")
     progress = commands.add_parser("progress", help="Show derived project progress")
-    progress.add_argument("project")
+    progress.add_argument("project", nargs="?")
     progress.add_argument("--json", action="store_true")
     stats_parser = commands.add_parser("stats", help="Show task statistics by profile and tag")
     stats_parser.add_argument("--project", metavar="NAME")
@@ -1133,17 +1175,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     grouping.add_argument("--checks", action="store_true", help="Count runs, failures and flaky passes by check")
     stats_parser.add_argument("--json", action="store_true")
     rejection_parser = commands.add_parser("rejections", help="Show recurring review rejections and suggested rules")
-    rejection_parser.add_argument("project", metavar="PROJECT")
+    rejection_parser.add_argument("project", nargs="?", metavar="PROJECT")
     rejection_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
     rejection_parser.add_argument("--min-tasks", type=int, default=2, metavar="N")
     rejection_parser.add_argument("--json", action="store_true")
     rejection_parser.add_argument("--append-rules", action="store_true")
     handoff = commands.add_parser("handoff", help="Render a project handoff briefing")
-    handoff.add_argument("project")
+    handoff.add_argument("project", nargs="?")
     handoff.add_argument("--recent", type=int, default=5)
     handoff.add_argument("-o", type=Path)
     gantt = commands.add_parser("gantt", help="Export project progress")
-    gantt.add_argument("project")
+    gantt.add_argument("project", nargs="?")
     gantt.add_argument("--format", choices=("mermaid", "csv", "json"), required=True)
     gantt.add_argument("--dialect", choices=("generic", "jira"))
     gantt.add_argument("-o", type=Path)
@@ -1186,7 +1228,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     wait.add_argument("--interval", type=float, default=2)
     wait.add_argument("--json", action="store_true")
     issues = commands.add_parser("issues", help="List project issues or close one with a reason")
-    issues.add_argument("project", metavar="PROJECT|close")
+    issues.add_argument("project", nargs="?", metavar="PROJECT|close")
     issues.add_argument("issue_id", nargs="?", metavar="ID")
     issues.add_argument("--milestone")
     issues.add_argument("--all", action="store_true")
@@ -1212,19 +1254,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     auto_commands = auto_parser.add_subparsers(dest="autopilot_command", required=True)
     for action in ("start", "resume"):
         command = auto_commands.add_parser(action)
-        command.add_argument("project")
+        command.add_argument("project", nargs="?")
         command.add_argument("--goal", required=True, metavar="MILESTONE")
         command.add_argument("--foreground", action="store_true")
     for action in ("show", "accept"):
         command = auto_commands.add_parser(action)
-        command.add_argument("project")
+        command.add_argument("project", nargs="?")
         command.add_argument("--goal", required=True, metavar="MILESTONE")
         if action == "show":
             command.add_argument("--json", action="store_true")
         else:
             command.add_argument("--partial", action="store_true")
             command.add_argument("--yes", action="store_true")
-    auto_commands.add_parser("stop").add_argument("project")
+    auto_commands.add_parser("stop").add_argument("project", nargs="?")
     auto_status = auto_commands.add_parser("status")
     auto_status.add_argument("project", nargs="?")
     auto_status.add_argument("--json", action="store_true")
@@ -1281,8 +1323,6 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("--mark-merged is mutually exclusive with --merge / --message")
         if args.commit is not None and not args.mark_merged:
             parser.error("--commit requires --mark-merged")
-    if args.command is None:
-        parser.print_help()
     return args
 
 
@@ -1290,8 +1330,6 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = _parse_args(argv)
-    if args.command is None:
-        return 0
     try:
         if args.command == "gantt":
             if args.dialect is not None and args.format != "csv":
@@ -1310,7 +1348,24 @@ def main(argv: list[str] | None = None) -> int:
                     raise
                 print('orch tui needs the optional dependency: pip install "orch[tui]"', file=sys.stderr)
                 return 2
-        config = load_config(args.config or os.environ.get("ORCH_CONFIG") or _default_config_path())
+        try:
+            path = args.config or os.environ.get("ORCH_CONFIG") or _default_config_path()
+        except home.NoConfigFound:
+            if args.command is None:
+                print("Run orch init in a project to begin, or add a Git repository with orch project add demo --repo .")
+                return 0
+            if args.command != "project" or args.project_command != "add":
+                raise
+            path = home.create_home_config()
+            if args.doctor is None and not (programs.resolve("codex") or programs.resolve("agy")):
+                args.doctor = "none"
+        config = load_config(path)
+        if args.command is None:
+            return _overview(config)
+        if args.command in {"doctor", "progress", "rejections", "handoff", "gantt", "issues", "autopilot"}:
+            if args.project is None:
+                status = args.command == "autopilot" and args.autopilot_command == "status"
+                args.project = _infer_project(config, allow_outside=status)
         if args.command == "project":
             try:
                 return _project_command(config, args)

@@ -284,7 +284,7 @@ def overview(config: Config, task: Row, detail: Row, tasks: list[Row]) -> str:
         f"{task['id']} · {meta['title']}", "",
         f"Project   {meta['project']}",
         f"Branch    {meta.get('branch') or '—'} → {base}",
-        f"Profile   {meta.get('profile') or '—'}" + (f" ({profile.model} / {profile.effort})" if profile else ""),
+        f"Profile   {meta.get('profile') or '—'}" + (f" ({profile.model_label} / {profile.effort_label})" if profile else ""),
         f"Reviews   {len(reviews)} · last verdict {verdict}",
         f"Tokens    {total} total · {total - meta.get('budget_base', 0)} / {budget} this cycle",
         f"Depends on   {deps or '—'}", "",

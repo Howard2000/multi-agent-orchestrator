@@ -379,6 +379,8 @@ def test_cli_waiting(config: Config, store: TaskStore, drivers: FakeDrivers,
                                      "waiting": True, "busy": 2, "limit": 2}
     else:
         assert output.strip() == f"C: {expected_state} (waiting for a worker slot, 2/2 busy)"
+    if command == "submit":
+        assert Path(store.load("C").meta["repo"]) == config.project("demo").repo.resolve()
     assert store.load("C").state.value == expected_state
     assert not store.load("C").meta.get("pid")
     assert drivers.launched == ["A", "B"]
@@ -462,3 +464,16 @@ def test_project_limit_and_fifo(config: Config, store: TaskStore, drivers: FakeD
     first.update(state=State.AWAITING_REVIEW.value)
     assert scheduler.schedule(config, store, drivers.launch) == ["B"]
     assert [record.id for record in scheduler.runnable(store)] == ["D"]
+
+
+def test_shared_data_directory(config: Config, store: TaskStore, drivers: FakeDrivers) -> None:
+    repo = config.project("demo").repo
+    queued(store, "A").update(project="cpp-app")
+    queued(store, "B").update(repo=str(repo / "other"))
+    queued(store, "C")
+    queued(store, "D").update(repo=str(repo))
+    queued(store, "E").update(repo=str(repo / "other"), state="changes_requested", pid=99999)
+    assert scheduler.schedule(config, store, drivers.launch) == ["C", "D"]
+    assert store.load("A").state == store.load("B").state == State.QUEUED
+    assert store.load("E").state == State.CHANGES_REQUESTED
+    assert not store.load("E").events.read({"error"})

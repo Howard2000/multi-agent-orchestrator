@@ -447,7 +447,7 @@ def list_agents(config: Config, store: TaskStore) -> list[dict[str, Any]]:
         agent.update(task=record.id, state=record.state.value, pid=meta["pid"], started=None,
                      elapsed_s=None, cpu_percent=None, rss_mb=None, children=[],
                      quota_until=quota_until(config, record, True, blocks),
-                     model=profile.model if profile else None, effort=profile.effort if profile else None,
+                     model=profile.model_label if profile else None, effort=profile.effort_label if profile else None,
                      tokens_billable=total, tokens_cycle=total - meta.get("budget_base", 0),
                      budget=meta.get("token_budget_per_task", config.limits.token_budget_per_task))
         try:

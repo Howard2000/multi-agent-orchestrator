@@ -70,11 +70,17 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 ## 用在你自己的项目上
 
-1. **接入项目**：在 TUI 里交互完成（`uv run orch tui`，按 `,` 进入 Settings，再按 `n` 新增项目），或用命令行：
+1. **接入项目**。确保 `orch` 在 PATH 上，在 Git 项目目录中运行以下命令。
    ```powershell
-   uv run orch --config my-orch.yaml project add cpp-app --repo D:/src/cpp-app
+   orch project add cpp-app --repo .
+   orch progress
+   orch
    ```
-   orch 会识别构建系统（MSBuild、CMake、uv/pytest、npm/pnpm/yarn、cargo、go），预填编译和测试命令，在保留注释的前提下写入配置，再跑一次快速 `doctor`。全部配置项见 [`orch.example.yaml`](orch.example.yaml)。
+   保存前请核对自动识别的构建和测试命令。找不到配置时，orch 会创建 `~/.orch/orch.yaml`，优先选用 Codex，其次是 Antigravity（`agy`），并把规划文件放在 `~/.orch/projects/cpp-app/`。设置 `ORCH_HOME` 可一起更改主配置、默认运行数据和规划文件的位置。若两种 Worker 都未安装，首次接入时会写入 Codex 配置并跳过自动快速检查。
+
+   在仓库、子目录或任一关联的 worktree 中，若只有一个项目匹配，就可以省略项目名。运行 `orch` 查看概况，运行 `orch --help` 查看所有命令。在项目之外，`orch` 列出已登记的项目，`orch autopilot status` 列出所有运行记录。
+
+   基础安装可将首个项目添加到新建的主配置。后续编辑需要安装 `orch[tui]`。要使用单独的配置，可运行 `orch --config my-orch.yaml project add cpp-app --repo .`，也可以在 TUI 中按 `,` 再按 `n`。全部配置项见 [`orch.example.yaml`](orch.example.yaml)。
 2. **写任务说明**：一个带 YAML frontmatter 的 Markdown 文件：
    ```markdown
    ---
@@ -199,7 +205,9 @@ Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` �
 
 改动文件数超过 `projects.<name>.max_changed_files`（默认 50）时，审计会报告违规。`files_hint` 提示 Worker 从哪些文件入手。审查资料包会列出提示范围外的改动和换行符发生变化的文件。`limits.max_review_rounds` 仅限制自动审查，人工仍可用 `orch review` 继续要求修改。
 
-模型档案的 `effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
+orch 依次查找 `--config`、`ORCH_CONFIG`、当前目录的 `orch.yaml`、源码仓库根目录的 `orch.yaml`（仅以源码方式运行时）和主配置。在主配置已登记的仓库中，orch 会提示并跳过仅因位于当前目录而找到的配置。显式指定的路径始终优先。其他配置的运行数据仍默认保存在 `~/.orch`。
+
+模型档案可省略 `model` 或 `effort`，由 Worker 使用自身默认值。orch 会自动给 Codex 添加 `--json`。`effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
 
 ## 这个项目是怎么开发的
 

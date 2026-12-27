@@ -22,6 +22,7 @@ from textual.widgets.option_list import Option
 from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
                          EFFORTS, Limits, Project, SANDBOXES, TestSpec, load_config)
 from orch.doctor import DoctorReport, run_doctor
+from orch.home import default_data_dir
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
 from orch.tui.dialogs import CommitDialog, ConfigDiffDialog, Dialog
@@ -66,7 +67,7 @@ TEST_FIELDS = [Field("name"), Field("cmd", None, "command"), Field("cwd", "."),
                Field("pass_if.no_crash", True, "bool"), Field("pass_if.log_forbid", [], "lines")]
 LIMIT_FIELDS = [Field(key, value, "csv" if isinstance(value, list) else "int")
                 for key, value in vars(Limits()).items()]
-SERVER_FIELDS = [Field("host", "127.0.0.1"), Field("port", 8765, "int"), Field("data_dir", "~/.orch")]
+SERVER_FIELDS = [Field("host", "127.0.0.1"), Field("port", 8765, "int")]
 
 
 class FieldControl(Vertical):
@@ -199,7 +200,7 @@ class EntryDialog(Dialog):
         result = {}
         for control in self.query(FieldControl):
             value, error = control.read()
-            if error or (control.field.key in ("name", "cmd", "model", "effort", "use") and not value):
+            if error or (control.field.key in ("name", "cmd", "use") and not value):
                 self.query_one("#entry-error", Static).update(error or f"{control.field.key} is required")
                 return
             result[control.field.key] = value
@@ -230,7 +231,7 @@ class SettingsForm(VerticalScroll):
             yield from fields(("limits",), LIMIT_FIELDS)
         elif section == "Server":
             yield Static("Server changes apply after a server restart.", classes="form-note")
-            yield from fields(("server",), SERVER_FIELDS)
+            yield from fields(("server",), [*SERVER_FIELDS, Field("data_dir", default_data_dir(doc.path))])
         elif section == "Workers":
             for index, (name, base) in enumerate(panel.worker_paths().items()):
                 yield Label(name, classes="heading worker-heading" if index else "heading", markup=False)
@@ -405,7 +406,9 @@ class SettingsView(Vertical):
         if self.section == "Profiles":
             table.add_columns("Name", "Model", "Effort", "Worker")
             for name, row in self.doc.get(("profiles",), {}).items():
-                table.add_row(*map(Content, (name, row["model"], row["effort"], row.get("worker", "codex"))), key=name)
+                row = row or {}
+                table.add_row(*map(Content, (name, row.get("model", "default"), row.get("effort", "default"),
+                                             row.get("worker", "codex"))), key=name)
         elif self.section == "Routing":
             table.add_columns("Tags", "Profile")
             for i, row in enumerate(self.doc.get(("routing", "rules"), [])):
@@ -548,8 +551,9 @@ class SettingsView(Vertical):
         if self.section == "Profiles":
             base = ("profiles",)
             key = row
-            specs = [Field("name"), Field("model"), Field("effort", "medium", choices=EFFORTS),
-                     choice("worker", "codex", tuple(self.worker_paths()))]
+            workers = tuple(self.worker_paths())
+            specs = [Field("name"), Field("model"), Field("effort", choices=EFFORTS),
+                     choice("worker", "codex" if "codex" in workers else workers[0], workers)]
         elif self.section == "Tests":
             base = ("projects", self.scope, "tests")
             key = len(doc.get(base) or []) if add else int(row)
@@ -594,8 +598,13 @@ class SettingsView(Vertical):
                     doc.get(base).append({})
             for f in specs:
                 if f.key in edited and (add or edited[f.key] != values[f.key]):
-                    default = f.default if f.key not in ("effort", "use") else None
-                    doc.set(f.path(target), edited[f.key], default)
+                    path = f.path(target)
+                    if f.key in ("model", "effort") and edited[f.key] is None:
+                        if doc.get(path) is not None:
+                            doc.remove(path)
+                        continue
+                    default = f.default if f.key not in ("worker", "use") else None
+                    doc.set(path, edited[f.key], default)
             self.section_paths[base] = self.section
             self.populate_entries(table)
             self.validate_form()
