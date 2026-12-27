@@ -1,7 +1,7 @@
 """Worktree-local dependency installation and task input approval."""
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path, PureWindowsPath
@@ -139,6 +139,45 @@ def stamp_path(root: Path) -> Path:
     return root / git(["rev-parse", "--git-path", "orch-prepared.json"], root).strip()
 
 
+_INTERRUPTION_FILE = "orch-preparing.json"
+
+
+def interruption_path(root: Path) -> Path:
+    return stamp_path(root).with_name(_INTERRUPTION_FILE)
+
+
+def _changed(before: Snapshot, after: Snapshot) -> list[str]:
+    missing = object()
+    return sorted(name for name in before.files.keys() | after.files.keys()
+                  if before.files.get(name, missing) != after.files.get(name, missing))
+
+
+@dataclass
+class Interruption:
+    head: str
+    paths: list[str]
+    head_moved: bool
+
+
+def interrupted(wt: Worktree, path: Path) -> Interruption | None:
+    """Compare with the installer's original base, even after a detached HEAD moved."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        before = Snapshot(data["head"], data["files"])
+        base = data.get("base_commit", wt.base_commit)
+        if not isinstance(before.head, str) or not isinstance(before.files, dict) or not isinstance(base, str):
+            raise ValueError
+    except FileNotFoundError:
+        return None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorktreeError(f"{path}: invalid prepare snapshot") from exc
+    after = snapshot(replace(wt, base_commit=base))
+    if before == after:
+        path.unlink()
+        return None
+    return Interruption(before.head, _changed(before, after), before.head != after.head)
+
+
 def _prepared(stamp: Path, expected: str) -> bool:
     try:
         data = json.loads(stamp.read_text(encoding="utf-8-sig"))
@@ -176,6 +215,7 @@ class Result:
     changed_inputs: list[str] = field(default_factory=list)
     blocked: Decision | None = None
     error: str = ""
+    interrupted: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -198,10 +238,17 @@ def run(entries: list[PrepareSpec], wt: Worktree, log: Path, *, task: bool = Fal
         stop: Callable[[], bool] | None = None) -> Result:
     """Prepare once per digest. Task callers must also satisfy the permission gate."""
     result = Result()
-    if not entries:
-        return result
+    active: Path | None = None
     try:
         stamp = stamp_path(wt.path)
+        pending = stamp.with_name(_INTERRUPTION_FILE)
+        interruption = interrupted(wt, pending)
+        if interruption:
+            result.interrupted = interruption.paths + (["HEAD"] if interruption.head_moved else [])
+            result.error = "Interrupted preparation changed " + ", ".join(result.interrupted)
+            return result
+        if not entries:
+            return result
         marker = stamp.with_name("orch-prepare-failed.json")
         if marker.exists():
             remaining = _remaining_changes(marker, snapshot(wt))
@@ -221,13 +268,17 @@ def run(entries: list[PrepareSpec], wt: Worktree, log: Path, *, task: bool = Fal
             return result
         stamp.unlink(missing_ok=True)
         before = snapshot(wt)
+        temporary = pending.with_suffix(".tmp")
+        temporary.write_text(json.dumps(dict(base_commit=wt.base_commit, **asdict(before))), encoding="utf-8")
+        temporary.replace(pending)
+        active = pending
         for index, entry in enumerate(entries, 1):
             if (abort and abort.is_set()) or (stop and stop()):
                 result.error = "prepare interrupted"
-                return result
+                break
             if digest(entries, wt.path) != expected:
                 result.error = "prepare inputs changed during installation"
-                return result
+                break
             path = log if index == 1 else log.with_name(f"{log.stem}.{index}.log")
             spec = CheckSpec("prepare", entry.cmd, entry.cwd, entry.timeout_sec)
             step = runner.run_check(spec, wt.path, path, abort=abort, on_spawn=on_spawn)
@@ -235,9 +286,7 @@ def run(entries: list[PrepareSpec], wt: Worktree, log: Path, *, task: bool = Fal
             if step.aborted and abort is not None:
                 abort.set()
             after = snapshot(wt)
-            missing = object()
-            changed = sorted(name for name in before.files.keys() | after.files.keys()
-                             if before.files.get(name, missing) != after.files.get(name, missing))
+            changed = _changed(before, after)
             if changed or before.head != after.head:
                 _remember_changes(marker, after, changed)
                 result.error = "prepare changed " + ", ".join(changed or ["HEAD"])
@@ -246,8 +295,15 @@ def run(entries: list[PrepareSpec], wt: Worktree, log: Path, *, task: bool = Fal
             elif digest(entries, wt.path) != expected:
                 result.error = "prepare inputs changed during installation"
             if result.error:
-                return result
-        stamp.write_text(json.dumps({"digest": expected}) + "\n", encoding="utf-8")
+                break
+        else:
+            stamp.write_text(json.dumps({"digest": expected}) + "\n", encoding="utf-8")
     except (OSError, WorktreeError, runner.RunnerError) as exc:
         result.error = str(exc)
+    # Deliberately outside a finally: an interrupted command has no known outcome.
+    if active is not None:
+        try:
+            active.unlink()
+        except OSError as exc:
+            result.error = str(exc)
     return result

@@ -11,7 +11,7 @@ import psutil
 import pytest
 
 from orch import autopilot, cli, integration, ops, pipeline, prepare, proc, verified
-from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
+from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, PrepareSpec, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
 from orch.locks import FileLock, LockError, test_lock_path as project_lock_path
@@ -1599,3 +1599,53 @@ def test_task_inherited_from_base(pipeline_env: PipelineEnv, registered: Integra
     plan(env, {"id": record.id}, {"id": milestone_merge.id})
     view = integration.acceptance(env.config, env.store, "demo", registered.branch)
     assert view["ready"] and [task["task"] for task in view["tasks"]] == [milestone_merge.id]
+
+
+@pytest.mark.parametrize("stray", [False, True])
+def test_interrupted_prepare_on_candidate(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                          ready: tuple[TaskRecord, Worktree], stray: bool) -> None:
+    env = pipeline_env
+    record, wt = ready
+    project = env.config.project("demo")
+    project.prepare = [PrepareSpec('{python} -c "print(1)"')]
+    target = Path(registered.worktree)
+    (wt.path / "candidate.txt").write_bytes(b"tracked only on candidate")
+    pending = prepare.interruption_path(target)
+    extra = target / "demo.txt"
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        assert pending.exists() and not git(["branch", "--show-current"], target)
+        (target / "candidate.txt").write_bytes(b"installer edit")
+        (target / "answer.txt").write_bytes(b"installer edit")
+        if stray:
+            extra.write_bytes(b"stray")
+            git(["add", "demo.txt"], target)
+            git(["commit", "-m", "demo"], target)
+            (target / "toy.txt").write_bytes(b"untracked")
+        raise Interrupted
+
+    with patch.object(integration.runner, "run_check", interrupt), patch.object(integration._Checkout, "restore"):
+        with pytest.raises(Interrupted):
+            integration.merge_task(env.config, env.store, record.id)
+    assert pending.exists()
+    project.prepare = []
+    if stray:
+        # The switch discards the installer commit. Only the untracked file remains.
+        with pytest.raises(IntegrationError, match="toy.txt") as problem:
+            integration.recover(env.config, env.store, "demo", registered.branch)
+        assert "candidate.txt" not in str(problem.value) and not extra.exists()
+        assert not integration.get(env.config, project, registered.branch).busy
+        (target / "toy.txt").write_bytes(b"still here")
+        answer = target / "answer.txt"
+        original = answer.read_bytes()
+        answer.write_bytes(b"later edit")
+        with pytest.raises(IntegrationError, match="toy.txt"):
+            integration.verify_baseline(env.config, "demo", registered.branch, env.root, abort=threading.Event())
+        assert answer.read_bytes() == b"later edit"
+        answer.write_bytes(original)
+        (target / "toy.txt").unlink()
+    integration.recover(env.config, env.store, "demo", registered.branch)
+    assert not pending.exists()
+    assert git(["branch", "--show-current"], target).strip() == registered.branch
+    assert tip(target) == registered.base_commit and not git(["status", "--porcelain"], target)
+    assert not integration.get(env.config, project, registered.branch).busy

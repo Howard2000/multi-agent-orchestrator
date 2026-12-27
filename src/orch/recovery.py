@@ -81,10 +81,9 @@ def detect_manual_merges(config: Config, store: TaskStore) -> None:
 
 
 def _driver_gone(record: TaskRecord, ignore_pid: int | None) -> bool:
-    preparing_rework = record.state == State.CHANGES_REQUESTED and any(
-        child.get("role") == "prepare" for child in record.meta.get("children", [])
-    )
-    return ((record.state in scheduler.RUNNING_STATES or preparing_rework)
+    lost_rework = (record.state == State.CHANGES_REQUESTED
+                   or (record.state == State.QUEUED and record.meta.get("resume_mode") == "rework"))
+    return ((record.state in scheduler.RUNNING_STATES or (lost_rework and bool(record.meta.get("pid"))))
             and not (record.dir / "driver.launch").exists()
             and not scheduler.driver_alive(record, ignore_pid=ignore_pid))
 
@@ -105,7 +104,13 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
         killed = []
         for child in record.meta.get("children", []):
             pid, created = child.get("pid"), child.get("created")
-            if pid and created is not None and proc.kill_tree(pid, created=created):
+            if child.get("role") == "prepare" and pid:
+                # Never compare the installation snapshot while its writer may still be alive.
+                owned = created is not None and proc.process_created(pid) == created
+                proc.stop_tree(pid, created=created)
+                if owned:
+                    killed.append(pid)
+            elif pid and created is not None and proc.kill_tree(pid, created=created):
                 killed.append(pid)
 
         record = store.load(record.id)
@@ -113,18 +118,21 @@ def reconcile(config: Config, store: TaskStore, *, ignore_pid: int | None = None
             continue
         record.events.append("error", reason="driver_died", pid=record.meta.get("pid"),
                              state=record.state.value, killed=killed)
-        if record.state == State.CHANGES_REQUESTED:
-            # Leave the review request runnable. A verification-only reopen
-            # would skip the worker turn that has yet to address the comments.
-            record.update(pid=None, pid_created=None, children=[], foreground_command=None)
-            changed.append(record.id)
-            continue
-        record.transition(State.FAILED, reason="driver_died")
-        record.update(pid=None, pid_created=None, children=[], foreground_command=None)
         attempts = record.meta.get("driver_recoveries", 0)
         worktree = record.meta.get("worktree")
-        if attempts < config.limits.auto_recover_driver and worktree and Path(worktree).is_dir():
-            record.update(driver_recoveries=attempts + 1)
-            reopen_task(record, reason="driver_died", by="auto")
+        retry = attempts < config.limits.auto_recover_driver and worktree and Path(worktree).is_dir()
+        updates: dict[str, object] = dict(pid=None, pid_created=None, children=[], foreground_command=None)
+        if record.state == State.CHANGES_REQUESTED:
+            updates["review_pending"] = True
+        if retry:
+            updates["driver_recoveries"] = attempts + 1
+        if retry and record.state == State.CHANGES_REQUESTED:
+            record.update(**updates)
+            record.events.append("recovery", round=record.round, action="retry_rework",
+                                 reason="driver_died", attempt=attempts + 1)
+        else:
+            record.transition(State.FAILED, reason="driver_died", meta_updates=updates)
+            if retry:
+                reopen_task(record, reason="driver_died", by="auto")
         changed.append(record.id)
     return changed

@@ -9,6 +9,8 @@
   默认情况下，独立任务合入其记录的基准分支（包括自定义分支）后，orch 会删除任务分支。人工或 Autopilot 合入已登记集成分支的任务会保留分支，直到里程碑验收。验收时，如无未完成的任务依赖该集成分支，orch 也会删除它。设置 `delete_branch_after_merge: false` 可保留所有分支。
 
 **Task limits and reviews**
+- Review requests survive interruptions and use the configured driver recovery limit. Reopening a task delivers outstanding comments until a worker turn succeeds.
+- If an interrupted dependency installation changed a task checkout, inspect the reported paths before reopening. Reopening accepts the current files. Integration resumes after you remove any reported files left by the installer.
 - Resumed Codex rounds now count only the tokens used since the previous round. Reported token counts are lower, so the same configured token budget allows more work. `orch stats` also corrects historical counts without changing saved task totals.
 - Default limits are now 50 changed files and 120 minutes per worker turn. Per-task token and time limits default to `null` (unlimited). Waiting for a project test lock no longer consumes task time.
 - Review packs flag files outside `files_hint` and changes to line endings. Workers receive review comments in full. Only headless reviewers are subject to the review round limit.

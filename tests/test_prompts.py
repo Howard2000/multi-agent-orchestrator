@@ -125,3 +125,9 @@ def test_prepare_rules() -> None:
     assert "Do not run package installs" in rule and "demo.lock, src/demo.txt" in rule
     assert "stops the task until a person" in rule
     assert prompt.replace(rule + "\n", "") == original
+
+
+def test_review_without_session() -> None:
+    spec = TaskSpec("T1", "demo", "Task", [], None, [], [], "Demo body", None)
+    initial = initial_prompt(spec, Project("demo", Path("repo"), "main", Path("wt")), None)
+    assert review_prompt("Fix demo", initial=initial) == initial + "\n\n" + review_prompt("Fix demo")

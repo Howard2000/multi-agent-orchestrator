@@ -97,8 +97,9 @@ def _validation_rule(mode: str, commands: list[tuple[str, str, str]] | None) -> 
 
 def review_prompt(comments: str, mode: str = "orchestrator",
                   commands: list[tuple[str, str, str]] | None = None,
-                  exclusive: bool = False) -> str:
-    return ("The reviewer requested changes:\n" + comments + "\n\n"
+                  exclusive: bool = False, *, initial: str | None = None) -> str:
+    prefix = initial + "\n\n" if initial else ""
+    return (prefix + "The reviewer requested changes:\n" + comments + "\n\n"
             "Address every point, keep the original rules, and report the files changed and why.\n"
             f"{_PROCESS_RULE}\n"
             + _validation_rule(mode, commands) + _exclusive_rule(mode, exclusive))

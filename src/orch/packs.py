@@ -162,8 +162,12 @@ def _evidence(project: Project, record: TaskRecord, events: list[dict], patches:
             lines.append(f"- Process-kill warning ({warning}): {event['cmd']}")
         else:
             result = "; ".join(event["violations"]) or "no violations"
-            lines.append(f"- Audit: {result}, ignored {len(event.get('ignored', []))} validation outputs")
+            label = "Audit before rework" if event.get("before_rework") else "Audit"
+            lines.append(f"- {label}: {result}, ignored {len(event.get('ignored', []))} validation outputs")
     for event in events:
+        if event["type"] == "error" and event.get("reason") == "prepare_interrupted":
+            affected = ", ".join(event["paths"])
+            lines.append(f"- Interrupted preparation (prepare_interrupted) in round {event['round']} changed {affected}.")
         if event["type"] == "human" and event.get("action") == "accept_dependencies":
             names = ", ".join(event["inputs"])
             lines.append(f"- Changed dependency inputs {names} accepted by {event['by']} in round {event['round']}.")
@@ -325,7 +329,7 @@ def _render(config: Config, record: TaskRecord, wt: Worktree, events: list[dict]
 def review_pack(config: Config, record: TaskRecord, wt: Worktree, *, include_author: bool = False) -> Pack:
     """Prepare and record the exact review text, reusing an unchanged latest delivery."""
     try:
-        events = record.events.read({"check", "audit", "state", "pack", "human"})
+        events = record.events.read({"check", "audit", "state", "pack", "human", "error"})
         text, sections, omitted = _render(config, record, wt, events, include_author)
         author_included = "author" in sections
         path = _save(record, text, sections, omitted, author_included, events)

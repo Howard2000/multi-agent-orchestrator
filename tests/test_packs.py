@@ -262,3 +262,13 @@ def test_dependency_evidence(review: Review) -> None:
     text = review_pack(config, record, wt).text
     evidence = text.split("## Evidence")[1].split("## Diff")[0]
     assert "demo.lock accepted by demo" in evidence
+
+
+def test_interrupted_prepare_evidence(review: Review) -> None:
+    config, record, wt = review
+    record.update(round=3)
+    record.events.append("error", round=1, reason="prepare_interrupted",
+                         paths=["demo.txt", "answer.txt", "HEAD"], message="Interrupted preparation")
+    evidence = review_pack(config, record, wt).text.split("## Evidence")[1].split("## Diff")[0]
+    assert "prepare_interrupted" in evidence and "round 1" in evidence
+    assert "demo.txt, answer.txt, HEAD" in evidence
