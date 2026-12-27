@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import ops, pipeline, prepare, proc, runner, verified
+from orch import open_issues, ops, pipeline, prepare, proc, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -1037,13 +1037,19 @@ def acceptance(config: Config, store: TaskStore, project: str, branch: str) -> d
                           notes_path=str(notes) if notes.is_file() else None,
                           tokens_billable=record.meta.get("tokens_billable", 0)))
     incomplete = [item["id"] for item in items if item["id"] not in finished]
-    warning = (None if _checked(settings, entry, tip) else
-               f"Warning: the current tip of {branch} has not been verified here with the current checks.")
+    warnings: list[str] = []
+    if not _checked(settings, entry, tip):
+        warnings.append(f"Warning: the current tip of {branch} has not been verified here with the current checks.")
+    issue_warnings: list[str] = []
+    issues = open_issues.for_milestone(records, plan, entry.milestone, warnings=issue_warnings)
+    if issue_warnings:
+        warnings.append("Warning: the open issue list may be incomplete.")
+        warnings.extend(issue_warnings)
     return dict(project=project, milestone=entry.milestone, branch=branch, base_branch=base,
                 state=entry.state, accepted=entry.accepted, run=run, commits=commits[:200],
                 truncated=len(commits) > 200, diffstat=diffstat, files_changed=files, tasks=tasks,
                 plan_items=items, ready=not blocking and not incomplete, blocking=blocking, incomplete=incomplete,
-                warning=warning)
+                warning="\n".join(warnings) or None, **open_issues.preview(issues))
 
 
 def _delete_accepted_branch(config: Config, project: Project, branch: str, commit: str,

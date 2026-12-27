@@ -772,7 +772,8 @@ def test_restarted_worker_keeps_submission_issues(pipeline_env: PipelineEnv,
     record = pipeline.start_task(env.config, task, env.store)
     pack, = record.events.read({"pack"})
     assert pack["role"] == "worker"
-    assert pack["carried"] == [{"from": "A", "for": "C", "text": "Check parser."}]
+    assert pack["carried"] == [{"from": "A", "for": "C", "text": "Check parser.",
+                                "id": "A#1", "hash": "476629003b1ff3fc"}]
     assert record.events.read({"state", "pack"})[1] == pack
     monkeypatch.setenv("FAKE_CODEX_MODE", "fail")
     record = pipeline.drive_task(env.config, record)

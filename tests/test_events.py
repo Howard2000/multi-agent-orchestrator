@@ -25,6 +25,12 @@ def test_roundtrip(tmp_path: Path) -> None:
     assert log.tail(-1) == []
 
 
+def test_issue_close_event(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl", "A")
+    event = log.append("issue", id="A#2", hash="abc", action="close", by="demo", reason="Fixed")
+    assert event["task"] == "A" and log.read({"issue"}) == [event]
+
+
 def test_timestamp() -> None:
     timestamp = now_iso()
     parsed = datetime.fromisoformat(timestamp)

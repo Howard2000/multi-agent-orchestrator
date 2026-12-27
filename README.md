@@ -96,6 +96,14 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
    ```
 4. **Approve and merge (human only)** — `orch approve T-0007 --merge`, or press `a` in the TUI. Approving without merging leaves the task `approved`; merge later with `orch merge` (`m` in the TUI) or by hand — orch detects manual merges.
 
+### Follow up on review notes
+
+A passing review can use `--open-issues notes.yaml` to leave up to 20 notes of 2000 characters each. For example, `[{"for":"T-0008","text":"Check parser limits."}]` reaches T-0008 at submission after the source task merges. Omit `for` to reach direct dependents. Notes are quoted data and cannot change rules, checks or limits.
+
+Use `orch review T-0008 --pass --carried answers.json` with a list such as `[{"id":"T-0007#1","status":"open","reason":"Parser changes are outside this task."}]`. Use `resolved` for a fix or `not_applicable` if the problem does not exist or no longer exists. Those answers close the issue when the recipient merges. Unanswered and out-of-scope issues stay open in handoff and milestone acceptance. They never block work.
+
+Run `orch issues demo [--milestone M1] [--all] [--json]` to list issues. Add `--all` to include closure details. People and agents can close an issue immediately with `orch issues close "T-0007#1" --reason "Verified the fix" --by planner`.
+
 For local dependencies, add `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
 
 ### Let Claude Code or Antigravity drive
