@@ -5,15 +5,17 @@ import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psutil
 import pytest
 
 from orch import cli, scheduler
 from orch.config import Config, Limits, Profile, Project, Routing, ServerConfig
+from orch.events import EventLog
 from orch.quota import block_worker, clear_worker
 from orch.states import State
-from orch.store import TaskRecord, TaskStore
+from orch.store import StoreError, TaskRecord, TaskStore
 from orch.taskspec import parse_task_text
 
 
@@ -83,6 +85,50 @@ def test_limit_and_freed_slot(config: Config, store: TaskStore, drivers: FakeDri
     assert scheduler.schedule(config, store, drivers.launch) == ["C"]
 
 
+@pytest.mark.parametrize("error", [StoreError("locked"), OSError("unavailable"), psutil.Error("process error")])
+def test_skip_incomplete_recovery_for_one_pass(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                               monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+                                               error: Exception) -> None:
+    task = queued(store, "rework")
+    task.update(state=State.CHANGES_REQUESTED.value, pid=123, worktree=str(config.path.parent))
+    passed = queued(store, "passed")
+    passed.update(state=State.REVIEW_PASSED.value)
+    passed.events.append("review", verdict="pass")
+    queued(store, "ready")
+    update = TaskRecord.update
+
+    def fail_rework(record: TaskRecord, **fields: object) -> None:
+        if record.id == task.id:
+            raise error
+        update(record, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskRecord, "update", fail_rework)
+        assert scheduler.schedule(config, store, drivers.launch) == ["ready"]
+    assert drivers.launched == ["ready"]
+    assert any(entry.levelname == "WARNING" and task.id in entry.getMessage() for entry in caplog.records)
+    assert store.load(task.id).state == State.CHANGES_REQUESTED
+    assert store.load(passed.id).state == State.AWAITING_HUMAN
+    assert scheduler.schedule(config, store, drivers.launch) == [task.id]
+    assert store.load(task.id).meta["driver_recoveries"] == 1
+
+
+def test_repeated_driver_probe_error(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    task = queued(store, "rework")
+    task.update(state=State.CHANGES_REQUESTED.value, pid=123)
+    queued(store, "ready")
+    queued(store, "waiting")
+
+    def probe(record: TaskRecord, *, ignore_pid: int | None = None) -> bool:
+        if record.id == task.id:
+            raise psutil.Error("process unavailable")
+        return drivers.alive(record, ignore_pid=ignore_pid)
+
+    monkeypatch.setattr(scheduler, "driver_alive", probe)
+    assert scheduler.schedule(config, store, drivers.launch) == ["ready"]
+
+
 def test_quota_blocks_only_its_worker(config: Config, store: TaskStore, drivers: FakeDrivers) -> None:
     config.profiles["other"] = Profile("other", "fake", "low", worker="other")
     blocked = queued(store, "A")
@@ -112,6 +158,25 @@ def test_waiting_fifo_latest_entry_and_fallback(store: TaskStore) -> None:
     d.meta["updated"] = "2026-01-01T00:00:04+00:00"
     d._save()
     assert [r.id for r in scheduler.runnable(store)] == ["B", "C", "D", "A"]
+
+
+def test_unreadable_events_skip_only_one_pass(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                              monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    blocked = queued(store, "blocked")
+    queued(store, "ready")
+    read = EventLog.read
+
+    def locked_read(log: EventLog, types: set[str] | None = None) -> list[dict]:
+        if log.task_id == blocked.id:
+            raise PermissionError("events locked")
+        return read(log, types)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EventLog, "read", locked_read)
+        assert scheduler.schedule(config, store, drivers.launch) == ["ready"]
+    assert drivers.launched == ["ready"]
+    assert any(entry.levelname == "WARNING" and blocked.id in entry.getMessage() for entry in caplog.records)
+    assert scheduler.schedule(config, store, drivers.launch) == [blocked.id]
 
 
 def test_dependencies_and_unreadable_spec(store: TaskStore) -> None:
@@ -192,6 +257,26 @@ def test_launch_failure_keeps_slot_available(config: Config, store: TaskStore,
     assert scheduler.schedule(config, store, launch) == ["B", "C"]
     assert store.load("A").events.read({"error"})[-1]["message"] == "launch failed"
     assert store.load("A").state == State.QUEUED
+
+
+def test_launch_error_with_unwritable_events(config: Config, store: TaskStore, drivers: FakeDrivers,
+                                             monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    config.limits.max_parallel_workers = 1
+    first = queued(store, "first")
+    queued(store, "ready")
+    append = Mock(side_effect=OSError("events locked"))
+
+    def launch(record: TaskRecord) -> int:
+        if record.id == first.id:
+            monkeypatch.setattr(record.events, "append", append)
+            raise RuntimeError("driver unavailable")
+        return drivers.launch(record)
+
+    assert scheduler.schedule(config, store, launch) == ["ready"]
+    append.assert_called_once_with("error", message="driver unavailable")
+    assert any(entry.levelname == "WARNING" and first.id in entry.getMessage()
+               and "driver unavailable" in entry.getMessage() and "events locked" in entry.getMessage()
+               for entry in caplog.records)
 
 
 def test_lock_contention(tmp_path: Path) -> None:

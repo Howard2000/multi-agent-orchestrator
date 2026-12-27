@@ -1,7 +1,7 @@
 """Bounded background-driver scheduling without a resident daemon."""
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from datetime import datetime
 import logging
 import os  # noqa: F401
@@ -47,31 +47,45 @@ def driver_alive(record: TaskRecord, *, ignore_pid: int | None = None) -> bool:
         return False
 
 
+def _driver_busy(record: TaskRecord, ignore_pid: int | None) -> bool:
+    try:
+        return driver_alive(record, ignore_pid=ignore_pid)
+    except (OSError, psutil.Error) as exc:
+        # A failed probe can recur after reconciliation. Keep the driver's slot until we know it exited.
+        logging.getLogger(__name__).warning("%s: cannot check driver: %s", record.id, exc)
+        return True
+
+
 def active_drivers(store: TaskStore, *, ignore_pid: int | None = None) -> list[TaskRecord]:
-    return [record for record in store.list() if driver_alive(record, ignore_pid=ignore_pid)]
+    return [record for record in store.list() if _driver_busy(record, ignore_pid)]
 
 
-def runnable(store: TaskStore, *, ignore_pid: int | None = None) -> list[TaskRecord]:
+def runnable(store: TaskStore, *, ignore_pid: int | None = None,
+             exclude: Set[str] = frozenset()) -> list[TaskRecord]:
     records = store.list()
     states = {record.id: record.state for record in records}
-    waiting: list[TaskRecord] = []
+    waiting: list[tuple[datetime, TaskRecord]] = []
     for record in records:
-        if record.state not in WAITING_STATES or driver_alive(record, ignore_pid=ignore_pid):
+        if record.id in exclude or record.state not in WAITING_STATES or _driver_busy(record, ignore_pid):
             continue
         try:
             # `submit --ignore-deps` records the override; honour it here too.
             dependencies = [] if record.meta.get("ignore_deps") else record.spec().depends_on
         except (TaskSpecError, OSError, UnicodeError):
             continue
-        if all(states.get(task_id) == State.MERGED for task_id in dependencies):
-            waiting.append(record)
-
-    def entered(record: TaskRecord) -> tuple[datetime, str]:
-        timestamp = next((event["ts"] for event in reversed(record.events.read({"state"}))
+        if any(states.get(task_id) != State.MERGED for task_id in dependencies):
+            continue
+        try:
+            events = record.events.read({"state"})
+        except OSError as exc:
+            logging.getLogger(__name__).warning("%s: cannot read state events: %s", record.id, exc)
+            continue
+        timestamp = next((event["ts"] for event in reversed(events)
                           if event.get("to") == record.state.value), record.meta["updated"])
-        return datetime.fromisoformat(timestamp), record.id
+        waiting.append((datetime.fromisoformat(timestamp), record))
 
-    return sorted(waiting, key=entered)
+    waiting.sort(key=lambda item: (item[0], item[1].id))
+    return [record for _, record in waiting]
 
 
 def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], int], *,
@@ -83,14 +97,15 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
         if not lock.acquired:
             logging.getLogger(__name__).warning("Scheduling timed out waiting for %s", lock.path)
             return launched
-        reconcile(config, store, ignore_pid=ignore_pid)
+        failed: set[str] = set()
+        reconcile(config, store, ignore_pid=ignore_pid, failed=failed)
         detect_manual_merges(config, store)
         active = active_drivers(store, ignore_pid=ignore_pid)
         live = Counter(record.meta["project"] for record in active)
         free = config.limits.max_parallel_workers - len(active)
         if free <= 0:
             return launched
-        for record in runnable(store, ignore_pid=ignore_pid):
+        for record in runnable(store, ignore_pid=ignore_pid, exclude=failed):
             if len(launched) >= free:
                 break
             profile_name = record.meta.get("profile")
@@ -105,7 +120,12 @@ def schedule(config: Config, store: TaskStore, launch: Callable[[TaskRecord], in
             try:
                 launch(record)
             except Exception as exc:
-                record.events.append("error", message=str(exc))
+                try:
+                    record.events.append("error", message=str(exc))
+                except OSError as log_error:
+                    logging.getLogger(__name__).warning(
+                        "%s: launch failed (%s), cannot write error event: %s", record.id, exc, log_error,
+                    )
                 continue
             launched.append(record.id)
             live[project_name] += 1
