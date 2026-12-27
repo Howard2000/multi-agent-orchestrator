@@ -157,6 +157,8 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► che
 
 **驱动死亡与恢复（R-01）**：meta 记录驱动 `pid` + `pid_created`（防 PID 复用）、Worker 一产生 session 即落盘、驱动启动的子进程记入 `children`。`reconcile` 在每次调度前运行（驱动退出、submit、`orch serve` 定时、`orch wait`）：运行态但驱动已死 → 按身份校验杀掉残留子进程 → `failed (driver_died)`；每周期最多自动 reopen `limits.auto_recover_driver` 次（默认 1，走原地复核，记 `recovery` 事件），再死则停在 `failed` 等人处理。
 
+**中断后的返工与安装（O-048）**：打回意见一直标为“待处理”（meta `review_pending`），直到有一轮 Worker 收到意见并成功结束；在此之前任务失败、换 Worker 或重开，都继续返工而不是只做复核。返工中驱动死亡同样计入 `auto_recover_driver`。安装依赖前先保存工作树快照，安装被强行中断且留下改动时，任务以 `prepare_interrupted` 失败并列出文件，人或 Agent 重开表示接受当前文件；集成工作树则停下，直到遗留文件被清理。停止进程只看最终状态（O-054）：进程已自行结束就算停止，最多等 5 秒，仍在运行才算失败。
+
 **不使用付费额度（O-049）**：账号有 credits 时，Codex 在窗口用满后不报错，直接改扣 credits。因此每轮开始前和运行中每两分钟，orch 用 `codex app-server` 查询一次用量（不花 token）；窗口用满就按下面 O-001 的方式暂停，刷新后继续同一会话。`workers.<name>.use_credits: true` 才允许使用 credits，`quota_limits.short/long` 可提前暂停。查不到用量时照常运行，由 `orch doctor` 和 autopilot 启动时提醒。运行中的那一轮最多约两分钟后停下，期间仍可能扣少量 credits；别的程序使用同一账号，orch 管不到。
 
 **额度窗口暂停与续跑（O-001）**：Worker 的错误事件命中额度规则（内置：`usage limit`、`insufficient_quota`、`rate limit`、`too many requests`、`429`、`额度/配额/限额/限流/余额不足` 等；`workers.<name>.quota_patterns` 追加，`quota_builtin_patterns: false` 关闭内置）时，该轮算作额度轮而非失败/不可用：从报错中尽量解析刷新时间（`try again at 3:05 PM`、`in 2h 30m`、`Retry-After`、ISO/epoch、`3小时后` 等），解析不到则等 `limits.quota_default_wait_min`。编排器写 `<data_dir>/workers/<worker>.quota.json` 屏蔽该 worker（调度器不再给它派新任务），驱动原地等待（状态保持 `coding`/`fixing`，记 `quota` wait/resume 事件，等待不计入 `task_timeout_min`），刷新后 resume 同一会话继续；累计等待超过 `quota_max_wait_h` 才 `failed (worker_quota)`。`orch quota` 查看、`--clear <worker>` 手动解除。
@@ -317,7 +319,7 @@ acceptance:
 {"ts":"...","task":"T-0007","type":"review","by":"claude","verdict":"changes_requested","comments":3}
 ```
 
-事件类型：`state`, `agent_turn`（每轮 Worker 汇总）, `agent_event`（Worker 输出的细粒度事件，可采样）, `check`（每个检查结束时一条）, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `quota`（额度窗口等待 `phase: wait|resume`，§2）, `planner`（规划者或审查者的一次调用）, `pack`（交给审查者或 Worker 的资料，§14）。
+事件类型：`state`, `agent_turn`（每轮 Worker 汇总）, `agent_event`（Worker 输出的细粒度事件，可采样）, `check`（每个检查结束时一条）, `audit`, `review`, `human`, `error`, `handoff`（生成交接记录，§12）, `lock`（项目测试锁，§7）, `recovery`（自动恢复，§2）, `issue`（人工关闭遗留问题，§14）, `quota`（额度窗口等待 `phase: wait|resume`，§2）, `planner`（规划者或审查者的一次调用）, `pack`（交给审查者或 Worker 的资料，§14）。
 
 **旧日志兼容（O-022/O-026）**：旧名称 `codex`、`codex_event`、`build`、`test` 不再写入；读取时统一映射为 `agent_turn`、`agent_event`、`check`、`check`（`build` 的 `errors` 映射为 `issues`），不改写文件。API 的 `?types=` 过滤仍接受旧名称，返回新名称。失败原因 `codex_failed`/`codex_timeout` 改为 `worker_failed`/`worker_timeout`，旧日志中的原值保留。
 
@@ -380,7 +382,9 @@ orch report T-0007                   # 汇总：diff 统计、编译/测试结�
 orch diff T-0007
 orch pack T-0007 --for review          # 审查资料包：任务、规则、检查结果、diff（§14）
 orch review T-0007 --request-changes comments.md   # 打回，编排器 resume Codex
-orch review T-0007 --pass [--notes notes.md] [--open-issues issues.yaml]   # 遗留问题会送达后续任务（§14）
+orch review T-0007 --pass [--notes notes.md] [--open-issues issues.yaml] [--carried answers.json]   # 留下问题 / 回答收到的问题（§14）
+orch issues <project> [--milestone M] [--all] [--json]   # 查看遗留问题
+orch issues close T-0007#2 --reason "..." [--by NAME]   # 关闭一条，Agent 也可以执行
 orch approve T-0007                  # 仅人用；Claude 不调用
 orch abort T-0007
 orch progress cpp-app                 # 项目进度：计划 × 实际状态，下一个可开工任务（§12）
@@ -428,7 +432,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收，MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）于 2026-12-26 完成并验收。MS-fixes2（O-051，MS-fixes 整体审查发现的五个小缺口）于 2026-12-26 完成并验收。**0.3.0 的范围（2026-12-27 定）**：依次是 MS-recovery（O-054 已结束的检查进程不再让合并误报失败，O-048 返工和安装中断后的恢复，O-046 遗留问题的跟踪）、MS-onboard（§17）、MS-cross（§16，说明和里程碑两处交叉验证），再用一个用完即弃的其他语言小项目从安装到验收演练一遍，然后发布。真实项目试跑移到 0.3.0 之后。这条线之外的功能（MCP、§15 的第二、三批、多个里程碑同时运行）等试跑后再定。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收，MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）于 2026-12-26 完成并验收。MS-fixes2（O-051，MS-fixes 整体审查发现的五个小缺口）于 2026-12-26 完成并验收。MS-recovery（O-054 已结束的检查进程不再让合并误报失败，O-048 返工和安装中断后的恢复，O-046 遗留问题的跟踪）于 2026-12-27 完成并验收；整体审查发现的一个缺口（一个任务无法恢复时会挡住所有任务）写成 O-057，排在 MS-onboard 最前。**0.3.0 的范围（2026-12-27 定）**：MS-recovery 之后依次是 MS-onboard（§17）、MS-cross（§16，说明和里程碑两处交叉验证），再用一个用完即弃的其他语言小项目从安装到验收演练一遍，然后发布。真实项目试跑移到 0.3.0 之后。这条线之外的功能（MCP、§15 的第二、三批、多个里程碑同时运行）等试跑后再定。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -516,7 +520,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 **边界**：Agent 会话内的上下文（压缩、挑文件、缓存）由 Agent 自己管；orch 只管**交接**——每个交接点给下一个角色什么、当时给了什么。内容由程序从任务记录挑选，不调用模型摘要，不建向量库或长期记忆。
 
 - **审查资料包**（O-028）：任务说明、standing rules、本轮检查与审计结果、上次意见、diff，与厂商无关，相同输入得到相同输出。作者的自我总结默认不包含（减少先入为主，不是保密措施）。diff 放不下时按文件取舍并列出省略的文件，不从中间截断。存档并记 `pack` 事件；`orch pack <id> --for review` 供人或外部 Agent 使用。
-- **遗留问题**（O-029）：通过审查时可留下 `open_issues`，指明任务编号的一定送达该任务，未指明的送达直接依赖者；任务提交时确定一次。内容来自其他 Agent，只作参考，不能放宽任何规则。
+- **遗留问题**（O-029、O-046）：通过审查时可留下 `open_issues`，指明任务编号的一定送达该任务，未指明的送达直接依赖者；任务提交时确定一次。内容来自其他 Agent，只作参考，不能放宽任何规则。每条有编号 `<任务>#<序号>`，没有人关闭就一直显示在交接和里程碑验收中，但不阻碍任何流程。关闭方式有两种：收到它的任务在通过审查时回答 `resolved` 或 `not_applicable` 且已合入，或执行 `orch issues close`。“不在本任务范围内”应回答 `open`。状态由事件计算得出，不另外保存；编号同时绑定正文的哈希，旧回答关不掉改写后的问题。
 - **可插拔审查者**（O-030）：`roles.reviewer.profile` 指向任意能只读运行的 Worker 档案，不配置则仍用 `claude -p`。审查前后比较 worktree 快照，有变化则作废结论并转为 `failed`，由 `reopen` 重新审计和检查。目前 Codex 和 Claude Code 可以担任，Antigravity 的只读模式实测通过前不允许。检验标准已达到：实现它没有修改状态机、任务管线和集成分支模块。
 
 ---
@@ -547,7 +551,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 - 现状：代码由 Codex 写、Claude 审，已经换了一家；任务说明和整个里程碑还没有第二家来看。
 - 方向：先补这两处，不给每个任务都加审查者。按标签给高风险任务加第二意见这次不做。
 - 已有的试验没有证明两个审查者一起看**单个任务**比一个更好。
-- 对**整个里程碑**的首次试验（MS-real，2026-12-25）结果明显：Claude 与 Codex 各找出 8 个问题，只有 2 个重合，合计 14 个，都属实。修复见 O-044…O-048，其中 O-046、O-048 放在 MS-recovery。
+- 对**整个里程碑**的首次试验（MS-real，2026-12-25）结果明显：Claude 与 Codex 各找出 8 个问题，只有 2 个重合，合计 14 个，都属实。修复见 O-044…O-048，其中 O-046、O-048 在 MS-recovery 中完成。
 - 第二次（MS-fixes，2026-12-26）：Claude 4 个、Codex 7 个，没有重合，都属实，但没有一个妨碍验收。值得现在修的写成 O-051。
 - 对**任务说明**的首次试验（O-044…O-046 的初稿）同样有效：Codex 指出的漏洞使合并方案从“先合并、失败再撤销”改为“先检查、最后才移动分支”。
 

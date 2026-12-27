@@ -91,6 +91,8 @@ tasks:
   - { id: O-050, milestone: MS-fixes, title: "Run the test suite in parallel", start: 2026-12-25, days: 1 }
   # Found by reviewing MS-fixes as a whole, by Claude and Codex independently, and by one real stop (2026-12-26).
   - { id: O-051, milestone: MS-fixes2, title: "Five small gaps found by reviewing MS-fixes as a whole", start: 2026-12-26, days: 1 }
+  # Found on 2026-12-27 by reviewing MS-recovery as a whole. The start date puts it first.
+  - { id: O-057, milestone: MS-onboard, title: "One task that cannot recover does not stop the others", depends_on: [O-048], start: 2026-12-27, days: 1 }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
   - { id: O-056, milestone: MS-onboard, title: "Find programs like a shell does" }
   - { id: O-038, milestone: MS-onboard, title: "Short commands: find the configuration and the current project without being told", depends_on: [O-056] }
