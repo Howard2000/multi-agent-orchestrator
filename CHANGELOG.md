@@ -16,6 +16,7 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- A merge now succeeds when its check process exits during cleanup. If any process in the tree is still running after five seconds, Autopilot reports its PID and keeps the integration checkout blocked.
 - Merges respect `orch approve --keep-worktree` and warn when they keep a worktree with changes made after approval.
 - Before installing dependencies, Autopilot checks approved commits against the current `prepare` inputs and sets aside tasks with unapproved changes.
 - Autopilot retries temporary DNS and host reachability failures reported by Claude.

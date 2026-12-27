@@ -7,9 +7,10 @@ import threading
 from typing import Any
 from unittest.mock import Mock, patch
 
+import psutil
 import pytest
 
-from orch import autopilot, cli, integration, ops, pipeline, prepare, verified
+from orch import autopilot, cli, integration, ops, pipeline, prepare, proc, verified
 from orch.config import BuildSpec, CheckSpec, MERGE_METHODS, TestSpec as CommandTest
 from orch.events import EventLog
 from orch.integration import IntegrationBranch, IntegrationError
@@ -218,6 +219,37 @@ def test_merge_task(pipeline_env: PipelineEnv, registered: IntegrationBranch,
     assert accepted["deleted_branches"] == [wt.branch, registered.branch] and not accepted["warnings"]
     assert not git(["branch", "--list", wt.branch, registered.branch], wt.repo)
     assert env.store.load(record.id).meta["branch_deleted"]
+
+
+def test_merge_check_exits_during_cleanup(pipeline_env: PipelineEnv, registered: IntegrationBranch,
+                                         ready: tuple[TaskRecord, Worktree]) -> None:
+    env = pipeline_env
+    record, _ = ready
+    env.config.project("demo").checks = [CheckSpec("unit", env.command)]
+    run = integration.runner.run_check
+    check = Mock(pid=123456789)
+    check.create_time.return_value = 42
+    # The spawn callback records the PID, then it disappears between cleanup's two lookups.
+    lookups = Mock(side_effect=[check, check, psutil.NoSuchProcess(check.pid)])
+
+    def lookup(pid: int) -> psutil.Process:
+        return lookups() if pid == check.pid else psutil.Process(pid)
+
+    def run_check(spec: CheckSpec, cwd: Path, log: Path, **kwargs: Any) -> CheckResult:
+        spawned = kwargs["on_spawn"]
+        kwargs["on_spawn"] = lambda pid: spawned(check.pid)
+        return run(spec, cwd, log, **kwargs)
+
+    with patch.object(proc, "psutil", wraps=psutil) as ps, patch.object(integration.runner, "run_check", run_check):
+        ps.Process.side_effect = lookup
+        ps.NoSuchProcess = psutil.NoSuchProcess
+        ps.AccessDenied = psutil.AccessDenied
+        ps.Error = psutil.Error
+        result = integration.merge_task(env.config, env.store, record.id)
+    assert lookups.call_count == 3
+    assert result.ok and result.verified
+    entry = integration.get(env.config, "demo", registered.branch)
+    assert entry and entry.busy is None
 
 
 @pytest.mark.parametrize("detected", [False, True])
@@ -1366,28 +1398,32 @@ def test_restore_conflict(pipeline_env: PipelineEnv, registered: IntegrationBran
     assert tip(wt.path) == env.store.load(record.id).meta["commit"]
 
 
-@pytest.mark.parametrize("alive,stopped", [(False, True), (True, True), (True, False)])
-def test_recover_process(pipeline_env: PipelineEnv, registered: IntegrationBranch, alive: bool, stopped: bool) -> None:
+@pytest.mark.parametrize("survivor", [None, 123, 456])
+def test_recover_process(pipeline_env: PipelineEnv, registered: IntegrationBranch, survivor: int | None) -> None:
     env = pipeline_env
     project = env.config.project("demo")
     with integration._registry(env.config, project) as (path, branches):
         branches[registered.branch].busy = dict(children=[dict(pid=123, created=42)])
         integration._save(path, branches)
-    process = Mock()
+    process = Mock(pid=123)
+    child = Mock(pid=456)
     process.create_time.return_value = 42
-    gone = integration.psutil.NoSuchProcess(123)
-    with patch.object(integration, "psutil", wraps=integration.psutil) as ps, patch.object(
-            integration.proc, "kill_tree", return_value=stopped) as kill:
-        ps.Process.side_effect = [process, process if alive else gone]
-        ps.NoSuchProcess = type(gone)
-        ps.Error = type(gone).__base__
-        if alive:
-            with pytest.raises(IntegrationError, match="123"):
+    process.children.return_value = [child]
+    process.is_running.return_value = survivor == process.pid
+    child.is_running.return_value = survivor == child.pid
+    tree = [child, process]
+    alive = [p for p in tree if p.pid == survivor]
+    gone = [p for p in tree if p.pid != survivor]
+    with patch.object(psutil, "Process", return_value=process), patch.object(
+            psutil, "wait_procs", return_value=(gone, alive)) as wait:
+        if survivor is not None:
+            with pytest.raises(IntegrationError, match=str(survivor)):
                 integration.recover(env.config, env.store, "demo", registered.branch)
         else:
             integration.recover(env.config, env.store, "demo", registered.branch)
-        kill.assert_called_once_with(123, created=42)
-    assert bool(integration.get(env.config, project, registered.branch).busy) == alive
+        wait.assert_called_once_with(tree, timeout=5)
+    entry = integration.get(env.config, project, registered.branch)
+    assert entry and bool(entry.busy) == (survivor is not None)
 
 
 def test_ambiguous_publication(pipeline_env: PipelineEnv, registered: IntegrationBranch,

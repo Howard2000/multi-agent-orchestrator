@@ -18,7 +18,7 @@ import psutil
 
 
 class ProcError(Exception):
-    """A process could not be started or its streams could not be handled."""
+    """An error occurred while starting, stopping or streaming a process."""
 
 
 @dataclass
@@ -42,30 +42,89 @@ def process_created(pid: int) -> float | None:
         return None
 
 
-def kill_tree(pid: int, *, created: float | None = None) -> bool:
-    """Kill descendants before their parent, tolerating processes already gone."""
+def _kill_tree(pid: int, *, created: float | None, ensure_stopped: bool) -> list[psutil.Process]:
+    """Attempt each kill and retain the original process objects for the wait."""
     try:
         process = psutil.Process(pid)
         if created is not None:
             try:
-                if not math.isclose(process.create_time(), created, rel_tol=0, abs_tol=1):
-                    return False
+                tolerance = 0 if ensure_stopped else 1
+                if not math.isclose(process.create_time(), created, rel_tol=0, abs_tol=tolerance):
+                    return []
             except psutil.AccessDenied:
-                return False
+                if ensure_stopped:
+                    raise
+                return []
         descendants = process.children(recursive=True)
     except psutil.NoSuchProcess:
-        return False
-    for child in reversed(descendants):
+        return []
+    for target in [*reversed(descendants), process]:
         try:
-            child.kill()
+            target.kill()
         except psutil.NoSuchProcess:
             pass
-    try:
-        process.kill()
-    except psutil.NoSuchProcess:
-        pass
-    _, alive = psutil.wait_procs([*descendants, process], timeout=1)
+        except (psutil.Error, OSError):
+            if not ensure_stopped:
+                raise
+    return [*descendants, process]
+
+
+def kill_tree(pid: int, *, created: float | None = None) -> bool:
+    """Report a kill only if we found the matching tree and it stopped."""
+    tree = _kill_tree(pid, created=created, ensure_stopped=False)
+    if not tree:
+        return False
+    _, alive = psutil.wait_procs(tree, timeout=1)
     return not alive
+
+
+def _poll_tree(tree: list[psutil.Process], deadline: float) -> list[int]:
+    """Finish an interrupted group wait without letting one failed wait block the others."""
+    while tree:
+        alive = []
+        for target in tree:
+            try:
+                target.wait(timeout=0)  # Reap our own children on POSIX.
+            except psutil.NoSuchProcess:
+                continue
+            except (psutil.Error, OSError):
+                pass
+            if target.is_running():
+                alive.append(target)
+        tree = alive
+        remaining = deadline - time.monotonic()
+        if not tree or remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    return [target.pid for target in tree]
+
+
+def stop_tree(pid: int, *, created: float | None) -> None:
+    """Ensure a recorded process tree is gone, even if it exited on its own."""
+    try:
+        process = psutil.Process(pid)
+        if created is None:
+            if process.is_running():
+                raise ProcError(f"Cannot identify process {pid}")
+            return
+        if process.create_time() != created:
+            return
+    except psutil.NoSuchProcess:
+        return
+    tree = _kill_tree(pid, created=created, ensure_stopped=True)
+    if not tree:
+        return
+    deadline = time.monotonic() + 5
+    try:
+        _, alive = psutil.wait_procs(tree, timeout=5)
+    except (psutil.Error, OSError) as exc:
+        if isinstance(exc, psutil.NoSuchProcess):
+            tree = [target for target in tree if target.pid != exc.pid]
+        survivors = _poll_tree(tree, deadline)
+    else:
+        survivors = [target.pid for target in alive if target.is_running()]
+    if survivors:
+        raise ProcError(f"Still running after cleanup: {', '.join(map(str, sorted(survivors)))}")
 
 
 def run_streaming(
