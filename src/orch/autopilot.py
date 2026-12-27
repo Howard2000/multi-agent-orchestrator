@@ -426,8 +426,27 @@ def _preflight(config: Config, state: RunState, items: list[PlanItem], abort: th
         raise AutopilotError("Autopilot preflight failed:\n- " + "\n- ".join(problems))
 
 
-def _prepare(config: Config, project: str, milestone: str, mode: str,
-             abort: threading.Event | None = None) -> tuple[Path, RunState, str]:
+def current_budgets(config: Config) -> dict[str, int | float | None]:
+    budgets = asdict(config.autopilot)
+    budgets.pop("auto_restart")
+    return budgets
+
+
+def budget_summary(config: Config, previous: dict | None = None) -> str:
+    def display(value: int | float | None) -> str:
+        return "unlimited" if value is None else str(value)
+
+    lines = ["Budgets from the current configuration:"]
+    for key, value in current_budgets(config).items():
+        change = ""
+        if previous is not None and key in previous and previous[key] != value:
+            change = f" (was {display(previous[key])})"
+        lines.append(f"  {key}={display(value)}{change}")
+    return "\n".join(lines)
+
+
+def _plan_launch(config: Config, project: str, milestone: str, mode: str,
+                 abort: threading.Event | None) -> tuple[Path, RunState, str, list[PlanItem], dict | None]:
     _, items = _milestone_plan(config, project, milestone)
     settings = config.project(project)
     branch = integration.branch_for(settings, milestone)
@@ -463,21 +482,39 @@ def _prepare(config: Config, project: str, milestone: str, mode: str,
                 state.quota_wait_s = max(0.0, (until - datetime.now().astimezone()).total_seconds())
             state.parked.clear()
             state.failed_ids.clear()
-            state.budgets = asdict(config.autopilot)
+            state.budgets = current_budgets(config)
     else:
         now = _now()
         state = RunState(project, milestone, branch, "running", os.getpid(), None, now, now, None, None,
                          dict(tasks_submitted=0, tasks_merged=0, failures=0, planner_calls=0),
                          dict(worker_tokens=0, planner_tokens=0, planner_cost_usd=0.0),
-                         asdict(config.autopilot), base_branch=settings.base_branch)
-    state.budgets.pop("auto_restart", None)
+                         current_budgets(config), base_branch=settings.base_branch)
+    if mode == "restart":
+        state.budgets.pop("auto_restart", None)
+    old = previous["budgets"] if resume and previous else None
+    return directory, state, "resumed" if resume else "started", items, old
+
+
+def launch_preview(config: Config, project: str, milestone: str, mode: str, *,
+                   preflight: bool = False) -> str:
+    """Validate the launch without creating a run or recording budget changes."""
+    _, state, _, items, old = _plan_launch(config, project, milestone, mode, None)
+    if preflight:
+        _preflight(config, state, items)
+    return (f"{mode.capitalize()} autopilot for {project}/{milestone} on {state.branch}.\n"
+            + budget_summary(config, old))
+
+
+def _prepare(config: Config, project: str, milestone: str, mode: str,
+             abort: threading.Event | None = None) -> tuple[Path, RunState, str]:
+    directory, state, step, items, old = _plan_launch(config, project, milestone, mode, abort)
     _preflight(config, state, items, abort, mode in {"start", "resume"})
     directory.mkdir(parents=True, exist_ok=True)
-    if resume and mode != "restart" and previous and previous["budgets"] != state.budgets:
+    if old is not None and mode != "restart" and old != state.budgets:
         EventLog(directory / "events.jsonl", milestone).append(
-            "autopilot", step="budgets", old=previous["budgets"], new=state.budgets,
+            "autopilot", step="budgets", old=old, new=state.budgets,
         )
-    return directory, state, "resumed" if resume else "started"
+    return directory, state, step
 
 
 def _begin(directory: Path, state: RunState, step: str, pid: int) -> None:

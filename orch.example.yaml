@@ -1,5 +1,8 @@
 version: 1
 
+approvals:
+  allow_yes: false  # Set true only for trusted scripts that need unattended --yes.
+
 server:
   host: 127.0.0.1
   port: 8765

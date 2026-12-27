@@ -1267,7 +1267,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     run = dict(project="demo", milestone="M1", branch=entry.branch, status="stopped", current_task="T1",
                parked={"A": "audit_violation", "B": "dependency_change"},
                stop_reason="budget:worker_token_budget", usage={"worker_tokens": 1_200_000},
-               budgets={"worker_token_budget": 3_000_000}, counters={"tasks_merged": 0})
+               budgets={"worker_token_budget": 3_000_000, "max_tasks": 1}, counters={"tasks_merged": 0})
     path = directory / "state.json"
     path.write_text(json.dumps(run), encoding="utf-8")
     EventLog(directory / "events.jsonl", "M1").append("autopilot", step="stopped", reason=run["stop_reason"])
@@ -1362,6 +1362,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             save_config(4)
             table.focus()
             await pilot.press("r")
+            budgets = " ".join(str(widget.content) for widget in app.screen.query(Static))
+            assert "max_tasks=4 (was 1)" in budgets and "worker_token_budget=3000000" in budgets
             app.screen.query_one(Input).value = "M1"
             await pilot.pause()
             await pilot.click("#confirm")

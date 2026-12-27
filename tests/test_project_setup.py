@@ -146,6 +146,13 @@ def test_cli(config_path: Path, tmp_path: Path, identity: None, monkeypatch: pyt
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert cli.main(new) == 2 and "--yes" in capsys.readouterr().err
     assert not (tmp_path / "app").exists() and original == config_path.read_bytes()
+    for args in (new, [*prefix, "add", "demo", "--repo", str(tmp_path)]):
+        assert cli.main([*args, "--yes"]) == 2
+        assert "approvals.allow_yes" in capsys.readouterr().err
+        assert config_path.read_bytes() == original
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(text.replace("projects:", "approvals: {allow_yes: true}\nprojects:"), encoding="utf-8")
+    original = config_path.read_bytes()
     assert cli.main([*new, "--yes", "--test", "missing-command"]) == 2
     assert not (tmp_path / "app").exists()
     assert cli.main([*new, "--yes", "--json"]) == 0
@@ -172,6 +179,8 @@ def test_cli(config_path: Path, tmp_path: Path, identity: None, monkeypatch: pyt
 
 
 def test_lazy_dependencies(config_path: Path, tmp_path: Path, identity: None) -> None:
+    with config_path.open("a", encoding="utf-8") as output:
+        output.write("approvals: {allow_yes: true}\n")
     script = """
 import sys
 class Block:

@@ -235,20 +235,25 @@ def dependency_preview(config: Config, store: TaskStore, task_id: str) -> tuple[
     return decision, "\n".join(stats)
 
 
+def check_dependency_driver(record: TaskRecord) -> None:
+    if (pid := record.meta.get("pid")) and psutil.pid_exists(pid):
+        raise OpsError(f"{record.id}: driver pid {pid} is still finishing", 409)
+
+
 def accept_dependencies(config: Config, store: TaskStore, task_id: str, *, digest: str,
-                        launch: Launch, by: str, run_schedule: Schedule = scheduler.schedule) -> Submitted:
+                        launch: Launch, by: str, run_schedule: Schedule = scheduler.schedule,
+                        requested: bool = False) -> Submitted:
     with _changing_queue(config):
         record = _load(store, task_id)
         wt, decision = _dependency_change(config, record)
         if digest != decision.digest:
             raise OpsError(f"{task_id}: dependency change differs from the preview", 409)
-        if (pid := record.meta.get("pid")) and psutil.pid_exists(pid):
-            raise OpsError(f"{task_id}: driver pid {pid} is still finishing", 409)
+        check_dependency_driver(record)
         project = config.project(record.meta["project"])
         blobs = prepare.normalized_inputs(project.prepare, wt, digest)
         record.update(accepted_prepare=digest, accepted_prepare_blobs=blobs)
         record.events.append("human", round=record.round, action="accept_dependencies", by=by,
-                             inputs=decision.changed_inputs, digest=digest)
+                             inputs=decision.changed_inputs, digest=digest, **({"requested": True} if requested else {}))
         reopen_task(record, "dependencies accepted", by)
     return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
 
@@ -775,11 +780,12 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
 def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = False,
             mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
             message: str | None = None, by: str, permits: list[str] | None = None,
-            services: ApprovalServices = ApprovalServices()) -> Approved:
+            services: ApprovalServices = ApprovalServices(), requested: bool = False) -> Approved:
     with _changing_queue(config):
         record = _approval_record(store, task_id, mark_merged=mark_merged)
         return _approve_locked(config, record, merge=merge, mark_merged=mark_merged, commit=commit,
-                               keep_worktree=keep_worktree, message=message, by=by, permits=permits, services=services)
+                               keep_worktree=keep_worktree, message=message, by=by, permits=permits, services=services,
+                               requested=requested)
 
 
 def _approval_note(config: Config, record: TaskRecord, diffstat: str, note: Callable = write_task_note) -> None:
@@ -889,7 +895,7 @@ def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_
 def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                     mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
                     message: str | None = None, by: str, permits: list[str] | None = None,
-                    services: ApprovalServices = ApprovalServices()) -> Approved:
+                    services: ApprovalServices = ApprovalServices(), requested: bool = False) -> Approved:
     """Apply approval while the caller holds the queue lock."""
     project = config.project(record.meta["project"])
     base = record.meta.get("base_branch", project.base_branch)
@@ -953,7 +959,8 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                              merge_method=method, branch_deleted=deleted,
                              merge_dir=record.meta.get("merge_dir") if merge else None,
                              patch=str(patch), skipped=skipped,
-                             cleanup_pending=record.meta.get("cleanup_pending", False))
+                             cleanup_pending=record.meta.get("cleanup_pending", False),
+                             **({"requested": True} if requested else {}))
     _approval_note(config, record, diffstat, services.note)
     try:
         (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")
