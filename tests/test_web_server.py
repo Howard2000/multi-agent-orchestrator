@@ -232,7 +232,8 @@ def test_stream_tick_frames(tmp_path: Path, counts: list[int] | None, changes: l
         assert json.loads(payload.removeprefix("data: ")) == dict(stats, tick_count=count)
 
 
-def test_scheduler_tick_and_close(config: Config) -> None:
+def test_scheduler_tick_and_close(config: Config, tmp_path: Path) -> None:
+    config.projects["demo"] = Project("demo", tmp_path / "repo", "main", tmp_path / "wt")
     store = TaskStore(config.server.data_dir)
     record = store.create(TaskSpec("T-001", "demo", "Example", [], None, [], [], "", None), "default")
     record.transition(State.QUEUED)

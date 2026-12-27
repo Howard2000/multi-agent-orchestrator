@@ -28,6 +28,7 @@ from orch import programs
 from orch.config import (AntigravityConfig, AutopilotConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
                          PassIf, PlannerConfig, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
+from orch.home import default_data_dir
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
 KeyPath = tuple[str | int, ...]
@@ -288,12 +289,10 @@ def _temporary(path: Path, text: str) -> Iterator[Path]:
         Path(stream.name).unlink(missing_ok=True)
 
 
-class ConfigDoc:
-    """Pending YAML values and the exact bytes against which they will be reviewed."""
+class ConfigFile:
+    """Validate and atomically save changes against the exact bytes reviewed."""
 
     def __init__(self, path: Path, raw: bytes) -> None:
-        from ruamel.yaml.comments import CommentedMap
-
         self.path = path
         self.sha256 = sha256(raw).hexdigest()
         self.original = raw.decode("utf-8")
@@ -301,6 +300,69 @@ class ConfigDoc:
         self.encoding = "utf-8-sig" if self.bom else "utf-8"
         self.newline = "\r\n" if b"\r\n" in raw else "\n"
         self.source = self.original.removeprefix("\ufeff").replace("\r\n", "\n")
+
+    def validate(self, text: str) -> list[str]:
+        try:
+            with _temporary(self.path, text) as tmp:
+                try:
+                    load_config(tmp)
+                except ConfigError as exc:
+                    return [str(exc).replace(str(tmp), str(self.path))]
+        except OSError as exc:
+            return [f"{self.path}: {exc}"]
+        return []
+
+    def diff(self, text: str) -> str:
+        return "\n".join(unified_diff(self.original.splitlines(), text.splitlines(),
+                                      "a/" + self.path.name, "b/" + self.path.name, lineterm=""))
+
+    def changed_on_disk(self) -> bool:
+        try:
+            return sha256(read_bytes_with_retry(self.path)).hexdigest() != self.sha256
+        except FileNotFoundError:
+            return True
+
+    def save(self, text: str, *, backup_dir: Path) -> None:
+        try:
+            with FileLock(self.path.with_name("." + self.path.name + ".lock"), timeout=2) as lock:
+                if not lock.acquired:
+                    raise ConfigError(f"{self.path}: another save is in progress")
+                self._save_locked(text, backup_dir)
+        except LockError as exc:
+            raise ConfigError(str(exc)) from exc
+
+    def _save_locked(self, text: str, backup_dir: Path) -> None:
+        def check_disk() -> None:
+            if self.changed_on_disk():
+                raise ConfigError(f"{self.path}: changed on disk — reload")
+        check_disk()
+        errors = self.validate(text)
+        if errors:
+            raise ConfigError("\n".join(errors))
+        saved = type(self)(self.path, text.encode("utf-8"))
+        with _temporary(self.path, text) as tmp:
+            shutil.copymode(self.path, tmp)
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = backup_dir / f"orch.yaml.{stamp}"
+            check_disk()
+            backup.write_bytes(self.original.encode("utf-8"))
+            check_disk()
+            os.replace(tmp, self.path)
+        self.__dict__.update(vars(saved))
+        backups = sorted(p for p in backup_dir.glob("orch.yaml.*")
+                         if re.fullmatch(r"orch\.yaml\.\d{8}T\d{6}\.\d{6}Z", p.name))
+        for old in backups[:-20]:
+            old.unlink(missing_ok=True)
+
+
+class ConfigDoc(ConfigFile):
+    """Source-preserving YAML edits for existing settings and projects."""
+
+    def __init__(self, path: Path, raw: bytes) -> None:
+        from ruamel.yaml.comments import CommentedMap
+
+        super().__init__(path, raw)
         self.data = _yaml().load(self.source)
         if not isinstance(self.data, CommentedMap):
             raise ConfigError(f"{path}: config must be a mapping")
@@ -324,7 +386,7 @@ class ConfigDoc:
         """Schema defaults in their on-disk representation (before path expansion)."""
         match path:
             case ("server", "data_dir"):
-                return "~/.orch"
+                return default_data_dir(self.path)
             case ("server", _):
                 schema = ServerConfig
             case ("autopilot", _):
@@ -448,60 +510,6 @@ class ConfigDoc:
         for start, end, value in reversed(sorted(dict.fromkeys(edits), key=lambda edit: edit[0])):
             result = result[:start] + value + result[end:]
         return ("\ufeff" if self.bom else "") + result.replace("\n", self.newline)
-
-    def validate(self, text: str) -> list[str]:
-        try:
-            with _temporary(self.path, text) as tmp:
-                try:
-                    load_config(tmp)
-                except ConfigError as exc:
-                    return [str(exc).replace(str(tmp), str(self.path))]
-        except OSError as exc:
-            return [f"{self.path}: {exc}"]
-        return []
-
-    def diff(self, text: str) -> str:
-        return "\n".join(unified_diff(self.original.splitlines(), text.splitlines(),
-                                      "a/" + self.path.name, "b/" + self.path.name, lineterm=""))
-
-    def changed_on_disk(self) -> bool:
-        try:
-            return sha256(read_bytes_with_retry(self.path)).hexdigest() != self.sha256
-        except FileNotFoundError:
-            return True
-
-    def save(self, text: str, *, backup_dir: Path) -> None:
-        try:
-            with FileLock(self.path.with_name("." + self.path.name + ".lock"), timeout=2) as lock:
-                if not lock.acquired:
-                    raise ConfigError(f"{self.path}: another save is in progress")
-                self._save_locked(text, backup_dir)
-        except LockError as exc:
-            raise ConfigError(str(exc)) from exc
-
-    def _save_locked(self, text: str, backup_dir: Path) -> None:
-        def check_disk() -> None:
-            if self.changed_on_disk():
-                raise ConfigError(f"{self.path}: changed on disk — reload")
-        check_disk()
-        errors = self.validate(text)
-        if errors:
-            raise ConfigError("\n".join(errors))
-        saved = ConfigDoc(self.path, text.encode("utf-8"))
-        with _temporary(self.path, text) as tmp:
-            shutil.copymode(self.path, tmp)
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-            backup = backup_dir / f"orch.yaml.{stamp}"
-            check_disk()
-            backup.write_bytes(self.original.encode("utf-8"))
-            check_disk()
-            os.replace(tmp, self.path)
-        self.__dict__.update(vars(saved))
-        backups = sorted(p for p in backup_dir.glob("orch.yaml.*")
-                         if re.fullmatch(r"orch\.yaml\.\d{8}T\d{6}\.\d{6}Z", p.name))
-        for old in backups[:-20]:
-            old.unlink(missing_ok=True)
 
 
 class GitStatus(TypedDict):

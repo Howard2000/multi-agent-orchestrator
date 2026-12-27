@@ -17,7 +17,8 @@ import yaml
 
 from orch import programs
 from orch.config import BuildSpec, ConfigError, Project, TestSpec, load_config, planning_tasks_dir
-from orch.config_doc import ConfigDoc
+from orch.config_doc import ConfigDoc, ConfigFile
+from orch.home import is_home_config
 from orch.worktree import git, verify_base_branch, verify_branch_name
 
 
@@ -142,13 +143,20 @@ def _omit_defaults(values: dict[str, Any], schema: type) -> dict[str, Any]:
     return result
 
 
-def project_snippet(name: str, repo: Path, base: str, guess: BuildGuess, **overrides: Any) -> dict[str, Any]:
+def project_snippet(name: str, repo: Path, base: str, guess: BuildGuess, *,
+                    config_path: Path | None = None, **overrides: Any) -> dict[str, Any]:
     validate_name(name)
     # Forward slashes: they match hand-written configs (D:/repo) and never need YAML escaping.
     values: dict[str, Any] = dict(repo=repo.resolve().as_posix(), base_branch=base,
                                  worktree_root=default_worktree_root(repo).as_posix(),
-                                 standing_rules=f"rules/{name}.md", build=guess.build, tests=guess.tests)
+                                 build=guess.build, tests=guess.tests)
+    if config_path is not None and is_home_config(config_path):
+        values["planning_dir"] = f"projects/{name}"
     values.update(overrides)
+    if "planning_dir" in values:
+        values["planning_dir"] = Path(values["planning_dir"]).as_posix()
+    planning = Path(values.get("planning_dir", "."))
+    values.setdefault("standing_rules", (planning / "rules" / f"{name}.md").as_posix())
     values["worktree_root"] = Path(values["worktree_root"]).as_posix()
     if isinstance(values["build"], dict):
         values["build"] = _omit_defaults(values["build"], BuildSpec)
@@ -156,10 +164,13 @@ def project_snippet(name: str, repo: Path, base: str, guess: BuildGuess, **overr
     return _omit_defaults(values, Project)
 
 
-def _planning_paths(config_path: Path, name: str) -> tuple[Path, Path, Path, Path]:
+def _planning_paths(config_path: Path, name: str,
+                    planning_dir: str | Path | None = None) -> tuple[Path, Path, Path, Path]:
     validate_name(name)
     root = config_path.resolve().parent
-    if config_path.is_file():
+    if planning_dir is not None:
+        root = root / Path(planning_dir).expanduser()
+    elif config_path.is_file():
         project = load_config(config_path).projects.get(name)
         if project:
             root = project.planning_dir
@@ -167,8 +178,8 @@ def _planning_paths(config_path: Path, name: str) -> tuple[Path, Path, Path, Pat
             root / "plans" / f"{name}.yaml", root / "rules" / f"{name}.md")
 
 
-def pending_planning(config_path: Path, name: str) -> list[Path]:
-    tasks, progress, plan, rules = _planning_paths(config_path, name)
+def pending_planning(config_path: Path, name: str, planning_dir: str | Path | None = None) -> list[Path]:
+    tasks, progress, plan, rules = _planning_paths(config_path, name, planning_dir)
     missing = []
     for path in (tasks, progress, plan, rules):
         if path.parent.exists() and not path.parent.is_dir():
@@ -249,18 +260,31 @@ def create_empty_repo(parent: Path, name: str, branch: str = "main") -> Path:
     return target
 
 
-def preview_project(doc: ConfigDoc, name: str, snippet: dict[str, Any]) -> str:
-    existing = doc.get(("projects",), {})
-    validate_name(name, existing if isinstance(existing, dict) else {})
-    doc.set(("projects", name), snippet)
-    text = doc.render()
+def preview_project(doc: ConfigFile, name: str, snippet: dict[str, Any]) -> str:
+    if isinstance(doc, ConfigDoc):
+        existing = doc.get(("projects",), {})
+        validate_name(name, existing if isinstance(existing, dict) else {})
+        doc.set(("projects", name), snippet)
+        text = doc.render()
+    else:
+        # The starter file has no projects key. Append a whole section without
+        # rewriting any user settings on a core-only install.
+        validate_name(name)
+        try:
+            data = yaml.safe_load(doc.source)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"{doc.path}: {exc}") from exc
+        if not isinstance(data, dict) or "projects" in data:
+            raise ConfigError('orch project needs the optional dependency: pip install "orch[tui]"')
+        section = yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False)
+        text = doc.original + doc.newline + section.replace("\n", doc.newline)
     errors = doc.validate(text)
     if errors:
         raise ConfigError("\n".join(errors))
     return text
 
 
-def save_project(doc: ConfigDoc, text: str, name: str, repo: Path, base: str, *,
+def save_project(doc: ConfigFile, text: str, name: str, repo: Path, base: str, *,
                  initial_branch: str | None, scaffold: bool = True) -> list[Path]:
     if doc.changed_on_disk():
         raise ConfigError(f"{doc.path}: changed on disk — reload")

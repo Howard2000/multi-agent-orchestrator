@@ -218,3 +218,18 @@ def test_snippet_paths_use_forward_slashes(tmp_path: Path) -> None:
     snippet = setup.project_snippet("app", tmp_path / "repo", "main", guess)
     assert "\\" not in snippet["repo"] and "\\" not in snippet["worktree_root"]
     assert snippet["repo"] == (tmp_path / "repo").resolve().as_posix()
+
+
+@pytest.mark.parametrize("directory", [None, "projects/demo", "planning"])
+def test_planning_preview(config_path: Path, directory: str | None) -> None:
+    overrides = {"planning_dir": directory} if directory else {}
+    snippet = setup.project_snippet("demo", config_path.parent, "main", setup.BuildGuess("none"), **overrides)
+    pending = setup.pending_planning(config_path, "demo", snippet.get("planning_dir"))
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["projects"]["demo"] = snippet
+    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    project = load_config(config_path).project("demo")
+    assert pending == [project.tasks_dir, project.notes_dir, project.plan_path, project.standing_rules]
+    assert setup.scaffold_planning(config_path, "demo") == pending
+    assert project.standing_rules is not None and project.standing_rules.is_file()
+    assert setup.pending_planning(config_path, "demo") == []

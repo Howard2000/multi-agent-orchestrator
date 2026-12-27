@@ -11,7 +11,7 @@ import pytest
 from orch.config import AntigravityConfig, Profile
 from orch.proc import ProcResult
 from orch.workers import WorkerTurn
-from orch.workers.antigravity import AntigravityWorker, EventParser
+from orch.workers.antigravity import AntigravityWorker, EventParser, build_args
 from test_codex import assert_dead
 
 
@@ -274,3 +274,11 @@ def test_sandbox_modes_affect_args(agy_worker: AntigravityWorker, tmp_path: Path
     assert argv_full[argv_full.index("--mode") + 1] == "accept-edits"
     assert "--sandbox" not in argv_full
     assert "--disable-slash-commands" in argv_full
+
+
+@pytest.mark.parametrize("profile", [Profile("default"), Profile("demo", "demo"), Profile("demo", effort="low")])
+def test_optional_args(profile: Profile) -> None:
+    args = build_args(AntigravityConfig("antigravity"), profile)
+    assert ("--model" in args) == bool(profile.model)
+    assert ("--effort" in args) == bool(profile.effort)
+    assert args.count("stream-json") == 2 and "--sandbox" in args

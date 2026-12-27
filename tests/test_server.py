@@ -19,7 +19,7 @@ import psutil
 import pytest
 
 from orch import autopilot, cli, doctor, integration, tray
-from orch.config import Config, load_config
+from orch.config import Config, Project, load_config
 from orch.locks import FileLock
 from orch.server_state import ServerState, read_state, write_state
 from orch.states import State
@@ -103,8 +103,9 @@ def test_state_reader_during_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert attempts == 2
 
 
-def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.MonkeyPatch,
+def test_run_single_instance_and_ticks(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                        capsys: pytest.CaptureFixture[str]) -> None:
+    config.projects["demo"] = Project("demo", tmp_path / "repo", "main", tmp_path / "wt")
     data_dir = config.server.data_dir
     task = TaskStore(data_dir).create(TaskSpec("T-001", "demo", "Task", [], None, [], [], "", None), "default")
     task.transition(State.QUEUED)

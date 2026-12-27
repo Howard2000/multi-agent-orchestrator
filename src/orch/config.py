@@ -62,9 +62,17 @@ def expand_env(value: str, *, source: Path, field: str) -> str:
 @dataclass(frozen=True)
 class Profile:
     name: str
-    model: str
-    effort: str
+    model: str | None = None
+    effort: str | None = None
     worker: str = "codex"
+
+    @property
+    def model_label(self) -> str:
+        return self.model or "default"
+
+    @property
+    def effort_label(self) -> str:
+        return self.effort or "default"
 
 
 _NOTIFICATION_KINDS = ("awaiting_review", "awaiting_human", "failed", "driver_dead", "quota", "autopilot")
@@ -591,6 +599,8 @@ def load_config(path: str | Path) -> Config:
 
 def parse_config(data: dict, source: Path) -> Config:
     """Resolve Path fields from source; default routing prefers 'default', then first profile."""
+    from orch.home import default_data_dir
+
     source = Path(source).expanduser()
     root = _Reader(data, source)
     root.reject_unknown({"version", "server", "codex", "workers", "profiles", "ab_set",
@@ -604,8 +614,9 @@ def parse_config(data: dict, source: Path) -> Config:
     for kind in notify:
         if kind not in _NOTIFICATION_KINDS:
             s.fail("notify", f"contains an unknown notification kind {kind!r}")
+    data_dir = s.path("data_dir") if "data_dir" in s.data else s.path("data_dir", default_data_dir(source))
     server = ServerConfig(s.string("host", "127.0.0.1"), s.integer("port", 8765),
-                          s.path("data_dir", "~/.orch"), tray=s.boolean("tray", True), notify=notify)
+                          data_dir, tray=s.boolean("tray", True), notify=notify)
     ui = root.section("tui")
     ui.reject_unknown({"glyphs"})
     tui = TuiConfig(ui.choice("glyphs", ("unicode", "ascii"), "unicode"))
@@ -750,10 +761,11 @@ def parse_config(data: dict, source: Path) -> Config:
         worker = item.string("worker", "codex")
         if worker not in workers:
             item.fail("worker", f"references unknown worker {worker!r}")
-        effort = item.string("effort")
-        if not re.fullmatch(r"[a-z][a-z0-9_-]*", effort):
+        model = item.string("model") if "model" in item.data else None
+        effort = item.string("effort") if "effort" in item.data else None
+        if effort is not None and not re.fullmatch(r"[a-z][a-z0-9_-]*", effort):
             item.fail("effort", "must match [a-z][a-z0-9_-]*")
-        profiles[name] = Profile(name, item.string("model"), effort, worker)
+        profiles[name] = Profile(name, model, effort, worker)
 
     roles_reader = root.section("roles")
     roles_reader.reject_unknown({"reviewer"})

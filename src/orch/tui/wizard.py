@@ -264,14 +264,14 @@ class ProjectWizard(ModalScreen[str | None]):
         worktrees = Path(self.input_value("worktree-root")).expanduser().resolve()
         assert self.repo is not None
         snippet = project_snippet(name, self.repo, self.selected("base-branch"), guess,
-                                  worktree_root=worktrees, **self.guard_values())
+                                  config_path=self.original.path, worktree_root=worktrees, **self.guard_values())
         self.review_doc = deepcopy(self.original)
         self.text = preview_project(self.review_doc, name, snippet)
         diff = self.review_doc.diff(self.text)
         if self.original.changed_paths:
             diff = "This save includes your pending Settings edits.\n\n" + diff
         self.query_one("#wizard-diff", Static).update(diff)
-        paths = pending_planning(self.original.path, name)
+        paths = pending_planning(self.original.path, name, snippet.get("planning_dir"))
         self.query_one("#planning-files", Static).update("Planning paths to create\n" + "\n".join(map(str, paths)))
 
     def action_cancel(self) -> None:

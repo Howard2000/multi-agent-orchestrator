@@ -30,7 +30,7 @@ def write_task_note(config: Config, record: TaskRecord, *, diffstat: str) -> Pat
     profile = record.meta.get("profile", "unknown")
     model = turns[-1].get("model") if turns else None
     if model is None and profile in config.profiles:
-        model = config.profiles[profile].model
+        model = config.profiles[profile].model_label
     lines = [f"# {record.id}: {spec.title}", "",
              f"- milestone: {spec.milestone or '-'} / state: {record.state.value} / "
              f"commit: {approval.get('commit', record.meta.get('commit', '-'))} / "

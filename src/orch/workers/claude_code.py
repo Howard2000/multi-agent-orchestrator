@@ -111,8 +111,9 @@ class EventParser:
 def build_args(config: ClaudeCodeConfig, profile: Profile,
                resume_session: str | None = None, *, sandbox: str = "workspace-write") -> list[str]:
     # Effort is recorded by the pipeline; Claude Code has no stable effort flag.
-    args = [config.executable, "-p", "--output-format", "stream-json", "--verbose",
-            "--model", profile.model]
+    args = [config.executable, "-p", "--output-format", "stream-json", "--verbose"]
+    if profile.model is not None:
+        args.extend(["--model", profile.model])
     if sandbox == "read-only":
         args.extend([*config.common_args, "--permission-mode", "default",
                      "--allowedTools", "Read", "Grep", "Glob",

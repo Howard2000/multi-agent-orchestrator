@@ -37,6 +37,7 @@ def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ORCH_HOME", str(tmp_path / "home"))
 
 
 @pytest.fixture
@@ -1048,3 +1049,12 @@ def test_prepare_inputs(project_data: dict, tmp_path: Path, value: object) -> No
     project_data["projects"]["demo"]["prepare"] = [{"cmd": "{python} demo.py", "inputs": value}]
     with pytest.raises(ConfigError, match=r"projects.demo.prepare\[0\].inputs"):
         parse_config(project_data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize("settings", [{}, {"model": "demo"}, {"effort": "high"}])
+def test_optional_profile_settings(data: dict, tmp_path: Path, settings: dict[str, str]) -> None:
+    data["profiles"]["default"] = settings
+    profile = parse_config(data, tmp_path / "orch.yaml").profile("default")
+    assert profile.model == settings.get("model") and profile.effort == settings.get("effort")
+    assert profile.model_label == settings.get("model", "default")
+    assert profile.effort_label == settings.get("effort", "default")

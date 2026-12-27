@@ -70,11 +70,17 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
 
 ## Using it on your project
 
-1. **Add the project** — interactively in the TUI (`uv run orch tui`, then `,` for Settings and `n` for *Add project*) or from the CLI:
+1. **Add the project** from a Git checkout with `orch` on your PATH.
    ```powershell
-   uv run orch --config my-orch.yaml project add cpp-app --repo D:/src/cpp-app
+   orch project add cpp-app --repo .
+   orch progress
+   orch
    ```
-   orch detects the build system (MSBuild, CMake, uv/pytest, npm/pnpm/yarn, cargo, go), proposes build and test commands, writes the config (keeping its comments) and runs a quick `doctor`. Start from [`orch.example.yaml`](orch.example.yaml) to see every option.
+   Review the proposed build and test commands before saving. With no configuration, orch creates `~/.orch/orch.yaml`, selects Codex if available or Antigravity (`agy`) otherwise, and puts planning files in `~/.orch/projects/cpp-app/`. Set `ORCH_HOME` to move the home configuration and its default data and planning directories. If neither worker is installed, orch prepares a Codex entry and skips the automatic quick doctor check on first setup.
+
+   From a checkout, subdirectory or linked worktree, omit the project name when exactly one project matches. Run `orch` for a short overview or `orch --help` for all commands. Outside a project, `orch` lists configured projects and `orch autopilot status` lists all runs.
+
+   The core install can add the first project to a fresh home file. For subsequent edits, install `orch[tui]`. To edit a separate configuration, use `orch --config my-orch.yaml project add cpp-app --repo .` or the TUI (press `,` then `n`). See [`orch.example.yaml`](orch.example.yaml) for options.
 2. **Write a task spec** — a Markdown file with YAML front matter:
    ```markdown
    ---
@@ -199,7 +205,9 @@ By default, each worker turn can run for 120 minutes. Set `limits.task_timeout_m
 
 The audit flags changes above `projects.<name>.max_changed_files` (default 50). Use `files_hint` to point the worker to likely files. The review pack highlights changes outside those paths and files with changed line endings. Only headless reviews are subject to `limits.max_review_rounds`. People can always request another change with `orch review`.
 
-A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
+orch checks `--config`, `ORCH_CONFIG`, the current directory’s `orch.yaml`, the source repository’s `orch.yaml` (source installs only), then the home configuration. In a repository registered at home, orch warns and skips a file found only through the current directory. Explicit paths always win. Other configurations still default to `~/.orch` for data.
+
+Omit `model` or `effort` to use the worker's own default. Codex receives `--json` automatically. A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
 
 ## How this project is built
 

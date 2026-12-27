@@ -198,3 +198,9 @@ def test_usage_defensive_and_result_session() -> None:
     assert parser.session_id == "result-only-session" and parser.final_message == "done"
     assert parser.tokens_in == parser.tokens_cached_in == parser.tokens_out == 0
     assert parser.cost_usd is None and events[0]["kind"] == "session"
+
+
+def test_worker_defaults(claude: ClaudeCodeWorker) -> None:
+    args = build_args(claude.config, Profile("default", worker="claude"))
+    assert "--model" not in args and "--effort" not in args
+    assert "--output-format" in args and "stream-json" in args
