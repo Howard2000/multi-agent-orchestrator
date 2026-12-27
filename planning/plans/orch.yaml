@@ -92,10 +92,11 @@ tasks:
   # Found by reviewing MS-fixes as a whole, by Claude and Codex independently, and by one real stop (2026-12-26).
   - { id: O-051, milestone: MS-fixes2, title: "Five small gaps found by reviewing MS-fixes as a whole", start: 2026-12-26, days: 1 }
   # Installation and onboarding (docs/onboarding.md), part of 0.3.0.
-  - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for" }
   - { id: O-038, milestone: MS-onboard, title: "Short commands: find programs, the configuration and the current project without being told" }
-  - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038] }
-  - { id: O-040, milestone: MS-onboard, title: "Onboarding led by the agent: guide, init, propose, and a person's approval of the commands", depends_on: [O-038, O-041] }
+  - { id: O-041, milestone: MS-onboard, title: "Approvals come from a person: real confirmation, and a window that an agent can ask for", depends_on: [O-038] }
+  - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038, O-041] }
+  - { id: O-040, milestone: MS-onboard, title: "An agent proposes the commands of a project, and only what a person approved runs", depends_on: [O-038, O-041] }
+  - { id: O-055, milestone: MS-onboard, title: "orch guide tells any agent the next step", depends_on: [O-039, O-040] }
   # Cross-checks between vendors (docs/cross-review.md). The descriptions still have to be written by hand.
   - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts" }
   - { id: O-053, milestone: MS-cross, title: "Another vendor checks a whole milestone before a person accepts it", depends_on: [O-052] }

@@ -555,7 +555,7 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 
 ## 17. 安装与接入（MS-onboard，2026-12-24 定；未实现）
 
-完整设计见 [docs/onboarding.md](docs/onboarding.md)，任务为 O-038…O-041。
+完整设计见 [docs/onboarding.md](docs/onboarding.md)，任务为 O-038…O-041 和 O-055。
 
 - **装上就能用**：一行脚本安装，之后在任何目录直接运行 `orch`；配置在 `~/.orch`。
 - **接入不改项目文件**：Agent 弄清项目情况并提出配置，人批准其中的命令后才会执行。
