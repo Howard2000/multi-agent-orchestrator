@@ -275,7 +275,7 @@ def preview_project(doc: ConfigFile, name: str, snippet: dict[str, Any]) -> str:
         except yaml.YAMLError as exc:
             raise ConfigError(f"{doc.path}: {exc}") from exc
         if not isinstance(data, dict) or "projects" in data:
-            raise ConfigError('orch project needs the optional dependency: pip install "orch[tui]"')
+            raise ConfigError("orch project needs ruamel.yaml. Run scripts/install.ps1 or uv sync in a clone.")
         section = yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False)
         text = doc.original + doc.newline + section.replace("\n", doc.newline)
     errors = doc.validate(text)

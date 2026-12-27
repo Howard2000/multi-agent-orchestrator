@@ -5,6 +5,12 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolate_orch_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep CLI skill refresh and inherited subprocesses away from the user's setup record."""
+    monkeypatch.setenv("ORCH_HOME", str(tmp_path / ".orch-home"))
+
+
 _SLOW_FILES = frozenset({
     "test_agy_setup.py",
     "test_antigravity_worker.py",

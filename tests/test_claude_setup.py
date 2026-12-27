@@ -53,8 +53,8 @@ def test_setup_and_rerun(tmp_path: Path, shared: bool) -> None:
     assert result.settings_path.name == ("settings.json" if shared else "settings.local.json")
     assert len(result.added_allow) == 2
     assert set(result.added_deny) == {
-        f"{shell}({prefix} orch {action}{suffix})"
-        for shell in ("Bash", "PowerShell") for prefix in ("uv run", "uv run *")
+        f"{shell}({prefix}orch {action}{suffix})"
+        for shell in ("Bash", "PowerShell") for prefix in ("uv run ", "uv run * ", "")
         for action in ("approve", "merge", "autopilot start", "autopilot resume", "autopilot accept") for suffix in (" *", "")
     }
     assert result.hook_added

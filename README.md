@@ -45,7 +45,41 @@ Version 0.2 — used daily on a real C++/MSBuild code base, but young.
 
 With Codex on `PATH`, use `wrapper: codex`. On Windows, orch searches absolute `PATH` entries in order and tries the extensions in `PATHEXT`, so `npm test` can start `npm.cmd`. It searches the current directory only if its absolute path appears in `PATH`. Run `orch doctor demo` to see which worker it selected and any other matches. If installations have different sandbox permissions, set `workers.codex.wrapper` to the full path of the one you use.
 
-## Install
+## Install once on Windows
+
+Run this in PowerShell 5.1 or later as your normal user. The [installer](scripts/install.ps1) uses the wheel attached to the latest GitHub release. It stops if the release has no wheel. The name `orch` on PyPI belongs to a different project.
+
+```powershell
+irm https://raw.githubusercontent.com/Howard2000/multi-agent-orchestrator/main/scripts/install.ps1 | iex
+orch --version
+```
+
+The script installs uv if missing, uses uv-managed Python 3.14, includes the TUI and tray extras, and adds the tool directory to your PATH. It links to missing prerequisites. Install and sign in to your agents yourself.
+
+For a local wheel or wheel URL, pass `-Source` to the saved script or set `ORCH_INSTALL_SOURCE` before piping it to PowerShell. Use `-DryRun` to preview and `-NoSetup` to defer agent setup.
+
+```powershell
+.\scripts\install.ps1 -Source .\dist\orch-0.3.0-py3-none-any.whl -DryRun
+orch setup --dry-run
+orch setup
+```
+
+`orch setup` lists changes and asks before installing a skill in `~/.claude` and `~/.agents` for detected Claude Code and Codex installations. It backs up Claude settings before adding deny rules and a PreToolUse hook. Run it again after installing an agent. Use `--yes` to skip the setup prompt. For Antigravity use the project command `orch setup-agy`.
+
+### Upgrade or remove
+
+Close running orch programs, including the server and TUI. Run `orch upgrade` for the latest release or `orch upgrade --source <wheel-file-or-URL>`. On Windows the upgrade runs in the background. Check `~/.orch/upgrade.log` (under `ORCH_HOME` if set) for the result and repair command. You can also rerun the installer. The next regular orch command updates unchanged skills installed by setup.
+
+Remove agent integrations **before** uninstalling the tool because Claude's hook needs the installed Python environment.
+
+```powershell
+orch setup --remove
+uv tool uninstall orch
+```
+
+Removal uses `setup.json` in the orch home directory to preserve edited skills and unrelated settings. Task records stay in place.
+
+### Install from source for development and the toy example
 
 ```powershell
 git clone <this repository> orch
