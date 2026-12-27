@@ -1030,6 +1030,10 @@ def test_agents_view_and_session_overview(config: Config, monkeypatch: pytest.Mo
             assert list(map(str, row[2:-1])) == [
                 "A", "demo", "coding", "r4", "gpt-model / high", "session2", "1m05s", "150/100", "—", "—", "63.5 MB"]
             assert row[9].spans[0].style == "red"
+            rows[0]["budget"] = None
+            app.refresh_data()
+            await until(lambda: str(table.get_row("A")[9]) == "150")
+            assert not table.get_row("A")[9].spans
             assert str(row[-1]).startswith("Compile the project") and str(row[-1]).endswith("…")
             for value in (activity, "session2-restarted", "codex.exe 4120", "└─ node 4188", "   └─ rg 5090"):
                 assert value in str(detail.content)

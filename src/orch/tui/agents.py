@@ -182,6 +182,7 @@ class AgentsView(Vertical):
                 Content(agent["task"]), Content(agent["project"]),
                 Content(phase), Content(f"r{agent['round']}"), Content(model),
                 Content((agent.get("session") or "—")[:8]), Content(human_duration((worker or agent)["elapsed_s"])),
+                Content(str(cycle)) if budget is None else
                 Content.styled(f"{cycle}/{budget}", "red" if cycle > budget else ""),
                 _turn_cell(turns, "tokens", table.glyphs), _turn_cell(turns, "duration_s", table.glyphs),
                 Content(_rss(worker or {})),
