@@ -144,3 +144,38 @@ def test_published_token_authenticates_writes(config: Config, monkeypatch: pytes
 
     monkeypatch.setattr(web._Server, "serve_forever", serve_once)
     assert web.run_server(config, host="127.0.0.1", port=0, schedule_interval=0) == 0
+
+
+def test_submit_after_home_setup_approval(config: Config, store: TaskStore, spec: Path,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import onboarding
+    from orch.config import load_config
+
+    monkeypatch.setenv("ORCH_HOME", str(config.path.parent))
+    text = """version: 1
+server: {data_dir: data}
+codex: {wrapper: codex}
+profiles: {default: {}}
+projects:
+  demo:
+    repo: repo
+    worktree_root: wt
+    base_branch: main
+    checks: [{name: types, cmd: demo, timeout_sec: 60}]
+"""
+    config.path.write_text(text, encoding="utf-8")
+    original = load_config(config.path)
+    assert onboarding.review(config.path, "demo").apply()
+    body = {"spec": str(spec), "ignore_deps": True}
+    with running(original, token="secret", launch=launch) as server:
+        config.path.write_text(text.replace("timeout_sec: 60", "timeout_sec: 90"), encoding="utf-8")
+        status, _, error = post(server, "/api/v1/tasks", body, timeout=30)
+        assert status == 400 and "commands_not_approved" in error["error"]
+        assert not store.exists("T-1")
+        assert onboarding.review(config.path, "demo").apply()
+        status, _, submitted = post(server, "/api/v1/tasks", body, timeout=30, **{"X-Orch-By": "tui"})
+        assert status == 201 and submitted["id"] == "T-1"
+        assert store.load("T-1").events.read({"human"})[-1]["by"] == "tui"
+        config.path.write_text(text.replace("data_dir: data", "data_dir: other"), encoding="utf-8")
+        status, _, error = post(server, "/api/v1/tasks", body, timeout=30)
+        assert status == 400 and "Restart the server" in error["error"]

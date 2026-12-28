@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import psutil
 import yaml
 
-from orch import __version__, approval_request, autopilot, confirm, home, integration, open_issues, ops
+from orch import __version__, approval_request, autopilot, confirm, home, integration, onboarding, open_issues, ops
 from orch import agent_setup, packs, planner, programs, rejections, stats, upgrade, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
@@ -919,10 +919,16 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
             tests.append(dict(name=test_name, cmd=cmd))
         overrides["tests"] = tests
     snippet = setup.project_snippet(name, repo, base, guess, config_path=config.path, **overrides)
+    if args.no_scaffold and home.is_home_config(config.path):
+        snippet.pop("standing_rules", None)
     text = setup.preview_project(doc, name, snippet)
     pending = [] if args.no_scaffold else setup.pending_planning(config.path, name, snippet.get("planning_dir"))
     preview_out = sys.stderr if args.json else sys.stdout
-    print(yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False), end="", file=preview_out)
+    reviewed = onboarding.reviewed_edits(doc, text)
+    if reviewed.projects:
+        print(reviewed.diff, file=preview_out)
+    else:
+        print(yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False), end="", file=preview_out)
     if pending:
         print("Planning paths to create:", *pending, sep="\n", file=preview_out)
     if not args.yes:
@@ -933,6 +939,7 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             raise ConfigError("Project addition cancelled")
     created = setup.save_project(doc, text, name, repo, base, initial_branch=branch, scaffold=not args.no_scaffold)
+    reviewed.approve()
     report = None
     if args.doctor != "none":
         report = run_doctor(load_config(doc.path), name, build=args.doctor == "full")
@@ -1135,6 +1142,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     autostart.add_argument("action", choices=("enable", "disable", "status"))
     for command in (server, foreground, start, restart, helper, stop, server_status, autostart, web):
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    init = commands.add_parser("init", help="Register this Git repository in the home configuration")
+    init.add_argument("--name")
+    init.add_argument("--base")
+    propose = commands.add_parser("propose", help="Validate and stage a project setup for human review")
+    propose.add_argument("file", type=Path)
     project = commands.add_parser("project", help="Add a repository to the configuration")
     project_commands = project.add_subparsers(dest="project_command", required=True)
     add = project_commands.add_parser("add", help="Configure an existing Git work tree")
@@ -1224,7 +1236,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     diff_parser.add_argument("id")
     diff_parser.add_argument("--stat", action="store_true")
     commands.add_parser("abort", help="Abandon a task").add_argument("id")
-    reopen = commands.add_parser("reopen", help="Re-verify a failed task in its existing worktree")
+    reopen = commands.add_parser("reopen", help="Queue a failed task again, reusing its worktree if it already started")
     reopen.add_argument("id")
     reopen.add_argument("--profile", metavar="NAME")
     reopen.add_argument("--reason", default="")
@@ -1322,7 +1334,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                 command.add_argument("goal", metavar="MILESTONE")
             command.add_argument("project", nargs="?")
     approve = commands.add_parser("approve", help="Human approval: commit and optionally merge")
-    approve.add_argument("id")
+    approve.add_argument("id", nargs="?", metavar="ID_OR_PROJECT")
+    approve.add_argument("--setup", action="store_true", help="Review project commands and run doctor")
     approve.add_argument("--dependencies", action="store_true", help="Accept changed prepare inputs and re-verify")
     approve.add_argument("--merge", action="store_true")
     approve.add_argument("--mark-merged", action="store_true")
@@ -1352,6 +1365,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.command == "rejections" and args.min_tasks < 1:
         rejection_parser.error("--min-tasks must be at least 1")
     if args.command == "approve":
+        if args.setup and (args.dependencies or args.merge or args.mark_merged or args.keep_worktree
+                           or args.commit is not None or args.message is not None):
+            parser.error("--setup can only be combined with --yes")
+        if not args.setup and args.id is None:
+            parser.error("approve requires a task ID or --setup")
         if args.dependencies and (args.merge or args.mark_merged or args.keep_worktree
                                   or args.commit is not None or args.message is not None):
             parser.error("--dependencies can only be combined with --yes")
@@ -1362,9 +1380,33 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def _approve_setup(config: Config, args: argparse.Namespace, window: approval_request.Window | None = None) -> int:
+    name = args.id if args.id is not None else _infer_project(config)
+    while True:
+        review = onboarding.review(config.path, name)
+        print(review.summary)
+        if window:
+            window.check_pending()
+        if args.yes:
+            confirm.check_yes(review.config.approvals.allow_yes)
+        else:
+            confirm.require_person(f"Type {name} to approve setup: ", name)
+        if review.apply(window.begin if window else None):
+            break
+        print("Configuration or proposal changed. Review the updated settings.")
+    print(f"Approved setup for {name}. Running doctor on {review.project.base_branch}.")
+    report = run_doctor(review.config, name, build=True)
+    _doctor_table(report)
+    return 1 if any(check.status == "fail" for check in report.checks) else 0
+
+
 def _request_command(config: Config, args: argparse.Namespace) -> int:
     store = TaskStore(config.server.data_dir)
-    if args.kind == "milestone":
+    if args.kind == "setup":
+        project = args.project if args.project is not None else _infer_project(config)
+        onboarding.review(config.path, project)
+        command = ["approve", "--setup", "--", project]
+    elif args.kind == "milestone":
         project = args.project if args.project is not None else _infer_project(config)
         if args.action == "accept":
             branch = integration.milestone_branch(config, project, args.goal)
@@ -1394,7 +1436,9 @@ def _answer_command(path: Path, command: list[str], window: approval_request.Win
         raise ConfigError("server.data_dir changed since the approval request")
     args = _parse_args(command)
     store = TaskStore(config.server.data_dir)
-    if args.command == "approve" and not args.yes:
+    if args.command == "approve" and args.setup and not args.yes:
+        _approve_setup(config, args, window)
+    elif args.command == "approve" and not args.yes:
         _approve(config, store, args.id, args, window)
     elif args.command == "autopilot" and args.autopilot_command in {"start", "resume", "accept"} and not args.yes:
         _autopilot_command(config, store, args, window)
@@ -1417,8 +1461,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "upgrade":
             upgrade.upgrade(args.source)
             return 0
-        if args.command == "request-approval" and args.kind == "setup":
-            raise approval_request.RequestError("setup approval is not available yet")
+        if args.command == "init":
+            try:
+                project = onboarding.init(args.name, args.base)
+            except (OSError, LockError) as exc:
+                raise ConfigError(str(exc)) from exc
+            print(f"Registered {project.name} on {project.base_branch}. Next: orch propose FILE")
+            return 0
         if args.command == "gantt":
             if args.dialect is not None and args.format != "csv":
                 raise PlanError("--dialect is only supported with --format csv")
@@ -1437,7 +1486,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("orch tui needs textual. Run scripts/install.ps1 or uv sync in a clone.", file=sys.stderr)
                 return 2
         try:
-            path = args.config or os.environ.get("ORCH_CONFIG") or _default_config_path()
+            setup_command = (args.command == "propose" or (args.command == "approve" and args.setup)
+                             or (args.command == "request-approval" and args.kind == "setup"))
+            path = args.config or os.environ.get("ORCH_CONFIG") or (
+                home.home_config_path() if setup_command else _default_config_path())
         except home.NoConfigFound:
             if args.command is None:
                 print("Run orch init in a project to begin, or add a Git repository with orch project add demo --repo .")
@@ -1453,6 +1505,17 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(path)
         if getattr(args, "yes", False):
             confirm.check_yes(config.approvals.allow_yes)
+        if args.command == "propose":
+            try:
+                name = onboarding.proposal_project(config)
+                for warning in onboarding.propose(config, name, args.file):
+                    print(warning)
+            except (OSError, LockError, UnicodeError) as exc:
+                raise ConfigError(str(exc)) from exc
+            print(f"Proposal saved. Ask a person to run orch approve --setup {name}")
+            return 0
+        if args.command == "approve" and args.setup:
+            return _approve_setup(config, args)
         if args.command == "request-approval":
             try:
                 return _request_command(config, args)

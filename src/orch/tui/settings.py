@@ -19,10 +19,11 @@ from textual.suggester import SuggestFromList
 from textual.widgets import Button, DataTable, Input, Label, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
+from orch import onboarding
 from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
                          EFFORTS, Limits, Project, SANDBOXES, TestSpec, load_config)
 from orch.doctor import DoctorReport, run_doctor
-from orch.home import default_data_dir
+from orch.home import default_data_dir, is_home_config
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
 from orch.tui.dialogs import CommitDialog, ConfigDiffDialog, Dialog
@@ -318,6 +319,7 @@ class SettingsView(Vertical):
         with Horizontal(id="scope-line"):
             yield Static(id="settings-scope", markup=False)
             yield Button("+ Add project", id="settings-add-project")
+            yield Button("Review setup", id="settings-setup", variant="primary")
             yield Button("Switch to Global", id="settings-global")
         with Horizontal(id="conflict-line"):
             yield Label("orch.yaml changed on disk")
@@ -336,6 +338,7 @@ class SettingsView(Vertical):
 
     def on_mount(self) -> None:
         self.query_one("#conflict-line").display = False
+        self.query_one("#settings-setup").display = False
         self.query_one("#commit-after-save", Switch).value = self.app.commit_after_save
         self.set_interval(0.5, self.tick)
 
@@ -351,6 +354,7 @@ class SettingsView(Vertical):
         self.query_one("#settings-scope", Static).update("Project " + project if project else "Global")
         self.query_one("#settings-add-project").display = not project
         self.query_one("#settings-global").display = bool(project)
+        self.update_setup_button()
         if self.doc is None:
             self.reload()
         else:
@@ -524,6 +528,8 @@ class SettingsView(Vertical):
         match event.button.id:
             case "settings-add-project":
                 self.add_project()
+            case "settings-setup":
+                self.review_setup()
             case "settings-global":
                 self.app.action_jump(0)
             case "settings-save":
@@ -641,6 +647,7 @@ class SettingsView(Vertical):
         except OSError as exc:
             self.message(str(exc))
             changed = True
+        self.update_setup_button()
         if changed and not self.conflict:
             self.conflict = True
             self.query_one("#conflict-line").display = True
@@ -650,18 +657,75 @@ class SettingsView(Vertical):
             for status in self.query("#doctor-state").results(Static):
                 status.update(f"{SPINNER[int(elapsed * 2) % len(SPINNER)]} Doctor · {self.running_project} · {elapsed:.0f}s")
 
+    def update_setup_button(self) -> None:
+        button = self.query_one("#settings-setup", Button)
+        button.display = bool(self.scope and is_home_config(self.config.path))
+        if self.scope and button.display:
+            try:
+                directory = onboarding.setup_directory(self.config, self.config.project(self.scope))
+                pending = (directory / "proposal.yaml").is_file()
+            except (ConfigError, OSError) as exc:
+                self.message(str(exc))
+                pending = False
+            button.label = "Review proposal" if pending else "Review setup"
+            button.disabled = self.abort_event is not None
+
+    def review_setup(self) -> None:
+        if not self.scope or not self.doc or self.abort_event:
+            return
+        if self.doc.changed_paths:
+            self.message("Save or discard pending settings edits before reviewing setup.")
+            return
+        try:
+            review = onboarding.review(self.config.path, self.scope)
+        except (ConfigError, OSError) as exc:
+            self.message(str(exc))
+            return
+
+        def approve(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            try:
+                if not review.apply():
+                    self.review_setup()
+                    return
+                self.section = "Doctor"
+                self.reports.pop(review.project.name, None)
+                self.app._reload_config()
+                self.reload()
+                self.call_after_refresh(self.start_doctor, True)
+                if read_state(self.server_dir):
+                    self.restart_dir = self.server_dir
+                    self.hints()
+            except (ConfigError, OSError) as exc:
+                self.message(str(exc))
+
+        self.app.push_screen(ConfigDiffDialog(review.summary, heading="Review project setup",
+                                              confirm="Approve and run doctor"), approve)
+
     def review(self) -> None:
         self.tick()
         if not self.doc or self.conflict or self.errors or not self.doc.changed_paths:
             return
-        text = self.doc.render()
+        doc = self.doc
+        text = doc.render()
+        try:
+            edits = onboarding.reviewed_edits(doc, text)
+        except (ConfigError, OSError) as exc:
+            self.message(str(exc))
+            return
         message = "orch settings: " + ", ".join(".".join(map(str, p)) for p in self.doc.changed_paths[:6])
 
         def save(confirmed: bool | None) -> None:
             if not confirmed:
                 return
             try:
-                self.doc.save(text, backup_dir=self.config.server.data_dir / "backups")
+                doc.save(text, backup_dir=self.config.server.data_dir / "backups")
+                edits.approve()
+                for project in edits.projects:
+                    self.reports.pop(project.name, None)
+                if edits.projects:
+                    self.app._reload_config()
             except (ConfigError, OSError) as exc:
                 self.message(str(exc))
                 self.tick()
@@ -680,7 +744,7 @@ class SettingsView(Vertical):
             except (OSError, ConfigError) as exc:
                 self.message(f"Saved · {exc}")
             self.hints()
-        self.app.push_screen(ConfigDiffDialog(self.doc.diff(text)), save)
+        self.app.push_screen(ConfigDiffDialog(edits.diff), save)
 
     def hints(self) -> None:
         hints = []

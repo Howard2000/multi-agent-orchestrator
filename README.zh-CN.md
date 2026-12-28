@@ -104,6 +104,34 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 ## 用在你自己的项目上
 
+### 让 Agent 提议配置
+
+1. 在 Git 仓库中运行 `orch init`。它将目录名和检测到的基准分支登记到 `~/.orch/orch.yaml`，也可以用 `--name demo --base main` 指定。规划文件放在 `~/.orch/projects/demo/`，仓库内不会新增文件。
+2. 让 Agent 在仓库外编写 YAML 文件，运行 `orch propose ../demo.yaml`。此时只校验配置，不执行提议中的命令。新提议会替换待批准的提议。
+3. 在终端运行 `orch approve --setup demo`，或在 TUI 中选择 **Settings → Review proposal**，逐条核对命令。这些命令可以**在沙箱外以你的身份运行**。确认一次即可保存配置，并在基准分支的临时工作树中运行 doctor。检查失败不会撤销批准。
+
+```yaml
+prepare:
+  - {cmd: npm ci, inputs: [package.json, package-lock.json], source: "package-lock.json exists"}
+checks:
+  - {name: types, cmd: npm run typecheck, source: "package.json scripts.typecheck"}
+  - {name: balance, cmd: npm run balance, run: requested, source: "guess: slow simulation"}
+forbidden_paths:
+  - {path: "vendor/**", source: "README.md says generated"}
+decisions:
+  - {question: "Run balance every round?", answer: "Only on request."}
+```
+
+每条命令和每个禁止修改的路径都要注明依据，推测以 `guess: 原因` 标明。在 `inputs` 中列出依赖文件，Worker 修改它们后就会等待人工确认。未列出时，orch 无法察觉这些变动。`decisions` 可省略。还可提议 `base_branch`、`sandbox`、`artifact_paths` 和 `max_changed_files`。
+
+即使没有检查，也要先批准才能提交任务。对于主配置中的项目，orch 会将仓库路径、命令、沙箱、隔离方式和审计规则与规划目录中的 `approved.json` 比对。多个项目共用规划目录时，各自的配置审批记录会分开保存在 `.orch-setup/` 下，已有明确归属的文件保留在原处。手动修改后，即使没有提议，也可运行 `orch approve --setup demo` 重新批准。批准后的提议归档为 `proposal-approved.yaml`。确认 TUI 保存差异、`project add` 或 `project new` 也会批准所展示的项目。其他配置文件仍由用户自行管理。
+
+如果任务因 `commands_not_approved` 停止，批准变更后可运行 `orch reopen T-1`。还未创建工作树的任务会正常启动，已中断的任务会按原模式继续。服务器每次接收提交时都会读取最新的主配置。如果批准后正在运行的 Autopilot 仍持有旧配置，恢复该次运行即可加载新配置。
+
+`workers` 和 `planner` 的程序只能由人设置，不在本次审批范围内，也不能写入提议。这项保护用于防止误操作。以同一用户身份运行的程序仍能故意修改配置和批准记录。
+
+### 自己添加项目
+
 1. **接入项目**。确保 `orch` 在 PATH 上，在 Git 项目目录中运行以下命令。
    ```powershell
    orch project add cpp-app --repo .
@@ -165,6 +193,7 @@ uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 Agent 可以运行以下任一命令请求批准。同一数据目录一次只能有一个请求。
 
 ```sh
+orch request-approval setup demo
 orch request-approval task T-1 --merge
 orch request-approval dependencies T-1
 orch request-approval milestone start M1 demo

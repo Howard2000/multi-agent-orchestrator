@@ -1468,3 +1468,74 @@ def test_acceptance_task_notes(config: Config) -> None:
             assert isinstance(app.screen, MilestoneDialog)
 
     asyncio.run(exercise())
+
+
+def test_home_settings_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("ruamel.yaml")
+    from orch import onboarding
+    from orch.doctor import DoctorReport
+    from orch.tui.app import OrchApp
+    from orch.tui.dialogs import ConfigDiffDialog
+    from orch.tui.settings import SettingsView
+
+    monkeypatch.setenv("ORCH_HOME", str(tmp_path))
+    path = tmp_path / "orch.yaml"
+    path.write_text("""version: 1
+codex: {wrapper: codex}
+profiles: {default: {}}
+projects:
+  demo:
+    repo: demo
+    worktree_root: wt
+    base_branch: main
+    planning_dir: projects/demo
+    build: {cmd: original}
+  cpp-app:
+    repo: cpp-app
+    worktree_root: wt
+    base_branch: main
+    planning_dir: projects/cpp-app
+    build: {cmd: unrelated}
+""", encoding="utf-8")
+    config = load_config(path)
+    project = config.project("demo")
+    onboarding.record_approval(config, project)
+    path.write_text(path.read_text(encoding="utf-8").replace("original", "manual"), encoding="utf-8")
+    doctor = Mock(return_value=DoctorReport("demo", "", "", "", None, [], {}, []))
+    monkeypatch.setattr("orch.tui.settings.run_doctor", doctor)
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path), project="demo")
+        async with app.run_test(size=(120, 44)) as pilot:
+            await pilot.press("comma")
+            await pilot.pause()
+            panel = app.screen.query_one(SettingsView)
+            assert panel.doc
+            panel.doc.set(("projects", "demo", "build", "timeout_min"), 30)
+            panel.review()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfigDiffDialog)
+            assert all(term in app.screen.diff for term in ("original", "manual", "outside the sandbox"))
+            assert "unrelated" not in app.screen.diff
+            await pilot.click("#confirm")
+            await pilot.pause()
+            saved = load_config(path)
+            onboarding.require_approved(saved, saved.project("demo"))
+            assert not (saved.project("cpp-app").planning_dir / "approved.json").exists()
+            assert panel.restart_dir is None
+            monkeypatch.setattr("orch.tui.settings.read_state", lambda directory: Mock())
+            pending = project.planning_dir / "proposal.yaml"
+            pending.write_text("checks: [{name: types, cmd: demo, source: 'guess: README'}]", encoding="utf-8")
+            await pilot.click("#settings-setup")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfigDiffDialog) and "GUESS" in app.screen.diff
+            await pilot.click("#confirm")
+            for _ in range(30):
+                await pilot.pause(0.1)
+                if doctor.called:
+                    break
+            assert doctor.call_args.kwargs["build"] and not pending.exists()
+            assert panel.restart_dir == panel.server_dir
+            assert load_config(path).project("demo").checks == [CheckSpec("types", "demo")]
+
+    asyncio.run(exercise())

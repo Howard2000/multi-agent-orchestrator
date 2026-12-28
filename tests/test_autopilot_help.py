@@ -19,6 +19,7 @@ CASES = {
     "stop_requested": "left running",
     "interrupted": "interrupted",
     "launch_error": "could not start",
+    "commands_not_approved": "changed checks",
     "final_check_failed:unit": "final check unit failed",
     "baseline_failed:unit": "starting tree failed unit",
     "budget:worker_token_budget": "autopilot.worker_token_budget (101 used, 100 allowed)",
@@ -127,7 +128,7 @@ def assert_commands(result: Explanation) -> None:
         if hasattr(args, "goal"):
             assert args.goal == "M1" and args.project == "demo"
         if hasattr(args, "id"):
-            assert args.id == "T-7"
+            assert args.id == ("demo" if getattr(args, "setup", False) else "T-7")
 
 
 @pytest.mark.parametrize("reason,expected", CASES.items())
@@ -151,7 +152,9 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
     history.append("autopilot", step="blocked", dependencies=["A", "B"])
     history.append("autopilot", step="final_check", check="unit", ok=False, log="final.log")
     history.append("autopilot", step="baseline", check="unit", ok=False, log="baseline.log")
-    history.append("autopilot", step="error", message="plan.yaml could not be read")
+    message = ("commands_not_approved: demo: changed checks. Run orch approve --setup demo"
+               if reason == "commands_not_approved" else "plan.yaml could not be read")
+    history.append("autopilot", step="error", message=message)
     history.append("autopilot", step="stopped", task_left_running=True, reason=reason)
     before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     result = explain(run_data(reason), store)
@@ -170,6 +173,11 @@ def test_explanation(tmp_path: Path, reason: str, expected: str) -> None:
         if reason == "review_rounds:T-7":
             assert "headless reviewer" in result.summary
             assert "raise limits.max_review_rounds and resume to apply the pending review" in result.summary
+    if reason == "commands_not_approved":
+        assert result.commands == [
+            Command("orch approve --setup demo", human_only=True),
+            Command("orch autopilot resume demo --goal M1", human_only=True),
+        ]
     if reason.startswith("integration_verify_failed"):
         assert result.log == "verify.unit.log"
         assert [c.command for c in result.commands] == ["orch reopen T-7", "orch autopilot resume demo --goal M1"]
@@ -355,3 +363,12 @@ def test_retry_limit_explanations(tmp_path: Path) -> None:
     run["events"] = [dict(step="error", kind="quota", reset_at="2099-01-01T00:00:00Z", quota_wait_s=3600)]
     summary = explain(run, store).summary
     assert "3600" in summary and "2099-01-01" in summary
+
+
+def test_outdated_run_needs_resume_only(tmp_path: Path) -> None:
+    history = EventLog(tmp_path / "autopilot/demo/m1/events.jsonl", "M1")
+    history.append("autopilot", step="error", reason="commands_not_approved", stale_config=True,
+                   message="The file on disk is already approved. Resume the Autopilot run.")
+    result = explain(run_data("commands_not_approved"), TaskStore(tmp_path))
+    assert "already approved" in result.summary
+    assert result.commands == [Command("orch autopilot resume demo --goal M1", human_only=True)]

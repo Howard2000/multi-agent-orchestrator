@@ -12,6 +12,11 @@
 - `--yes` now requires explicit opt-in with `approvals: {allow_yes: true}`. This affects `approve`, `merge`, `autopilot start|resume|accept` and `project add|new`. Interactive confirmation requires a console for both input and the prompt. Autopilot start and resume now ask for the milestone ID and show current budgets, including changes on resume.
 - Agents can use `orch request-approval` to open a terminal for the person and wait for the decision.
 
+**Project setup approval**
+
+- Register a checkout with `orch init` and let an agent stage commands with `orch propose FILE`. Review them in project Settings or with `orch approve --setup demo`. Agents can open a confirmation window with `orch request-approval setup demo`.
+- Existing home projects need a first approval before tasks or builds run. Hand edits to commands, the repository path, sandbox, isolation or audit rules require another review. Other configuration files keep their previous behavior.
+
 **Configuration changes**
 - `orch project add demo --repo .` creates a home configuration when none exists. Use `ORCH_HOME` to override `~/.orch`. Registered repositories can no longer override that configuration just by adding a local `orch.yaml`.
 - Run `orch` for an overview. Commands such as `orch progress` and `orch autopilot start --goal M1` recognize the repository across Git worktrees. Scheduling skips waiting tasks belonging to other projects or repositories.
