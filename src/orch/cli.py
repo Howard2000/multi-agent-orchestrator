@@ -23,7 +23,7 @@ import psutil
 import yaml
 
 from orch import __version__, approval_request, autopilot, confirm, home, integration, onboarding, open_issues, ops
-from orch import agent_setup, packs, planner, programs, rejections, stats, upgrade, winfocus
+from orch import agent_setup, guide, packs, planner, programs, rejections, stats, upgrade, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
@@ -1142,6 +1142,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     autostart.add_argument("action", choices=("enable", "disable", "status"))
     for command in (server, foreground, start, restart, helper, stop, server_status, autostart, web):
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    guidance = commands.add_parser("guide", help="Show the next steps for the current checkout")
+    guidance.add_argument("--json", action="store_true")
     init = commands.add_parser("init", help="Register this Git repository in the home configuration")
     init.add_argument("--name")
     init.add_argument("--base")
@@ -1450,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = _parse_args(argv)
-    if args.command not in ("setup", "upgrade"):
+    if args.command not in ("setup", "upgrade", "guide"):
         agent_setup.refresh_skills()
     if args.command == "_answer":
         return approval_request.answer(args.token, _answer_command)
@@ -1466,7 +1468,8 @@ def main(argv: list[str] | None = None) -> int:
                 project = onboarding.init(args.name, args.base)
             except (OSError, LockError) as exc:
                 raise ConfigError(str(exc)) from exc
-            print(f"Registered {project.name} on {project.base_branch}. Next: orch propose FILE")
+            config = load_config(home.home_config_path())
+            print(guide.for_project(config, project)["text"])
             return 0
         if args.command == "gantt":
             if args.dialect is not None and args.format != "csv":
@@ -1491,6 +1494,10 @@ def main(argv: list[str] | None = None) -> int:
             path = args.config or os.environ.get("ORCH_CONFIG") or (
                 home.home_config_path() if setup_command else _default_config_path())
         except home.NoConfigFound:
+            if args.command == "guide":
+                result = guide.current(None)
+                print(_json(result) if args.json else result["text"])
+                return 0
             if args.command is None:
                 print("Run orch init in a project to begin, or add a Git repository with orch project add demo --repo .")
                 return 0
@@ -1503,6 +1510,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.doctor is None and not (programs.resolve("codex") or programs.resolve("agy")):
                 args.doctor = "none"
         config = load_config(path)
+        if args.command == "guide":
+            result = guide.current(config)
+            print(_json(result) if args.json else result["text"])
+            return 0
         if getattr(args, "yes", False):
             confirm.check_yes(config.approvals.allow_yes)
         if args.command == "propose":
@@ -1512,7 +1523,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(warning)
             except (OSError, LockError, UnicodeError) as exc:
                 raise ConfigError(str(exc)) from exc
-            print(f"Proposal saved. Ask a person to run orch approve --setup {name}")
+            print(guide.for_project(config, config.project(name))["text"])
             return 0
         if args.command == "approve" and args.setup:
             return _approve_setup(config, args)

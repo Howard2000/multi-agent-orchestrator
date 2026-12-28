@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from orch import doctor
+from orch import doctor, onboarding
 from orch.cli import main
 from orch.config import BuildSpec, CheckSpec, PassIf, PrepareSpec, TestSpec as CommandTest
 from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capabilities, run_doctor
@@ -280,10 +280,12 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     assert path.name == f"demo@{report.host}.json"
     assert json.loads(path.read_text(encoding="utf-8")) == asdict(report)
     assert load_capabilities(env.config, "demo") == asdict(report)
+    assert report.with_build and report.covered == onboarding.values(project)
     assert report.worker_version == "codex-cli 0.167.0"
     assert all(check.duration_s is not None for check in report.checks if check.status != "skip")
     assert_removed(env)
-    run_doctor(env.config, "demo", build=False)
+    quick = run_doctor(env.config, "demo", build=False)
+    assert not quick.with_build and quick.covered == report.covered
     assert load_capabilities(env.config, "demo")["capabilities"] == {
         "sandbox_write": True, "sandbox_build": None, "sandbox_tests": None,
     }
@@ -359,6 +361,8 @@ def test_configured_checks_continue_only_in_sandbox(env: PipelineEnv, monkeypatc
     second = sandbox.detail.index("second: fail (exit=0")
     assert sandbox.detail.index("first: ok") < second < sandbox.detail.index("third: ok")
     assert "TS4: broken" in sandbox.detail and "TS5" not in sandbox.detail
+    assert list(report.failed_commands["sandbox_checks"]) == ["second"]
+    assert "TS4: broken" in report.failed_commands["sandbox_checks"]["second"]
     assert host.status == ("ok" if host_ok else "fail")
     assert ("second: ok" if host_ok else "second: fail") in host.detail
     assert ("third: ok" in host.detail) == host_ok
@@ -534,6 +538,8 @@ def test_test_pass_rules(env: PipelineEnv, no_crash: bool, timeout_pass: bool,
                      CommandTest("second", '{python} -c "print(123)"')]
     report = run_doctor(env.config, "demo")
     assert report.capabilities["sandbox_tests"] is expected
+    if forbid:
+        assert "Exception" in report.failed_commands["sandbox_tests"]["smoke"]
     assert "second: ok" in report.checks[NAMES.index("sandbox_tests")].detail
     assert_removed(env)
 

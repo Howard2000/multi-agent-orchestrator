@@ -1012,6 +1012,49 @@ def test_close_issue_reports_unreadable_source_log(pipeline_env: PipelineEnv,
     assert not record.events.read({"issue"})
 
 
+def test_guide_without_config(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                              capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(cli.agent_setup, "refresh_skills") as refresh:
+        outside = isolated / "toy"
+        outside.mkdir()
+        monkeypatch.chdir(outside)
+        assert main(["guide", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "no_git"
+        monkeypatch.chdir(pipeline_env.config.project("demo").repo)
+        assert main(["guide"]) == 0
+        text = capsys.readouterr().out
+        assert "not registered" in text and "orch init" in text
+        assert main(["guide", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"state": "not_registered", "text": text.strip()}
+        refresh.assert_not_called()
+    assert not cli.home.home_config_path().exists()
+
+
+def test_guide_worktrees(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                         capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    repo = env.config.project("demo").repo
+    sub = repo / "src"
+    sub.mkdir()
+    worktree = isolated / "worktrees/T1"
+    git(["worktree", "add", "-b", "orch/T1", str(worktree), "main"], repo)
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    before = env.config.path.read_bytes()
+    with patch.object(cli, "run_doctor") as doctor:
+        for directory in (repo, sub, worktree):
+            monkeypatch.chdir(directory)
+            assert main(["guide"]) == 0
+            text = capsys.readouterr().out
+            assert "orch propose FILE" in text
+            assert main(["guide", "--json"]) == 0
+            page = json.loads(capsys.readouterr().out)
+            assert page["state"] == "needs_proposal" and page["project"] == "demo"
+            assert page["base_branch"] == "main" and page["text"] == text.strip()
+        doctor.assert_not_called()
+    assert env.config.path.read_bytes() == before
+    assert git(["status", "--porcelain"], repo) == git(["status", "--porcelain"], worktree) == ""
+
+
 def test_short_commands(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = pipeline_env
     project = env.config.project("demo")

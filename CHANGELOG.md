@@ -14,6 +14,7 @@
 
 **Project setup approval**
 
+- `orch guide` shows the next setup or review step for the current checkout, with `--json` for agents. It uses the latest doctor report for matching settings and accepts successful host checks when sandbox checks fail. Both `init` and `propose` print the guide.
 - Register a checkout with `orch init` and let an agent stage commands with `orch propose FILE`. Review them in project Settings or with `orch approve --setup demo`. Agents can open a confirmation window with `orch request-approval setup demo`.
 - Existing home projects need a first approval before tasks or builds run. Hand edits to commands, the repository path, sandbox, isolation or audit rules require another review. Other configuration files keep their previous behavior.
 

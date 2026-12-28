@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 from pathlib import Path, PurePosixPath
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -131,6 +132,9 @@ class DoctorReport:
     checks: list[Check]
     capabilities: dict[str, bool | None]
     artifact_suggestions: list[str]
+    covered: dict[str, Any] | None = None
+    with_build: bool = False
+    failed_commands: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 def capabilities_path(config: Config, project_name: str) -> Path:
@@ -352,6 +356,7 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
         project_name, platform.node(), datetime.now(timezone.utc).isoformat(),
         worker.name, None, [],
         {} if project.checks is not None else {"sandbox_build": None, "sandbox_tests": None}, [],
+        covered=onboarding.values(project), with_build=build,
     )
     wt: Worktree | None = None
 
@@ -478,6 +483,8 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
                     details.append(detail)
                     if not passed:
                         ok = False
+                        probe = "sandbox_checks" if in_sandbox else "host_checks"
+                        report.failed_commands.setdefault(probe, {})[spec.name] = detail
                         if not in_sandbox:
                             return "fail", "\n".join(details)
         return "ok" if ok else "fail", "\n".join(details)
@@ -536,6 +543,9 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
             ok &= evaluated.ok
             details.append(f"{test.name}: {'ok' if evaluated.ok else 'fail'} "
                            f"({_process_detail(result)}, forbidden_hits={evaluated.forbidden_hits})")
+            if not evaluated.ok:
+                diagnostic = output[-2000:].strip() or details[-1]
+                report.failed_commands.setdefault("sandbox_tests", {})[test.name] = diagnostic
         return "ok" if ok else "fail", "; ".join(details)
 
     def artifacts() -> tuple[str, str]:
