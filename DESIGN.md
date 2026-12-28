@@ -159,6 +159,8 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► che
 
 **中断后的返工与安装（O-048）**：打回意见一直标为“待处理”（meta `review_pending`），直到有一轮 Worker 收到意见并成功结束；在此之前任务失败、换 Worker 或重开，都继续返工而不是只做复核。返工中驱动死亡同样计入 `auto_recover_driver`。安装依赖前先保存工作树快照，安装被强行中断且留下改动时，任务以 `prepare_interrupted` 失败并列出文件，人或 Agent 重开表示接受当前文件；集成工作树则停下，直到遗留文件被清理。停止进程只看最终状态（O-054）：进程已自行结束就算停止，最多等 5 秒，仍在运行才算失败。
 
+**一个任务不拖住其他任务（O-057）**：恢复时逐个任务处理，某个任务出错只记警告并在本轮跳过它。旧的安装进程停不掉或无法确认身份时，任务以 `process_left` 失败并列出进程号，不自动重开；人或 Agent 处理后重开。
+
 **不使用付费额度（O-049）**：账号有 credits 时，Codex 在窗口用满后不报错，直接改扣 credits。因此每轮开始前和运行中每两分钟，orch 用 `codex app-server` 查询一次用量（不花 token）；窗口用满就按下面 O-001 的方式暂停，刷新后继续同一会话。`workers.<name>.use_credits: true` 才允许使用 credits，`quota_limits.short/long` 可提前暂停。查不到用量时照常运行，由 `orch doctor` 和 autopilot 启动时提醒。运行中的那一轮最多约两分钟后停下，期间仍可能扣少量 credits；别的程序使用同一账号，orch 管不到。
 
 **额度窗口暂停与续跑（O-001）**：Worker 的错误事件命中额度规则（内置：`usage limit`、`insufficient_quota`、`rate limit`、`too many requests`、`429`、`额度/配额/限额/限流/余额不足` 等；`workers.<name>.quota_patterns` 追加，`quota_builtin_patterns: false` 关闭内置）时，该轮算作额度轮而非失败/不可用：从报错中尽量解析刷新时间（`try again at 3:05 PM`、`in 2h 30m`、`Retry-After`、ISO/epoch、`3小时后` 等），解析不到则等 `limits.quota_default_wait_min`。编排器写 `<data_dir>/workers/<worker>.quota.json` 屏蔽该 worker（调度器不再给它派新任务），驱动原地等待（状态保持 `coding`/`fixing`，记 `quota` wait/resume 事件，等待不计入 `task_timeout_min`），刷新后 resume 同一会话继续；累计等待超过 `quota_max_wait_h` 才 `failed (worker_quota)`。`orch quota` 查看、`--clear <worker>` 手动解除。
@@ -173,7 +175,9 @@ draft ─submit─► queued ─► preparing(worktree) ─► coding ─► che
 2. **Codex 默认 `sandbox_mode=workspace-write`**，`--cd` 指向 worktree。`danger-full-access` 仅作为 profile 级开关，默认关闭。
 3. **编译/测试在编排器进程中执行**（沙箱外），命令来自配置文件的白名单，不由 Agent 生成。
 4. **审计**：每轮前后记录 HEAD 与所有 dirty 文件哈希；检测到 HEAD 移动、改了 `forbidden_paths`、改动超出 `max_changed_files` → 标记违规并停在 awaiting_review。审查通过不等于放行：只有人批准时才能放行列出的违规，放行绑定到具体内容（O-047）。
-5. **从不自动合入**：`merged` 只能由人在看板或 CLI `orch approve` 触发；合入方式默认"生成 patch / 分支，由人 merge"。
+5. **从不自动合入**：`merged` 只能由人在 TUI 或 CLI `orch approve` 触发；合入方式默认"生成 patch / 分支，由人 merge"。
+   - **必须由人亲手确认（O-041）**：批准、合并、autopilot 的启动、恢复和验收，以及添加项目，都要求输入和输出是真实的控制台；`--yes` 只在 `approvals.allow_yes: true` 时有效。Agent 用 `orch request-approval` 打开一个窗口，由人回答，结果以退出码返回。这是防误操作，不是安全边界。
+   - **只执行批准过的命令（O-040）**：主配置里的项目，命令、沙箱和审计规则都要与人上次批准的值一致，否则什么都不启动，原因是 `commands_not_approved`。
 6. **Claude Code 权限**：在新项目 `.claude/settings.json` 中只放行 `orch *` 命令；Claude 不直接拼 Codex 命令行。
 
 ---
@@ -188,10 +192,13 @@ server:
   port: 8765
   data_dir: ~/.orch            # 事件日志、任务元数据、报告
 
+approvals:
+  allow_yes: false             # true 才接受 --yes，供可信脚本使用（O-041）
+
 codex:
   wrapper: codex                # 或自定义 wrapper 脚本路径
   # home: ~/.codex             # 仅用于显示会话文件路径；wrapper 内部设置 CODEX_HOME 时可指定
-  common_args: [--skip-git-repo-check, --json]
+  common_args: [--skip-git-repo-check]   # --json 由 orch 自动加上
   prompt_via_stdin: true       # 必须：.cmd 二次解析
   encoding: utf-8
   env:                         # 可选：只注入该 worker 的子进程（run/resume/--version/sandbox），不改全局环境
@@ -202,7 +209,7 @@ codex:
   use_credits: false           # 窗口用满时等待刷新，不使用付费额度（§2）
   quota_limits: { short: 100, long: 100 }   # 用到百分之几就不再开始新一轮；短窗口指不足一天
 
-# 模型档案：任务说明里引用 profile 名，而不是直接写模型
+# 模型档案：任务说明里引用 profile 名，而不是直接写模型；model、effort 可省略，由 Worker 用自己的默认值
 profiles:
   quick:   { model: gpt-6-astra,   effort: low }
   default: { model: gpt-6-astra,   effort: medium }
@@ -259,6 +266,10 @@ projects:
         timeout_sec: 120         # 默认超时即失败；不会自己退出的程序设 timeout_is_pass: true
         pass_if: { no_crash: true, log_forbid: ["Exception", "崩溃"] }
 ```
+
+**查找顺序（O-038）**：`--config`、`ORCH_CONFIG`、当前目录的 `orch.yaml`、源码仓库根目录（仅从源码运行时）、主配置 `~/.orch/orch.yaml`（`ORCH_HOME` 可改位置）。仓库已登记在主配置时，忽略当前目录里的 `orch.yaml`，以免项目文件改变规则。只有一个项目匹配当前仓库时可以省略项目名。
+
+**程序名（O-056）**：只在 `PATH` 的绝对路径中按 `PATHEXT` 查找，不查找当前目录，因此 `npm`、`codex` 可以直接写。
 
 **检查列表 `checks`（O-023/O-024）**：`build` + `tests` 的通用替代，三者不能同时配置（`exclusive_tests` 也由每项的 `exclusive` 取代）。`build` 与 `tests` 继续支持，内部转换为同一个列表（编译在前，名为 `build`）。
 
@@ -375,6 +386,12 @@ acceptance:
 CLI（编排器提供）：
 
 ```
+orch                                 # 当前项目概况
+orch guide [--json]                  # 当前仓库的下一步，给任何 Agent 看（O-055）
+orch init [--name N] [--base B]      # 登记当前仓库，不改仓库文件（O-040）
+orch propose setup.yaml              # Agent 提议命令；只校验，不执行
+orch request-approval task|dependencies|setup|milestone ...   # Agent 请求批准，由人在窗口里回答（O-041）
+orch setup [--remove] / orch upgrade # 为本机 Agent 安装说明和防护 / 升级（O-039）
 orch submit tasks/T-0007.md          # 入队，返回 task id
 orch status [T-0007] [--json]        # 状态/摘要
 orch wait T-0007 --until awaiting_review   # 阻塞到指定状态（Claude 后台运行，完成即通知）
@@ -386,6 +403,7 @@ orch review T-0007 --pass [--notes notes.md] [--open-issues issues.yaml] [--carr
 orch issues <project> [--milestone M] [--all] [--json]   # 查看遗留问题
 orch issues close T-0007#2 --reason "..." [--by NAME]   # 关闭一条，Agent 也可以执行
 orch approve T-0007                  # 仅人用；Claude 不调用
+orch approve --setup [project]       # 仅人用：批准项目的命令，然后运行 doctor
 orch abort T-0007
 orch progress cpp-app                 # 项目进度：计划 × 实际状态，下一个可开工任务（§12）
 orch handoff cpp-app                  # 交接简报，供新的人/agent 接手
@@ -413,6 +431,10 @@ src/orch/
   scheduler.py        # 无常驻 daemon 的有界并发调度（FIFO、依赖、项目并发）
   recovery.py         # 驱动死亡 reconcile、自动恢复、手工合并识别
   launch.py           # 后台驱动/服务进程的启动参数
+  home.py programs.py            # 配置查找与项目识别 / 按 PATH 查找程序
+  confirm.py approval_request.py terminal.py   # 由人确认、批准窗口、打开终端
+  onboarding.py guide.py         # 登记、提议、批准过的命令 / 下一步指引
+  agent_setup.py upgrade.py      # 本机 Agent 的说明和防护 / 升级
   workers/            # Worker 适配层：codex.py（--json 解析）、antigravity.py（agy stream-json）、claude_code.py（实验）
   runner.py           # build/test 执行、MSBuild 错误解析
   worktree.py         # worktree 创建/清理、审计快照、合并（含 base 检出在其他 worktree）
@@ -432,7 +454,7 @@ rules/example.md      # standing rules 示例（真实项目的规则放在其�
 
 ## 10. 分阶段落地
 
-**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收，MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）于 2026-12-26 完成并验收。MS-fixes2（O-051，MS-fixes 整体审查发现的五个小缺口）于 2026-12-26 完成并验收。MS-recovery（O-054 已结束的检查进程不再让合并误报失败，O-048 返工和安装中断后的恢复，O-046 遗留问题的跟踪）于 2026-12-27 完成并验收；整体审查发现的一个缺口（一个任务无法恢复时会挡住所有任务）写成 O-057，排在 MS-onboard 最前。**0.3.0 的范围（2026-12-27 定）**：MS-recovery 之后依次是 MS-onboard（§17）、MS-cross（§16，说明和里程碑两处交叉验证），再用一个用完即弃的其他语言小项目从安装到验收演练一遍，然后发布。真实项目试跑移到 0.3.0 之后。这条线之外的功能（MCP、§15 的第二、三批、多个里程碑同时运行）等试跑后再定。
+**进度（2026-12-14）**：M1、M2、M3、M3.5 完成（0.1.0 / 0.1.1 已开源发布，之后在公开仓库开发；0.2.0 于 2026-12-11 发布，含额度暂停、托盘、Antigravity、Autopilot；0.2.1 于 2026-12-14 发布，修复共享状态文件并发读取与 Autopilot 标签页容错）；R-01…R-06 完成；M5-01…M5-05 完成（M5-05 托盘与通知 = O-002：托盘在 server 进程内，`orch[app]` 可选依赖）；O-001 额度窗口暂停续跑完成；M6 Autopilot：O-003 规划者适配器、O-004 集成分支策略、O-005 主循环与 CLI、O-006 TUI 面板与里程碑验收（`orch autopilot show/accept`，验收合入仅人可执行）已完成；O-015 Antigravity 接入完成；M4 统计完成（O-008 `orch stats`、O-009 打回归类 `--category/--lesson` 与 `orch rejections --append-rules`；2026-12-14 由 Autopilot 首次无人值守跑完整个里程碑并经人验收合入；profile/routing 回填待数据积累）。看板实现为标准库 HTTP 服务 + 无依赖前端（未采用 FastAPI/ECharts）。**路线图与计划日期**以 `ROADMAP.md` 和 `planning/plans/orch.yaml` 为准（orch 用自己规划自己）：界面打磨完成：O-010 状态动画（自下而上的阶段点阵、需要处理闪烁、选中行强调条）与 O-019 托盘聚焦已打开的 TUI 及重启 server，以及 O-011、O-012、O-018、O-020；O-013 项目地图已搁置。MS-neutral（O-022…O-026：Worker 中立的事件名、统一的 `checks` 列表、`checking` 状态、doctor 探测）与 MS-packs（O-028…O-030：审查资料包、遗留问题、可替换的审查者，§14）已于 2026-12-24 由 Autopilot 完成；O-027 修复批准后未合入任务的重开。MS-real（O-031…O-037，§15）于 2026-12-25 完成并验收，MS-fixes（O-021、O-042…O-045、O-047、O-049、O-050）于 2026-12-26 完成并验收。MS-fixes2（O-051，MS-fixes 整体审查发现的五个小缺口）于 2026-12-26 完成并验收。MS-recovery（O-054 已结束的检查进程不再让合并误报失败，O-048 返工和安装中断后的恢复，O-046 遗留问题的跟踪）于 2026-12-27 完成并验收；整体审查发现的一个缺口（一个任务无法恢复时会挡住所有任务）写成 O-057，排在 MS-onboard 最前。MS-onboard（O-057、O-056、O-038、O-041、O-039、O-040、O-055，§17）于 2026-12-28 完成并验收；整体审查发现的四个问题（确认期间内容变了不会发现、提议覆盖手动修改、关闭窗口误报为拒绝、安装脚本读错含中文的路径）写成 O-058，排在 MS-cross 最前。**0.3.0 的范围（2026-12-27 定）**：剩下 MS-cross（§16，说明和里程碑两处交叉验证），再用一个用完即弃的其他语言小项目从安装到验收演练一遍，然后发布。真实项目试跑移到 0.3.0 之后。这条线之外的功能（MCP、§15 的第二、三批、多个里程碑同时运行）等试跑后再定。
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -553,14 +575,18 @@ tasks:                       # 计划条目；id 对应 tasks/<id>.md（可先�
 - 已有的试验没有证明两个审查者一起看**单个任务**比一个更好。
 - 对**整个里程碑**的首次试验（MS-real，2026-12-25）结果明显：Claude 与 Codex 各找出 8 个问题，只有 2 个重合，合计 14 个，都属实。修复见 O-044…O-048，其中 O-046、O-048 在 MS-recovery 中完成。
 - 第二次（MS-fixes，2026-12-26）：Claude 4 个、Codex 7 个，没有重合，都属实，但没有一个妨碍验收。值得现在修的写成 O-051。
+- 第三次（MS-onboard，2026-12-28）：Claude 1 个、Codex 10 个，1 个重合。值得现在修的写成 O-058。
 - 对**任务说明**的首次试验（O-044…O-046 的初稿）同样有效：Codex 指出的漏洞使合并方案从“先合并、失败再撤销”改为“先检查、最后才移动分支”。
 
 ---
 
-## 17. 安装与接入（MS-onboard，2026-12-24 定；未实现）
+## 17. 安装与接入（MS-onboard，2026-12-28 完成）
 
 完整设计见 [docs/onboarding.md](docs/onboarding.md)，任务为 O-038…O-041、O-055 和 O-056。
 
-- **装上就能用**：一行脚本安装，之后在任何目录直接运行 `orch`；配置在 `~/.orch`。
+- **装上就能用**：一行脚本安装，之后在任何目录直接运行 `orch`；配置在 `~/.orch`。PyPI 上的 `orch` 是别人的项目，安装和升级都指定我们的 wheel 地址。升级前要求关闭所有 orch 程序，因为占用文件时替换会损坏安装。
 - **接入不改项目文件**：Agent 弄清项目情况并提出配置，人批准其中的命令后才会执行。
 - **批准必须由人亲手确认**：Agent 只能请求批准，不能代替。
+- **批准保存的是值本身**：规划目录的 `approved.json` 逐项比对，能说清改了什么，orch 新增字段也不会让所有项目停下。用 `--config` 指定的其他配置文件是用户自己的，不要求批准。
+- **指引来自实际状态**：`orch guide` 只读取登记、批准和 doctor 报告，给出下一步，不改文件，也不运行检查。
+- 图形安装程序、代码签名和 winget 在 0.3.0 之后再考虑。

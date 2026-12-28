@@ -13,16 +13,17 @@ What belongs in orch and what does not is on the first page of [DESIGN.md](DESIG
 
 ## Next: 0.3.0
 
-0.3.0 is complete with these three steps. Nothing else is added to it.
+0.3.0 is complete with these two steps. Nothing else is added to it.
 
-1. **Install once, set up by the agent** ([design](docs/onboarding.md)): a one-line installer and short commands. An agent proposes the configuration of a project, a person approves the commands, and no file of the project changes. Before that, a small fix: one task that cannot recover no longer stops the others (O-057).
-2. **Cross-checks between vendors** ([design](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions get this check before the work starts, and whole milestones before a person accepts them. In two trials on whole milestones, two vendors found 25 problems, and only 2 of them were found by both.
-3. **Rehearsal**: a small throwaway project in another language, from the installation to an accepted milestone. orch has mostly developed itself so far.
+1. **Cross-checks between vendors** ([design](docs/cross-review.md)): what one model wrote, a model of another vendor checks. Code already works this way. Task descriptions get this check before the work starts, and whole milestones before a person accepts them. In three trials on whole milestones, two vendors found 35 problems, and only 3 of them were found by both. Before that, the fixes from the last trial: what a person confirms is exactly what happens, and the installer works with non-ASCII user names (O-058).
+2. **Rehearsal**: a small throwaway project in another language, from the installation to an accepted milestone. orch has mostly developed itself so far.
 
 After the release comes the **trial on a real project**. It decides which of the [remaining ideas](docs/real-projects.md) are needed, and which existing features can go.
 
 ## Done since 0.2.1
 
+- **Install once, set up by the agent** (O-056, O-038, O-041, O-039, O-040, O-055; [design](docs/onboarding.md)): a one-line installer, short commands in every directory, and `orch upgrade`. An agent proposes the commands of a project, only what a person approved runs, and no file of the project changes. Approvals need a real person at a console, an agent can ask for one in a window, and `orch guide` tells any agent the next step.
+- **One stuck task does not stop the others** (O-057).
 - **Clean continuation, and notes that do not get lost** (O-054, O-048, O-046): a merge no longer stops because a check process ended a moment early. Rework or an installation that was interrupted continues cleanly and only a limited number of times. A problem that a review leaves for later stays visible until someone closes it (`orch issues`).
 - **Changes after an approval are safe**: what a person edits after approving a task is never deleted, and a short network failure no longer stops a run (O-051).
 - **Fixes from the first long runs**: the tokens of resumed rounds count once, a resumed run uses the current configuration and budgets, a hanging test no longer counts as passed, and merged branches are cleaned up. A merge is checked before the integration branch moves, and a change that violates the rules needs the approval of a person. Interrupted runs continue without losing or repeating work in more cases.

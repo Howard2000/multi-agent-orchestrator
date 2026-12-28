@@ -100,6 +100,8 @@ tasks:
   - { id: O-039, milestone: MS-onboard, title: "Install once: installer script, orch setup for the agents of this computer, upgrade and removal", depends_on: [O-038, O-041] }
   - { id: O-040, milestone: MS-onboard, title: "An agent proposes the commands of a project, and only what a person approved runs", depends_on: [O-038, O-041] }
   - { id: O-055, milestone: MS-onboard, title: "orch guide tells any agent the next step", depends_on: [O-039, O-040] }
+  # Found on 2026-12-28 by reviewing MS-onboard as a whole. The start date puts it first.
+  - { id: O-058, milestone: MS-cross, title: "What a person confirms is exactly what happens, and the installer works with non-ASCII user names", depends_on: [O-055], start: 2026-12-28, days: 1 }
   # Cross-checks between vendors (docs/cross-review.md).
-  - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts", depends_on: [O-055] }
+  - { id: O-052, milestone: MS-cross, title: "Another vendor checks a task description before the work starts", depends_on: [O-055, O-058] }
   - { id: O-053, milestone: MS-cross, title: "Another vendor checks a whole milestone before a person accepts it", depends_on: [O-052] }
