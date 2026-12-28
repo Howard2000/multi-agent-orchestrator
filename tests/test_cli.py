@@ -21,7 +21,9 @@ from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import git
+from test_approve import allow_yes, ready
 from test_autopilot import Scenario, plan
+from test_home import isolated
 from test_pipeline import PipelineEnv, pipeline_env  # Shared offline integration fixture.
 from test_planner import history, make_plan, planner_env
 
@@ -31,11 +33,23 @@ def invoke(env: PipelineEnv, *args: str) -> int:
 
 
 def test_help(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main([]) == 0
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
     output = capsys.readouterr().out
     assert "autopilot" in output and "_autopilot" not in output
     assert "run" in output and "abort" in output
     assert "approve" in output and "clean" in output and "_drive" not in output and "review" in output
+
+
+def test_install_commands_before_config(isolated: Path) -> None:
+    config = ["--config", str(isolated / "missing.yaml")]
+    with patch.object(cli.agent_setup, "setup") as setup:
+        assert main([*config, "setup", "--yes", "--remove", "--dry-run"]) == 0
+        setup.assert_called_once_with(yes=True, remove=True, dry_run=True)
+    with patch.object(cli.upgrade, "upgrade") as upgrade:
+        assert main([*config, "upgrade", "--source", "demo.whl"]) == 0
+        upgrade.assert_called_once_with("demo.whl")
 
 
 def test_stats_checks_cli(pipeline_env: PipelineEnv, capsys: pytest.CaptureFixture[str]) -> None:
@@ -118,7 +132,7 @@ def test_review_pass_and_approval_findings(pipeline_env: PipelineEnv, monkeypatc
     assert "permits no violations" in capsys.readouterr().out
     assert not record.events.read({"review"})[-1].get("permits")
     monkeypatch.setattr(cli.sys, "stdin", StringIO())
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
 
     def confirm(prompt: str) -> str:
         assert "Forbidden paths changed: protected.txt" in capsys.readouterr().out
@@ -492,6 +506,7 @@ def test_config_precedence(pipeline_env: PipelineEnv, monkeypatch: pytest.Monkey
                            capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
     monkeypatch.chdir(env.root)
+    monkeypatch.setenv("ORCH_HOME", str(env.root / "home"))
     monkeypatch.delenv("ORCH_CONFIG", raising=False)
     assert main(["status", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == []
@@ -629,11 +644,33 @@ def test_background_driver_and_children_have_no_visible_console(tmp_path: Path) 
     assert json.loads(result.read_text()) == {"driver": False, "child": False}
 
 
+@pytest.mark.parametrize("action", ["start", "resume", "accept"])
+def test_autopilot_yes_requires_opt_in(pipeline_env: PipelineEnv, action: str,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    assert invoke(pipeline_env, "autopilot", action, "demo", "--goal", "M1", "--yes") == 2
+    assert "approvals.allow_yes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_approval_action(ready: tuple, merge: bool, capsys: pytest.CaptureFixture[str],
+                         monkeypatch: pytest.MonkeyPatch) -> None:
+    env, record, _ = ready
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    flags = ["--merge"] if merge else []
+    assert invoke(env, "approve", record.id, *flags) == 2
+    output = capsys.readouterr().out
+    assert "This approves T1 in demo" in output
+    assert ("and merges it into main" in output) == merge
+    assert env.store.load(record.id).state == State.AWAITING_HUMAN
+
+
 @pytest.fixture
 def autopilot_env(pipeline_env: PipelineEnv) -> PipelineEnv:
     path = pipeline_env.config.path
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     raw["planner"] = {"executable": sys.executable}
+    raw["approvals"] = {"allow_yes": True}
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     return pipeline_env
 
@@ -657,20 +694,44 @@ def test_autopilot_bad_worker_path(autopilot_env: PipelineEnv, capsys: pytest.Ca
         for profile in raw["profiles"].values():
             profile["worker"] = "demo"
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "M1") == 2
     error = capsys.readouterr().err
     assert f"- {keys} ({missing}): --version failed" in error
     assert not autopilot.list_runs(env.config) and not integration.list_branches(env.config)
+
+
+def test_launch_confirmation(autopilot_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                             capsys: pytest.CaptureFixture[str]) -> None:
+    env = autopilot_env
+    make_plan(env)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "m1")
+    args = ["demo", "--goal", "M1", "--foreground"]
+    assert invoke(env, "autopilot", "start", *args) == 2
+    assert "worker_token_budget=3000000" in capsys.readouterr().out
+    assert not autopilot.list_runs(env.config)
+    monkeypatch.setattr("builtins.input", lambda prompt: "M1")
+    assert invoke(env, "autopilot", "start", *args) == 1
+    raw = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    raw["autopilot"] = {"worker_token_budget": 4000000, "max_tasks": 5}
+    env.config.path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert invoke(env, "autopilot", "resume", *args) == 2
+    output = capsys.readouterr().out
+    assert "worker_token_budget=4000000 (was 3000000)" in output
+    assert "max_tasks=5 (was unlimited)" in output
+    assert "planner_token_budget=2000000 (was" not in output
+    assert autopilot.list_runs(env.config)[0]["budgets"]["worker_token_budget"] == 3000000
 
 
 def test_autopilot_quota_notice(autopilot_env: PipelineEnv, capsys: pytest.CaptureFixture[str],
                                  monkeypatch: pytest.MonkeyPatch) -> None:
     env = autopilot_env
     make_plan(env)
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "M1", "--foreground") == 1
     assert "Codex credits may be spent" in capsys.readouterr().err
     monkeypatch.setenv("FAKE_CODEX_RATE_LIMITS", '{"primary":{"usedPercent":50,"resetsAt":1800000000}}')
-    assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
+    assert invoke(env, "autopilot", "resume", "demo", "--yes", "--goal", "M1", "--foreground") == 1
     assert "codex remaining quota is readable" in capsys.readouterr().err
 
 
@@ -678,8 +739,8 @@ def test_autopilot_cli(autopilot_env: PipelineEnv,
                        capsys: pytest.CaptureFixture[str]) -> None:
     env = autopilot_env
     make_plan(env)
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "missing", "--foreground") == 2
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 1
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "missing", "--foreground") == 2
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "M1", "--foreground") == 1
     assert "blocked:T1" in capsys.readouterr().out
     assert invoke(env, "autopilot", "status", "demo", "--json") == 0
     run, = json.loads(capsys.readouterr().out)
@@ -700,7 +761,7 @@ def test_autopilot_cli(autopilot_env: PipelineEnv,
     data.update(status="running", pid=os.getpid(), pid_created=cli.process_created(os.getpid()),
                 waiting=dict(reason="quota", until="2099-01-01T00:00:00Z", attempt=1))
     path.write_text(json.dumps(data), encoding="utf-8")
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 2
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "M1") == 2
     assert "already running" in capsys.readouterr().err
     assert invoke(env, "autopilot", "status", "--json") == 0
     running, = json.loads(capsys.readouterr().out)
@@ -720,7 +781,7 @@ def test_autopilot_cli(autopilot_env: PipelineEnv,
     dead, = json.loads(capsys.readouterr().out)
     assert dead["status"] == "dead" and dead["dead"]
     assert "exited unexpectedly" in dead["explanation"]["summary"]
-    assert invoke(env, "autopilot", "resume", "demo", "--goal", "M1", "--foreground") == 1
+    assert invoke(env, "autopilot", "resume", "demo", "--yes", "--goal", "M1", "--foreground") == 1
     assert autopilot.list_runs(env.config, include_events=True)[0]["events"][-3]["step"] == "baseline"
     assert not path.with_name("STOP").exists()
 
@@ -740,7 +801,7 @@ def test_autopilot_background_arguments(autopilot_env: PipelineEnv, monkeypatch:
 
     # Replace only the loop launcher. Git still uses the real subprocess module.
     monkeypatch.setattr(autopilot, "subprocess", SimpleNamespace(Popen=fake_spawn, DEVNULL=-3))
-    assert invoke(env, "autopilot", "start", "demo", "--goal", "M1") == 0
+    assert invoke(env, "autopilot", "start", "demo", "--yes", "--goal", "M1") == 0
     assert spawned[0][-3:] == ["_autopilot", "demo", "M1"]
     text = capsys.readouterr().out
     assert f"pid={os.getpid()}" in text and "branch=dev/m1" in text
@@ -755,7 +816,7 @@ def test_autopilot_foreground_completed(autopilot_env: PipelineEnv, monkeypatch:
     monkeypatch.setattr(autopilot.planner, "write_spec", s.planner.write_spec)
     monkeypatch.setattr(autopilot.planner, "review_task", s.planner.review_task)
     monkeypatch.setattr(autopilot.integration, "merge_task", s.integration.merge_task)
-    assert invoke(s.env, "autopilot", "start", "demo", "--goal", "M1", "--foreground") == 0
+    assert invoke(s.env, "autopilot", "start", "demo", "--yes", "--goal", "M1", "--foreground") == 0
     assert "completed" in capsys.readouterr().out
     assert s.launches == ["A"] and s.env.store.load("A").state == State.MERGED
 
@@ -835,6 +896,7 @@ def test_accept_warns_on_branch_cleanup_failure(pipeline_env: PipelineEnv, monke
         return git(args, cwd, check=check)
 
     monkeypatch.setattr(integration, "git", fail_delete)
+    allow_yes(env)
     assert invoke(env, "autopilot", "accept", "demo", "--goal", "M1", "--yes") == 0
     output = capsys.readouterr()
     assert "Merged " in output.out and f"Warning: {entry.branch}: deletion failed" in output.err
@@ -861,11 +923,12 @@ def test_milestone_show_and_accept(pipeline_env: PipelineEnv, monkeypatch: pytes
     captured = capsys.readouterr()
     assert "release" in captured.out and "--yes" in captured.err
     assert "Open issues: 1" in captured.out and "Check parser." in captured.out
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "m1")
     assert invoke(env, "autopilot", "accept", *args) == 2
     assert "not accepted" in capsys.readouterr().err
     assert git(["rev-parse", "main"], repo).strip() == entry.base_commit
+    allow_yes(env)
     assert invoke(env, "autopilot", "accept", *args, "--yes") == 0
     output = capsys.readouterr().out
     assert git(["rev-parse", "main"], repo).strip() in output and str(repo) in output
@@ -947,3 +1010,206 @@ def test_close_issue_reports_unreadable_source_log(pipeline_env: PipelineEnv,
     error = capsys.readouterr().err
     assert "Unknown issue" in error and "Cannot read source log" in error
     assert not record.events.read({"issue"})
+
+
+def test_guide_without_config(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                              capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(cli.agent_setup, "refresh_skills") as refresh:
+        outside = isolated / "toy"
+        outside.mkdir()
+        monkeypatch.chdir(outside)
+        assert main(["guide", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "no_git"
+        monkeypatch.chdir(pipeline_env.config.project("demo").repo)
+        assert main(["guide"]) == 0
+        text = capsys.readouterr().out
+        assert "not registered" in text and "orch init" in text
+        assert main(["guide", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"state": "not_registered", "text": text.strip()}
+        refresh.assert_not_called()
+    assert not cli.home.home_config_path().exists()
+
+
+def test_guide_worktrees(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                         capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    repo = env.config.project("demo").repo
+    sub = repo / "src"
+    sub.mkdir()
+    worktree = isolated / "worktrees/T1"
+    git(["worktree", "add", "-b", "orch/T1", str(worktree), "main"], repo)
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    before = env.config.path.read_bytes()
+    with patch.object(cli, "run_doctor") as doctor:
+        for directory in (repo, sub, worktree):
+            monkeypatch.chdir(directory)
+            assert main(["guide"]) == 0
+            text = capsys.readouterr().out
+            assert "orch propose FILE" in text
+            assert main(["guide", "--json"]) == 0
+            page = json.loads(capsys.readouterr().out)
+            assert page["state"] == "needs_proposal" and page["project"] == "demo"
+            assert page["base_branch"] == "main" and page["text"] == text.strip()
+        doctor.assert_not_called()
+    assert env.config.path.read_bytes() == before
+    assert git(["status", "--porcelain"], repo) == git(["status", "--porcelain"], worktree) == ""
+
+
+def test_short_commands(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = pipeline_env
+    project = env.config.project("demo")
+    project.plan_path.parent.mkdir()
+    project.plan_path.write_text("project: demo\nmilestones: []\ntasks: []\n", encoding="utf-8")
+    sub = project.repo / "src"
+    sub.mkdir()
+    worktree = isolated / "worktrees/T1"
+    git(["worktree", "add", "-b", "orch/T1", str(worktree), "main"], project.repo)
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    for directory in (project.repo, sub, worktree):
+        monkeypatch.chdir(directory)
+        (directory / "orch.yaml").write_text("version: 999\n", encoding="utf-8")
+        for command in (["progress"], ["gantt", "--format", "json"], ["handoff"], ["issues"], ["rejections"]):
+            assert main(command) == 0
+        with patch.object(cli, "run_doctor", return_value=cli.DoctorReport("demo", "", "", "", None, [], {}, [])) as doctor:
+            assert invoke(env, "doctor", "--no-build") == 0
+            assert doctor.call_args.args[1] == "demo"
+        for action in ("start", "resume", "show", "accept", "stop", "status"):
+            goal = [] if action in ("stop", "status") else ["--goal", "M1"]
+            with patch.object(cli, "_autopilot_command", return_value=0) as run:
+                assert invoke(env, "autopilot", action, *goal) == 0
+                assert run.call_args.args[2].project == "demo"
+
+
+def test_project_inference_errors(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["cpp-app"] = data["projects"]["demo"].copy()
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert invoke(env, "progress") == 2
+    error = capsys.readouterr().err
+    assert "No project" in error and "demo" in error and "cpp-app" in error
+    elsewhere = dict(project="toy", status="completed", dead=False, branch="dev/m1")
+    with patch.object(autopilot, "list_runs", return_value=[elsewhere]) as runs:
+        assert invoke(env, "autopilot", "status", "--json") == 0
+        assert runs.call_args.args[1] is None
+        assert json.loads(capsys.readouterr().out) == [elsewhere]
+    monkeypatch.chdir(env.config.project("demo").repo)
+    for args in (["progress"], ["autopilot", "status"]):
+        assert invoke(env, *args) == 2
+        error = capsys.readouterr().err
+        assert "Multiple" in error and "demo" in error and "cpp-app" in error
+    assert invoke(env, "issues", "demo") == 0
+    for args in (["planner", "spec", "T1"], ["_autopilot", "M1"]):
+        with pytest.raises(SystemExit):
+            invoke(env, *args)
+
+
+def test_overview(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                  capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    assert main([]) == 0
+    out = capsys.readouterr().out
+    assert "Configured projects" in out and "demo" in out and "usage:" not in out
+    monkeypatch.chdir(env.config.project("demo").repo)
+    assert main([]) == 0
+    assert "orch init" in capsys.readouterr().out
+    assert not cli.home.home_config_path().exists()
+    record = env.store.create(parse_task(env.spec), "quick")
+    record.update(state="awaiting_human")
+    with patch.object(autopilot, "list_runs", return_value=[dict(milestone="M1", status="running", dead=False)]):
+        assert invoke(env) == 0
+    out = capsys.readouterr().out
+    assert all(term in out for term in ("demo", "M1", "T1", "awaiting_human", "orch progress"))
+    assert 1 <= out.count("orch ") <= 3
+
+
+@pytest.mark.parametrize("core_only", [True, False])
+def test_first_project_add(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                           capsys: pytest.CaptureFixture[str], core_only: bool) -> None:
+    if core_only:
+        monkeypatch.setitem(sys.modules, "ruamel.yaml", None)
+    repo = pipeline_env.config.project("demo").repo
+    monkeypatch.chdir(repo)
+    stdin = StringIO("yes\n")
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert main(["project", "add", "demo", "--repo", "."]) == 0
+    path = isolated / "home/orch.yaml"
+    entry = yaml.safe_load(path.read_text(encoding="utf-8"))["projects"]["demo"]
+    assert entry["planning_dir"] == "projects/demo"
+    assert entry["standing_rules"] == "projects/demo/rules/demo.md"
+    project = cli.load_config(path).project("demo")
+    assert project.standing_rules is not None and project.standing_rules.is_file()
+    assert (project.planning_dir / "approved.json").is_file()
+    preview = capsys.readouterr().out
+    for location in (project.tasks_dir, project.notes_dir, project.plan_path, project.standing_rules):
+        assert str(location) in preview and location.exists()
+    assert not (repo / "orch.yaml").exists()
+    assert main(["progress"]) == 0
+    assert "Next:" in capsys.readouterr().out
+    (repo / "orch.yaml").write_text("version: 999\n", encoding="utf-8")
+    assert main(["progress", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["project"] == "demo" and "Ignoring" in captured.err
+
+
+def test_worker_defaults_in_history(pipeline_env: PipelineEnv, isolated: Path, monkeypatch: pytest.MonkeyPatch,
+                                    capsys: pytest.CaptureFixture[str]) -> None:
+    env = pipeline_env
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["codex"].update(common_args=[], sandbox_preflight=False)
+    data["profiles"]["quick"] = {}
+    data["roles"] = {"reviewer": {"profile": "quick"}}
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert invoke(env, "run", str(env.spec)) == 0
+    record = env.store.load("T1")
+    turn, = record.events.read({"agent_turn"})
+    assert turn["model"] == turn["effort"] == "default"
+    assert turn["session"] and turn["tokens_in"] > 0
+    assert invoke(env, "report", record.id) == 0
+    assert "default / default" in capsys.readouterr().out
+    assert invoke(env, "stats") == 0
+    assert "default / default" in capsys.readouterr().out
+    assert invoke(env, "stats", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["total"]["model_settings"] == [["default", "default"]]
+    monkeypatch.setenv("FAKE_CODEX_MODE", "review-pass")
+    assert invoke(env, "planner", "review", record.id) == 0
+    review, = record.events.read({"planner"})
+    assert review["model"] == "default" and review["same_model"] is False
+    for request in env.history():
+        assert request["argv"].count("--json") == 1 and "-m" not in request["argv"]
+
+
+def test_setup_confirmation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                            capsys: pytest.CaptureFixture[str]) -> None:
+    from orch.doctor import Check
+
+    env = pipeline_env
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    monkeypatch.chdir(env.config.project("demo").repo)
+    file = env.root / "demo.yaml"
+    file.write_text("""prepare:
+  - {cmd: demo-missing-program, source: 'guess: README'}
+checks:
+  - {name: types, cmd: demo, source: scripts}
+decisions:
+  - {question: 'Run every round?', answer: 'Only on request.'}
+""", encoding="utf-8")
+    assert invoke(env, "propose", str(file)) == 0
+    assert "no inputs" in capsys.readouterr().out
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: False)
+    assert invoke(env, "approve", "--setup", "--yes") == 2
+    assert invoke(env, "approve", "--setup") == 2
+    assert not (env.root / "approved.json").exists()
+    assert "console" in capsys.readouterr().err
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "demo")
+    failed = cli.DoctorReport("demo", "", "", "", None, [Check("types", "fail", "demo failed")], {}, [])
+    with patch.object(cli, "run_doctor", return_value=failed):
+        assert invoke(env, "approve", "--setup", "demo") == 1
+    output = capsys.readouterr().out
+    for text in ("GUESS", "README", "scripts", "Run every round?", "Only on request.", "outside the sandbox",
+                 "Warning", "no inputs", "program not found", "demo failed"):
+        assert text in output
+    assert (env.root / "approved.json").is_file() and not (env.root / "proposal.yaml").exists()

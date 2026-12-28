@@ -24,9 +24,11 @@ if TYPE_CHECKING:
 
 from yaml import SafeLoader
 
+from orch import programs
 from orch.config import (AntigravityConfig, AutopilotConfig, BuildSpec, CheckSpec, ClaudeCodeConfig, CodexConfig, ConfigError, Limits,
                          PassIf, PlannerConfig, PrepareSpec, Profile, Project, ReviewerConfig, Routing, RoutingRule, ServerConfig, TestSpec,
                          load_config)
+from orch.home import default_data_dir
 from orch.locks import FileLock, LockError, read_bytes_with_retry
 
 KeyPath = tuple[str | int, ...]
@@ -81,12 +83,10 @@ def _changes(before: Any, after: Any, path: KeyPath = ()) -> Iterator[KeyPath]:
 
 def _end(node: Node) -> int:
     """Block collections' parser end marks include *following* comments/indentation."""
-    from ruamel.yaml.nodes import MappingNode, SequenceNode
-
-    if isinstance(node, MappingNode) and not node.flow_style and node.value:
+    if node.id == "mapping" and not node.flow_style and node.value:
         key, value = node.value[-1]
         return key.end_mark.index if _implicit_null(value) else _end(value)
-    if isinstance(node, SequenceNode) and not node.flow_style and node.value:
+    if node.id == "sequence" and not node.flow_style and node.value:
         return _end(node.value[-1])
     return node.end_mark.index
 
@@ -108,15 +108,11 @@ def _reindent(fragment: str, delta: int) -> str:
 
 
 def _block(node: Node) -> bool:
-    from ruamel.yaml.nodes import MappingNode, SequenceNode
-
-    return isinstance(node, (MappingNode, SequenceNode)) and not node.flow_style
+    return node.id in ("mapping", "sequence") and not node.flow_style
 
 
 def _implicit_null(node: Node) -> bool:
-    from ruamel.yaml.nodes import ScalarNode
-
-    return isinstance(node, ScalarNode) and node.value == "" and node.tag.endswith(":null")
+    return node.id == "scalar" and node.value == "" and node.tag.endswith(":null")
 
 
 def _entry_end(text: str, key: Node, value: Node) -> int:
@@ -132,9 +128,7 @@ def _sequence_start(text: str, item: Node, column: int) -> int:
 
 
 def _item_identity(node: Node) -> str:
-    from ruamel.yaml.nodes import MappingNode
-
-    if isinstance(node, MappingNode):
+    if node.id == "mapping":
         for key, value in node.value:
             if key.value in ("name", "use"):
                 return str(value.value)
@@ -144,10 +138,8 @@ def _item_identity(node: Node) -> str:
 def _flow_edits(old: MappingNode | SequenceNode, new: MappingNode | SequenceNode,
                 before: str, after: str, old_data: Any, new_data: Any) -> Iterator[tuple[int, int, str]]:
     """Edit comma-delimited entries without re-emitting their neighbours."""
-    from ruamel.yaml.nodes import MappingNode
-
     def entries(node: MappingNode | SequenceNode) -> list[tuple[str, Node, Node]]:
-        if isinstance(node, MappingNode):
+        if node.id == "mapping":
             return [(key.value, key, value) for key, value in node.value]
         return [(_item_identity(item), item, item) for item in node.value]
 
@@ -157,7 +149,7 @@ def _flow_edits(old: MappingNode | SequenceNode, new: MappingNode | SequenceNode
         if op == "equal":
             for index in range(j - i):
                 key, _, value = left[i + index]
-                k, n = (key, key) if isinstance(old, MappingNode) else (i + index, a + index)
+                k, n = (key, key) if old.id == "mapping" else (i + index, a + index)
                 yield from _source_edits(value, right[a + index][2], before, after, old_data[k], new_data[n])
             continue
         fragment = ", ".join(after[key.start_mark.index:_end(value)] for _, key, value in right[a:b])
@@ -208,11 +200,9 @@ def _sequence_edits(old: SequenceNode, new: SequenceNode, before: str,
 def _source_edits(old: Node, new: Node, before: str, after: str,
                   old_data: Any, new_data: Any) -> Iterator[tuple[int, int, str]]:
     """Transfer edited YAML tokens into the original source, preserving gaps verbatim."""
-    from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
-
     if next(_changes(old_data, new_data), None) is None:
         return
-    if isinstance(old, MappingNode) and isinstance(new, MappingNode):
+    if old.id == "mapping" and new.id == "mapping":
         left = {k.value: (k, v) for k, v in old.value}
         right = {k.value: (k, v) for k, v in new.value}
         if old.flow_style and new.flow_style and left.keys() != right.keys():
@@ -223,14 +213,14 @@ def _source_edits(old: Node, new: Node, before: str, after: str,
                 if key in right:
                     nk, nv = right[key]
                     if not old.flow_style and (_block(v) != _block(nv) or _implicit_null(v) != _implicit_null(nv)
-                            or (isinstance(v, ScalarNode) and isinstance(nv, ScalarNode)
+                            or (v.id == "scalar" and nv.id == "scalar"
                                 and (v.style in ("|", ">")) != (nv.style in ("|", ">")))):
                         # Inline-to-block transitions also change the whitespace after the colon.
                         start = before.index(":", k.end_mark.index) + 1
                         nstart = after.index(":", nk.end_mark.index) + 1
                         fragment = after[nstart:_entry_end(after, nk, nv)]
                         end = _entry_end(before, k, v)
-                        if isinstance(nv, ScalarNode) and nv.style in ("|", ">") and isinstance(v, ScalarNode):
+                        if nv.id == "scalar" and nv.style in ("|", ">") and v.id == "scalar":
                             comment = before[_end(v):end].rstrip("\n")
                             if comment.lstrip().startswith("#"):
                                 header, separator, body = fragment.partition("\n")
@@ -250,7 +240,7 @@ def _source_edits(old: Node, new: Node, before: str, after: str,
                 separator = "\n" if insert and before[insert - 1] != "\n" else ""
                 yield insert, insert, separator + " " * indent + _reindent(fragment, indent - k.start_mark.column)
             return
-    if isinstance(old, SequenceNode) and isinstance(new, SequenceNode):
+    if old.id == "sequence" and new.id == "sequence":
         if len(old.value) == len(new.value):
             for i, (a, b) in enumerate(zip(old.value, new.value)):
                 yield from _source_edits(a, b, before, after, old_data[i], new_data[i])
@@ -261,7 +251,7 @@ def _source_edits(old: Node, new: Node, before: str, after: str,
         if old.flow_style and new.flow_style:
             yield from _flow_edits(old, new, before, after, old_data, new_data)
             return
-    if isinstance(old, ScalarNode) and isinstance(new, ScalarNode) and (old.tag, old.value) == (new.tag, new.value):
+    if old.id == "scalar" and new.id == "scalar" and (old.tag, old.value) == (new.tag, new.value):
         return
     start, end = old.start_mark.index, _end(old)
     fragment = after[new.start_mark.index:_end(new)]
@@ -287,12 +277,10 @@ def _temporary(path: Path, text: str) -> Iterator[Path]:
         Path(stream.name).unlink(missing_ok=True)
 
 
-class ConfigDoc:
-    """Pending YAML values and the exact bytes against which they will be reviewed."""
+class ConfigFile:
+    """Validate and atomically save changes against the exact bytes reviewed."""
 
     def __init__(self, path: Path, raw: bytes) -> None:
-        from ruamel.yaml.comments import CommentedMap
-
         self.path = path
         self.sha256 = sha256(raw).hexdigest()
         self.original = raw.decode("utf-8")
@@ -300,6 +288,99 @@ class ConfigDoc:
         self.encoding = "utf-8-sig" if self.bom else "utf-8"
         self.newline = "\r\n" if b"\r\n" in raw else "\n"
         self.source = self.original.removeprefix("\ufeff").replace("\r\n", "\n")
+
+    def render_data(self, data: dict[str, Any]) -> str:
+        """Use PyYAML nodes for core-only installs. Transfer only changed tokens."""
+        import yaml
+
+        def match_style(old: yaml.Node, new: yaml.Node) -> None:
+            if isinstance(old, yaml.MappingNode) and isinstance(new, yaml.MappingNode):
+                new.flow_style = old.flow_style
+                original = {k.value: v for k, v in old.value}
+                for key, child in new.value:
+                    if key.value in original:
+                        match_style(original[key.value], child)
+            elif isinstance(old, yaml.SequenceNode) and isinstance(new, yaml.SequenceNode):
+                new.flow_style = old.flow_style
+                for left, right in zip(old.value, new.value):
+                    match_style(left, right)
+
+        old = yaml.compose(self.source, Loader=SafeLoader)
+        new = yaml.compose(yaml.safe_dump(data, sort_keys=False), Loader=SafeLoader)
+        match_style(old, new)
+        dumped = yaml.serialize(new, allow_unicode=True, width=2**31 - 1)
+        return self._apply(_source_edits(old, yaml.compose(dumped, Loader=SafeLoader),
+                                         self.source, dumped, yaml.safe_load(self.source), data))
+
+    def _apply(self, edits: Iterator[tuple[int, int, str]]) -> str:
+        result = self.source
+        # YAML aliases can point to the same source token from several paths.
+        for start, end, value in reversed(sorted(dict.fromkeys(edits), key=lambda edit: edit[0])):
+            result = result[:start] + value + result[end:]
+        return ("\ufeff" if self.bom else "") + result.replace("\n", self.newline)
+
+    def validate(self, text: str) -> list[str]:
+        try:
+            with _temporary(self.path, text) as tmp:
+                try:
+                    load_config(tmp)
+                except ConfigError as exc:
+                    return [str(exc).replace(str(tmp), str(self.path))]
+        except OSError as exc:
+            return [f"{self.path}: {exc}"]
+        return []
+
+    def diff(self, text: str) -> str:
+        return "\n".join(unified_diff(self.original.splitlines(), text.splitlines(),
+                                      "a/" + self.path.name, "b/" + self.path.name, lineterm=""))
+
+    def changed_on_disk(self) -> bool:
+        try:
+            return sha256(read_bytes_with_retry(self.path)).hexdigest() != self.sha256
+        except FileNotFoundError:
+            return True
+
+    def save(self, text: str, *, backup_dir: Path) -> None:
+        try:
+            with FileLock(self.path.with_name("." + self.path.name + ".lock"), timeout=2) as lock:
+                if not lock.acquired:
+                    raise ConfigError(f"{self.path}: another save is in progress")
+                self._save_locked(text, backup_dir)
+        except LockError as exc:
+            raise ConfigError(str(exc)) from exc
+
+    def _save_locked(self, text: str, backup_dir: Path) -> None:
+        def check_disk() -> None:
+            if self.changed_on_disk():
+                raise ConfigError(f"{self.path}: changed on disk — reload")
+        check_disk()
+        errors = self.validate(text)
+        if errors:
+            raise ConfigError("\n".join(errors))
+        saved = type(self)(self.path, text.encode("utf-8"))
+        with _temporary(self.path, text) as tmp:
+            shutil.copymode(self.path, tmp)
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            backup = backup_dir / f"orch.yaml.{stamp}"
+            check_disk()
+            backup.write_bytes(self.original.encode("utf-8"))
+            check_disk()
+            os.replace(tmp, self.path)
+        self.__dict__.update(vars(saved))
+        backups = sorted(p for p in backup_dir.glob("orch.yaml.*")
+                         if re.fullmatch(r"orch\.yaml\.\d{8}T\d{6}\.\d{6}Z", p.name))
+        for old in backups[:-20]:
+            old.unlink(missing_ok=True)
+
+
+class ConfigDoc(ConfigFile):
+    """Source-preserving YAML edits for existing settings and projects."""
+
+    def __init__(self, path: Path, raw: bytes) -> None:
+        from ruamel.yaml.comments import CommentedMap
+
+        super().__init__(path, raw)
         self.data = _yaml().load(self.source)
         if not isinstance(self.data, CommentedMap):
             raise ConfigError(f"{path}: config must be a mapping")
@@ -323,7 +404,7 @@ class ConfigDoc:
         """Schema defaults in their on-disk representation (before path expansion)."""
         match path:
             case ("server", "data_dir"):
-                return "~/.orch"
+                return default_data_dir(self.path)
             case ("server", _):
                 schema = ServerConfig
             case ("autopilot", _):
@@ -442,65 +523,7 @@ class ConfigDoc:
         dumped = stream.getvalue()
         node = _yaml().compose(dumped)
         edits = list(_source_edits(self._original_node, node, self.source, dumped, self._original_data, self.data))
-        result = self.source
-        # YAML aliases can point to the same source token from several paths.
-        for start, end, value in reversed(sorted(dict.fromkeys(edits), key=lambda edit: edit[0])):
-            result = result[:start] + value + result[end:]
-        return ("\ufeff" if self.bom else "") + result.replace("\n", self.newline)
-
-    def validate(self, text: str) -> list[str]:
-        try:
-            with _temporary(self.path, text) as tmp:
-                try:
-                    load_config(tmp)
-                except ConfigError as exc:
-                    return [str(exc).replace(str(tmp), str(self.path))]
-        except OSError as exc:
-            return [f"{self.path}: {exc}"]
-        return []
-
-    def diff(self, text: str) -> str:
-        return "\n".join(unified_diff(self.original.splitlines(), text.splitlines(),
-                                      "a/" + self.path.name, "b/" + self.path.name, lineterm=""))
-
-    def changed_on_disk(self) -> bool:
-        try:
-            return sha256(read_bytes_with_retry(self.path)).hexdigest() != self.sha256
-        except FileNotFoundError:
-            return True
-
-    def save(self, text: str, *, backup_dir: Path) -> None:
-        try:
-            with FileLock(self.path.with_name("." + self.path.name + ".lock"), timeout=2) as lock:
-                if not lock.acquired:
-                    raise ConfigError(f"{self.path}: another save is in progress")
-                self._save_locked(text, backup_dir)
-        except LockError as exc:
-            raise ConfigError(str(exc)) from exc
-
-    def _save_locked(self, text: str, backup_dir: Path) -> None:
-        def check_disk() -> None:
-            if self.changed_on_disk():
-                raise ConfigError(f"{self.path}: changed on disk — reload")
-        check_disk()
-        errors = self.validate(text)
-        if errors:
-            raise ConfigError("\n".join(errors))
-        saved = ConfigDoc(self.path, text.encode("utf-8"))
-        with _temporary(self.path, text) as tmp:
-            shutil.copymode(self.path, tmp)
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-            backup = backup_dir / f"orch.yaml.{stamp}"
-            check_disk()
-            backup.write_bytes(self.original.encode("utf-8"))
-            check_disk()
-            os.replace(tmp, self.path)
-        self.__dict__.update(vars(saved))
-        backups = sorted(p for p in backup_dir.glob("orch.yaml.*")
-                         if re.fullmatch(r"orch\.yaml\.\d{8}T\d{6}\.\d{6}Z", p.name))
-        for old in backups[:-20]:
-            old.unlink(missing_ok=True)
+        return self._apply(edits)
 
 
 class GitStatus(TypedDict):
@@ -509,7 +532,8 @@ class GitStatus(TypedDict):
 
 
 def _git(path: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git.exe" if os.name == "nt" else "git", "--literal-pathspecs", *args],
+    git = programs.require("git.exe" if os.name == "nt" else "git")
+    return subprocess.run([git, "--literal-pathspecs", *args],
                           cwd=path.parent, encoding="utf-8", errors="replace", capture_output=True,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 

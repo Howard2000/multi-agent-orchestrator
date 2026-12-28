@@ -43,6 +43,7 @@ class TaskStats:
     rejection_categories: dict[str, int] = field(default_factory=dict)
     lessons: list[str] = field(default_factory=list)
     rejection_events: list[RejectionEvent] = field(default_factory=list)
+    model_settings: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -63,6 +64,7 @@ class GroupStats:
     failed_builds_per_merged: float | None
     escalated: int
     total_tokens: int | float
+    model_settings: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _number(value: object) -> int | float:
@@ -139,6 +141,8 @@ def task_stats(record: TaskRecord) -> TaskStats:
         failed_builds=sum(_number(event.get("exit")) != 0 or event.get("timed_out") is True for event in builds),
         builds=len(builds),
         wall_s=_wall_time(events),
+        model_settings=sorted({(turn["model"], turn["effort"]) for turn in turns
+                               if isinstance(turn.get("model"), str) and isinstance(turn.get("effort"), str)}),
         rejection_categories=dict(Counter(category for event in rejections for category in event["categories"])),
         lessons=[lesson for event in rejections if (lesson := event["lesson"]) is not None],
         rejection_events=rejections,
@@ -168,6 +172,7 @@ def _group(tasks: list[TaskStats], key: dict[str, str]) -> GroupStats:
         failed_builds_per_merged=mean(task.failed_builds for task in merged) if merged else None,
         escalated=sum(task.escalated for task in merged),
         total_tokens=sum(task.tokens_billable for task in tasks),
+        model_settings=sorted({pair for task in tasks for pair in task.model_settings}),
     )
 
 

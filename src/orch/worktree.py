@@ -11,6 +11,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
+from orch import programs
+
 
 ORCH_TMP = ".orch-tmp"
 class SandboxDelete(Protocol):
@@ -23,13 +25,14 @@ class WorktreeError(Exception):
 
 def _git_bytes(args: list[str], cwd: Path, allowed: set[int] | None, *, index: Path | None = None,
                on_spawn: Callable[[int], None] | None = None) -> bytes:
-    command = ["git.exe", "-c", "core.quotepath=false", *args]
+    command = ["git.exe" if os.name == "nt" else "git", "-c", "core.quotepath=false", *args]
     env = None if index is None else {**os.environ, "GIT_INDEX_FILE": str(index)}
     try:
+        argv = [programs.require(command[0], env), *command[1:]]
         if on_spawn is None:
-            result = subprocess.run(command, cwd=cwd, capture_output=True, env=env)
+            result = subprocess.run(argv, cwd=cwd, capture_output=True, env=env)
         else:
-            with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as child:
+            with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as child:
                 try:
                     on_spawn(child.pid)
                 except BaseException:

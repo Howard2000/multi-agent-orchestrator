@@ -20,8 +20,8 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 import webbrowser
 
-from orch import __version__, autopilot, integration, ops, scheduler
-from orch.config import Config, ConfigError
+from orch import __version__, autopilot, home, integration, ops, scheduler
+from orch.config import Config, ConfigError, load_config
 from orch.launch import launch_driver
 from orch.locks import FileLock
 from orch.ops import Launch
@@ -216,7 +216,10 @@ def make_server(config: Config, *, host: str, port: int, static_dir: Path | None
                     body = self.write_body({"spec": str, "profile": str, "base_branch": str, "ignore_deps": bool})
                     if not body.get("spec") or "\x00" in body["spec"]:
                         raise api.APIError(400, "Expected a task spec path")
-                    result = ops.submit(config, store, Path(body.pop("spec")), launch=active_launch, by=by, **body)
+                    current = load_config(config.path) if home.is_home_config(config.path) else config
+                    if current.server.data_dir.resolve() != config.server.data_dir.resolve():
+                        raise ConfigError("server.data_dir changed. Restart the server before submitting tasks.")
+                    result = ops.submit(current, store, Path(body.pop("spec")), launch=active_launch, by=by, **body)
                 elif action == "schedule":
                     self.write_body({})
                     result = ops.schedule_now(config, store, launch=active_launch)

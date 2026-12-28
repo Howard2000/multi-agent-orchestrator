@@ -59,6 +59,9 @@ def test_msbuild(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, found: bool) -
     (folder / "App Name.sln").touch()
     monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path))
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".EXE")
+    monkeypatch.chdir(folder)
+    (folder / "vswhere.exe").touch(mode=0o755)
     exe = tmp_path / "vswhere.exe"
     msbuild = tmp_path / "Visual Studio" / "MSBuild.exe"
     if found:
@@ -143,6 +146,13 @@ def test_cli(config_path: Path, tmp_path: Path, identity: None, monkeypatch: pyt
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert cli.main(new) == 2 and "--yes" in capsys.readouterr().err
     assert not (tmp_path / "app").exists() and original == config_path.read_bytes()
+    for args in (new, [*prefix, "add", "demo", "--repo", str(tmp_path)]):
+        assert cli.main([*args, "--yes"]) == 2
+        assert "approvals.allow_yes" in capsys.readouterr().err
+        assert config_path.read_bytes() == original
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(text.replace("projects:", "approvals: {allow_yes: true}\nprojects:"), encoding="utf-8")
+    original = config_path.read_bytes()
     assert cli.main([*new, "--yes", "--test", "missing-command"]) == 2
     assert not (tmp_path / "app").exists()
     assert cli.main([*new, "--yes", "--json"]) == 0
@@ -169,6 +179,8 @@ def test_cli(config_path: Path, tmp_path: Path, identity: None, monkeypatch: pyt
 
 
 def test_lazy_dependencies(config_path: Path, tmp_path: Path, identity: None) -> None:
+    with config_path.open("a", encoding="utf-8") as output:
+        output.write("approvals: {allow_yes: true}\n")
     script = """
 import sys
 class Block:
@@ -183,7 +195,7 @@ sys.exit(main(sys.argv[1:]))
     p = subprocess.run([sys.executable, "-c", script, "--config", str(config_path), "project", "new", "app",
                         "--path", str(tmp_path), "--yes"], capture_output=True, text=True, encoding="utf-8")
     assert p.returncode == 2
-    assert p.stderr.strip() == 'orch project needs the optional dependency: pip install "orch[tui]"'
+    assert p.stderr.strip() == "orch project needs ruamel.yaml. Run scripts/install.ps1 or uv sync in a clone."
     assert not (tmp_path / "app").exists()
     pytest.importorskip("ruamel.yaml")
     cli_only = script.replace("('textual', 'ruamel')", "('textual',)")
@@ -215,3 +227,18 @@ def test_snippet_paths_use_forward_slashes(tmp_path: Path) -> None:
     snippet = setup.project_snippet("app", tmp_path / "repo", "main", guess)
     assert "\\" not in snippet["repo"] and "\\" not in snippet["worktree_root"]
     assert snippet["repo"] == (tmp_path / "repo").resolve().as_posix()
+
+
+@pytest.mark.parametrize("directory", [None, "projects/demo", "planning"])
+def test_planning_preview(config_path: Path, directory: str | None) -> None:
+    overrides = {"planning_dir": directory} if directory else {}
+    snippet = setup.project_snippet("demo", config_path.parent, "main", setup.BuildGuess("none"), **overrides)
+    pending = setup.pending_planning(config_path, "demo", snippet.get("planning_dir"))
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    data["projects"]["demo"] = snippet
+    config_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    project = load_config(config_path).project("demo")
+    assert pending == [project.tasks_dir, project.notes_dir, project.plan_path, project.standing_rules]
+    assert setup.scaffold_planning(config_path, "demo") == pending
+    assert project.standing_rules is not None and project.standing_rules.is_file()
+    assert setup.pending_planning(config_path, "demo") == []

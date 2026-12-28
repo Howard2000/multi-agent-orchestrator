@@ -11,6 +11,17 @@ from orch.config import BuildSpec, CheckSpec, PassIf, PlannerConfig, PrepareSpec
 from orch.workers import get_worker, merge_env
 
 
+def test_approval_settings(data: dict, tmp_path: Path) -> None:
+    source = tmp_path / "orch.yaml"
+    assert not parse_config(data, source).approvals.allow_yes
+    data["approvals"] = {"allow_yes": True}
+    assert parse_config(data, source).approvals.allow_yes
+    for invalid in ({"allow_yes": "true"}, {"allow_yes": 1}, {"allow": True}):
+        data["approvals"] = invalid
+        with pytest.raises(ConfigError, match="approvals"):
+            parse_config(data, source)
+
+
 def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from orch import cli
 
@@ -37,6 +48,7 @@ def test_default_config_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ORCH_HOME", str(tmp_path / "home"))
 
 
 @pytest.fixture
@@ -1048,3 +1060,12 @@ def test_prepare_inputs(project_data: dict, tmp_path: Path, value: object) -> No
     project_data["projects"]["demo"]["prepare"] = [{"cmd": "{python} demo.py", "inputs": value}]
     with pytest.raises(ConfigError, match=r"projects.demo.prepare\[0\].inputs"):
         parse_config(project_data, tmp_path / "orch.yaml")
+
+
+@pytest.mark.parametrize("settings", [{}, {"model": "demo"}, {"effort": "high"}])
+def test_optional_profile_settings(data: dict, tmp_path: Path, settings: dict[str, str]) -> None:
+    data["profiles"]["default"] = settings
+    profile = parse_config(data, tmp_path / "orch.yaml").profile("default")
+    assert profile.model == settings.get("model") and profile.effort == settings.get("effort")
+    assert profile.model_label == settings.get("model", "default")
+    assert profile.effort_label == settings.get("effort", "default")

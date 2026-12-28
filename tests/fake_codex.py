@@ -71,7 +71,7 @@ def main() -> int:
     if argv and argv[0] == "sandbox":
         assert argv[1:2] == ["-c"] and argv[2].startswith("sandbox_mode=")
         assert argv[3] == "--"
-        if argv[4:] == ["whoami"]:
+        if len(argv) == 5 and Path(argv[4]).name.lower() in {"whoami", "whoami.exe"}:
             if os.environ.get("FAKE_CODEX_PREFLIGHT_FAIL"):
                 print("Sandbox users missing or incompatible", file=sys.stderr)
                 return 1
@@ -93,7 +93,7 @@ def main() -> int:
         remaining = remaining[1:]
     parser = argparse.ArgumentParser()
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("-m", required=True)
+    parser.add_argument("-m")
     parser.add_argument("-c", action="append", default=[])
     parser.add_argument("-o", type=Path, required=True)
     parser.add_argument("--cd", type=Path)

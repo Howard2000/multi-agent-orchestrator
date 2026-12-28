@@ -22,12 +22,13 @@ from urllib.parse import urlsplit
 import psutil
 import yaml
 
-from orch import __version__, autopilot, integration, open_issues, ops, packs, planner, rejections, stats, winfocus
+from orch import __version__, approval_request, autopilot, confirm, home, integration, onboarding, open_issues, ops
+from orch import agent_setup, guide, packs, planner, programs, rejections, stats, upgrade, winfocus
 from orch.agy_setup import setup_agy
 from orch.claude_setup import SetupError, orch_command_prefix, setup_claude
 from orch.config import MERGE_METHODS, Config, ConfigError, Project, load_config
 from orch.events import EventLog
-from orch.launch import background_options, console_python, launch_driver as _launch_driver
+from orch.launch import background_options, console_python, launch_driver as _launch_driver, spawn_breakaway
 from orch.locks import LockError
 from orch.doctor import DoctorError, DoctorReport, run_doctor
 from orch.pipeline import RunOptions, drive_task, run_task
@@ -38,7 +39,7 @@ from orch.plan.model import PlanError, load_plan
 from orch.plan.progress import collect_progress
 from orch.proc import process_created
 from orch.quota import RemainingQuota, clear_worker, worker_blocks
-from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, schedule
+from orch.scheduler import RUNNING_STATES, WAITING_STATES, SchedulerError, driver_alive, matches_config, schedule
 from orch.server_state import ServerError, ServerState, live_process, read_state
 from orch.states import State, TERMINAL
 from orch.store import StoreError, TaskRecord, TaskStore
@@ -67,17 +68,49 @@ class _ConsoleStore(TaskStore):
 
 
 def _default_config_path() -> Path:
-    """Look in the current directory, then at the package's repository root."""
-    local = Path("orch.yaml")
-    if local.is_file():
-        return local
-    repository = Path(__file__).resolve().parents[2] / "orch.yaml"
-    if repository.is_file():
-        return repository
-    raise ConfigError(
-        f"No config found at {local.resolve()} or {repository}; "
-        "use --config or the ORCH_CONFIG environment variable."
-    )
+    return home.default_config_path(Path(__file__))
+
+
+def _infer_project(config: Config, *, allow_outside: bool = False) -> str | None:
+    matches = home.matching_projects(config)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and allow_outside:
+        return None
+    reason = "Multiple projects match" if matches else "No project matches"
+    raise ConfigError(f"{reason} {Path.cwd()}. Specify a project. Configured projects: "
+                      + (", ".join(config.projects) or "(none)"))
+
+
+def _overview(config: Config) -> int:
+    matches = home.matching_projects(config)
+    if len(matches) != 1:
+        if matches:
+            print("Multiple projects match this repository. Specify a project name.")
+        print("Configured projects:")
+        for project in config.projects.values():
+            print(f"  {project.name}  {project.repo}")
+        if not config.projects:
+            print("  (none)  Run orch project add demo --repo . in a Git repository.")
+        return 0
+
+    name = matches[0]
+    print(f"Project: {name}")
+    running = [run["milestone"] for run in autopilot.list_runs(config, name)
+               if run["status"] == "running" and not run.get("dead")]
+    print("Running milestone: " + (", ".join(running) or "(none)"))
+    attention = {State.AWAITING_REVIEW, State.AWAITING_HUMAN, State.FAILED, State.APPROVED}
+    tasks = [record for record in TaskStore(config.server.data_dir).list()
+             if record.meta["project"] == name and record.state in attention and matches_config(config, record)]
+    print("Needs attention: " + (", ".join(f"{r.id} ({r.state.value})" for r in tasks) or "(none)"))
+    commands = []
+    if tasks:
+        commands.append(f"orch report {tasks[0].id}")
+    if running:
+        commands.append("orch autopilot status")
+    commands.extend(["orch progress", "orch handoff"])
+    print("Next:", *commands[:3], sep="\n  ")
+    return 0
 
 
 def _json(value: Any) -> str:
@@ -264,7 +297,28 @@ def _print_explanation(entry: dict[str, Any]) -> None:
         print(f"  {prefix}{suggestion['command']}")
 
 
-def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespace) -> int:
+def _ask(expected: str, action: str, window: approval_request.Window | None = None) -> None:
+    if window:
+        window.check_pending()
+    try:
+        confirm.require_person(f"Type {expected} to {action}: ", expected)
+    except confirm.Declined as exc:
+        outcome = {"approve": "approved", "merge": "merged", "accept": "accepted",
+                   "start": "started", "resume": "resumed"}[action]
+        raise confirm.Declined(f"not {outcome}: {exc}") from exc
+    if window:
+        window.begin()
+
+
+def _milestone_event(config: Config, args: argparse.Namespace) -> None:
+    directory = autopilot.run_directory(config, args.project, args.goal)
+    EventLog(directory / "events.jsonl", args.goal).append(
+        "human", by="cli", action=args.autopilot_command, requested=True,
+    )
+
+
+def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespace,
+                       window: approval_request.Window | None = None) -> int:
     action = args.autopilot_command
     if action in {"show", "accept"}:
         branch = integration.milestone_branch(config, args.project, args.goal)
@@ -276,15 +330,12 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
         if action == "show":
             return 0
         if not args.yes:
-            if not sys.stdin.isatty():
-                raise integration.IntegrationError("not accepted: non-TTY stdin requires --yes")
-            try:
-                confirmed = input(f"Type {args.goal} to accept: ")
-            except EOFError:
-                confirmed = ""
-            if confirmed != args.goal:
-                raise integration.IntegrationError("not accepted: milestone id did not match")
+            kind = "partial milestone" if args.partial else "milestone"
+            print(f"This accepts {kind} {view['milestone']} in {view['project']} and merges it into {view['base_branch']}.")
+            _ask(args.goal, "accept", window)
         result = integration.accept(config, store, args.project, branch, by="cli", partial=args.partial)
+        if window:
+            _milestone_event(config, args)
         print(f"Merged {result['merge_commit']} in {result['merge_dir']}")
         for deleted in result["deleted_branches"]:
             print(f"Deleted branch {deleted}")
@@ -301,7 +352,10 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
             if run["dead"]:
                 run["status"] = "dead"
             if run["status"] in {"stopped", "completed"}:
-                base = run.get("base_branch") or config.project(run["project"]).base_branch
+                project = config.projects.get(run["project"])
+                base = run.get("base_branch") or (project.base_branch if project else None)
+                if not base:
+                    continue
                 branch = run["branch"]
                 run["review_commands"] = [f"git log --oneline {base}..{branch}",
                                           f"git diff --stat {base}...{branch}"]
@@ -327,12 +381,18 @@ def _autopilot_command(config: Config, store: TaskStore, args: argparse.Namespac
                 for command in run.get("review_commands", []):
                     print(f"  {command}")
         return 0
+    if not args.yes:
+        confirm.require_console(sys.stdout)
+        print(autopilot.launch_preview(config, args.project, args.goal, action))
+        _ask(args.goal, action, window)
     if args.foreground:
         state = autopilot.run(config, args.project, args.goal, mode=action,
                               launch=lambda record: _launch_driver(config, record))
         print(f"{state.project}/{state.milestone}  {state.branch}  {state.status}  {state.stop_reason}")
         return 0 if state.status == "completed" else 1
     directory, state = autopilot.launch_background(config, args.project, args.goal, resume=action == "resume")
+    if window:
+        _milestone_event(config, args)
     print(f"{directory}  branch={state.branch}  pid={state.pid}")
     return 0
 
@@ -408,27 +468,21 @@ def _sandbox_delete(config: Config, project: Project) -> SandboxDelete | None:
     return ops.sandbox_delete(config, project, worker_factory=get_worker)
 
 
-def _confirm_approval(task_id: str) -> None:
-    try:
-        confirmed = input(f"Type {task_id} to approve: ")
-    except EOFError:
-        confirmed = ""
-    if confirmed != task_id:
-        raise StoreError("not approved")
-
-
-def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Namespace) -> int:
-    if not args.yes and not sys.stdin.isatty():
-        raise StoreError("not approved: non-TTY stdin requires --yes")
+def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Namespace,
+             window: approval_request.Window | None = None) -> int:
+    if not args.yes:
+        confirm.require_console(sys.stdout)
     if args.dependencies:
         decision, stat = ops.dependency_preview(config, store, task_id)
         print(f"{task_id}: changed dependency inputs: {', '.join(decision.changed_inputs)}")
         print(stat)
         if not args.yes:
-            _confirm_approval(task_id)
+            project = store.load(task_id).meta["project"]
+            print(f"This accepts the dependency changes for {task_id} in {project} and re-verifies the task.")
+            _ask(task_id, "approve", window)
         submitted = ops.accept_dependencies(config, store, task_id, digest=decision.digest, by="cli",
                                             launch=lambda candidate: _launch_driver(config, candidate),
-                                            run_schedule=schedule)
+                                            run_schedule=schedule, requested=window is not None)
         _submitted(submitted, False)
         return 0
     preview = ops.approval_preview(config, store, task_id, mark_merged=args.mark_merged, commit=args.commit)
@@ -438,10 +492,15 @@ def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Name
     for finding in preview.findings:
         print(f"Approval permits · {finding.text}")
     if not args.yes:
-        _confirm_approval(task_id)
+        if args.mark_merged:
+            print(f"This marks {task_id} in {preview.project} as already merged into {preview.base_branch}.")
+        else:
+            merge = f" and merges it into {preview.base_branch}" if args.merge else ""
+            print(f"This approves {task_id} in {preview.project}{merge}.")
+        _ask(task_id, "approve", window)
     result = ops.approve(config, store, task_id, merge=args.merge, mark_merged=args.mark_merged,
                          commit=args.commit, keep_worktree=args.keep_worktree, message=args.message,
-                         permits=preview.permits, by="cli",
+                         permits=preview.permits, by="cli", requested=window is not None,
                          services=ops.ApprovalServices(export_commit_patch, remove_worktree,
                                                        write_task_note, _sandbox_delete))
     if result.marked_merged:
@@ -457,8 +516,8 @@ def _approve(config: Config, store: TaskStore, task_id: str, args: argparse.Name
 
 
 def _merge(config: Config, store: TaskStore, task_id: str, args: argparse.Namespace) -> int:
-    if not args.yes and not sys.stdin.isatty():
-        raise StoreError("not merged: non-TTY stdin requires --yes")
+    if not args.yes:
+        confirm.require_console(sys.stdout)
     preview = ops.merge_preview(config, store, task_id)
     print(f"{task_id}: {preview.branch} → {preview.base_branch} ({args.method or preview.merge_method})")
     print(f"Merge directory: {preview.merge_dir} (on {preview.current_branch or 'detached HEAD'})")
@@ -466,12 +525,9 @@ def _merge(config: Config, store: TaskStore, task_id: str, args: argparse.Namesp
         print(preview.not_ready_reason)
     print(preview.diffstat)
     if not args.yes:
-        try:
-            confirmed = input(f"Type {task_id} to merge: ")
-        except EOFError:
-            confirmed = ""
-        if confirmed != task_id:
-            raise StoreError("not merged")
+        project = store.load(task_id).meta["project"]
+        print(f"This merges {task_id} in {project} into {preview.base_branch}.")
+        _ask(task_id, "merge")
     result = ops.merge(config, store, task_id, method=args.method, by="cli")
     print(f"Merged: {result.merge_commit} in {result.merge_dir}")
     return 0
@@ -507,16 +563,7 @@ def _clean(config: Config, record: TaskRecord, args: argparse.Namespace) -> int:
 
 
 def _spawn_server(command: Sequence[str], log: BinaryIO) -> subprocess.Popen[bytes]:
-    options = dict(background_options(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-    if sys.platform == "win32":
-        options["creationflags"] |= subprocess.CREATE_BREAKAWAY_FROM_JOB
-    try:
-        return subprocess.Popen(command, **options)
-    except PermissionError as exc:
-        if sys.platform != "win32" or exc.winerror != 5:
-            raise
-        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
-        return subprocess.Popen(command, **options)
+    return spawn_breakaway(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **background_options())
 
 
 _RESTART_TIMEOUT = 30.0
@@ -685,7 +732,7 @@ def _server_autostart(config: Config, action: str) -> int:
         args = ["/Delete", "/F", "/TN", "orch-server"]
     else:
         args = ["/Query", "/TN", "orch-server"]
-    result = subprocess.run(["schtasks", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    result = subprocess.run([programs.require("schtasks"), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, errors="replace")
     print(result.stdout, end="", file=sys.stderr if result.returncode else sys.stdout)
     return 2 if result.returncode else 0
@@ -737,7 +784,7 @@ def _server_command(config: Config, args: argparse.Namespace) -> int:
         try:
             check_dependencies()
         except ImportError:
-            print('orch server: tray needs the optional dependency: pip install "orch[app]"; running headless',
+            print("orch server is running headless. Run scripts/install.ps1 to install tray support.",
                   file=sys.stderr)
             tray = False
         except Exception as exc:
@@ -819,16 +866,19 @@ def _doctor_table(report: DoctorReport) -> None:
 
 
 def _project_command(config: Config, args: argparse.Namespace) -> int:
-    from orch.config_doc import ConfigDoc
+    from orch.config_doc import ConfigDoc, ConfigFile
+    from orch.locks import read_bytes_with_retry
     from orch import project_setup as setup
     from orch.worktree import verify_base_branch
 
     try:
-        doc = ConfigDoc.load(config.path)
+        doc: ConfigFile = ConfigDoc.load(config.path)
     except ImportError as exc:
-        if exc.name and exc.name.split(".")[0] == "ruamel":
-            raise ConfigError('orch project needs the optional dependency: pip install "orch[tui]"') from exc
-        raise
+        if not exc.name or exc.name.split(".")[0] != "ruamel":
+            raise
+        if args.project_command != "add" or config.projects or not home.is_home_config(config.path):
+            raise ConfigError("orch project needs ruamel.yaml. Run scripts/install.ps1 or uv sync in a clone.") from exc
+        doc = ConfigFile(config.path.resolve(), read_bytes_with_retry(config.path))
 
     name = args.name
     setup.validate_name(name, config.projects)
@@ -868,20 +918,28 @@ def _project_command(config: Config, args: argparse.Namespace) -> int:
                 raise ConfigError("--test requires NAME=CMD")
             tests.append(dict(name=test_name, cmd=cmd))
         overrides["tests"] = tests
-    snippet = setup.project_snippet(name, repo, base, guess, **overrides)
+    snippet = setup.project_snippet(name, repo, base, guess, config_path=config.path, **overrides)
+    if args.no_scaffold and home.is_home_config(config.path):
+        snippet.pop("standing_rules", None)
     text = setup.preview_project(doc, name, snippet)
-    pending = [] if args.no_scaffold else setup.pending_planning(config.path, name)
+    pending = [] if args.no_scaffold else setup.pending_planning(config.path, name, snippet.get("planning_dir"))
     preview_out = sys.stderr if args.json else sys.stdout
-    print(yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False), end="", file=preview_out)
+    reviewed = onboarding.reviewed_edits(doc, text)
+    if reviewed.projects:
+        print(reviewed.diff, file=preview_out)
+    else:
+        print(yaml.safe_dump({"projects": {name: snippet}}, sort_keys=False), end="", file=preview_out)
     if pending:
         print("Planning paths to create:", *pending, sep="\n", file=preview_out)
     if not args.yes:
-        if not sys.stdin.isatty():
-            raise ConfigError("non-TTY stdin requires --yes")
+        confirm.require_console(preview_out)
+        action = "Create and register" if branch else "Register"
+        print(f"{action} project {name} in {doc.path}.", file=preview_out)
         print("Save this project? [y/N] ", end="", file=preview_out, flush=True)
         if sys.stdin.readline().strip().lower() not in ("y", "yes"):
             raise ConfigError("Project addition cancelled")
     created = setup.save_project(doc, text, name, repo, base, initial_branch=branch, scaffold=not args.no_scaffold)
+    reviewed.approve()
     report = None
     if args.doctor != "none":
         report = run_doctor(load_config(doc.path), name, build=args.doctor == "full")
@@ -948,15 +1006,19 @@ def _stats_command(config: Config, store: TaskStore, args: argparse.Namespace) -
     elif not tasks:
         print("No tasks.")
     else:
+        settings_header = ["MODEL / EFFORT"] if total.model_settings else []
         print("\t".join([*(column.upper() for column in by), "TASKS", "MERGED", "REJECT%",
-                         "TOKENS/MERGED", "WALL/MERGED", "TURNS/MERGED"]))
+                         "TOKENS/MERGED", "WALL/MERGED", "TURNS/MERGED", *settings_header]))
         for group in [*groups, total]:
             key = [group.key[column] for column in by] if group.key else ["TOTAL"] + [""] * (len(by) - 1)
             rate = "-" if group.rejection_rate is None else f"{group.rejection_rate:.0%}"
             tokens = "-" if group.tokens_per_merged is None else str(round(group.tokens_per_merged))
             turns = "-" if group.turns_per_merged is None else f"{group.turns_per_merged:.1f}"
-            print("\t".join([*key, str(group.tasks), str(group.merged), rate, tokens,
-                             _stats_wall_time(group.wall_s_per_merged), turns]))
+            row = [*key, str(group.tasks), str(group.merged), rate, tokens,
+                   _stats_wall_time(group.wall_s_per_merged), turns]
+            if settings_header:
+                row.append(", ".join(f"{m} / {e}" for m, e in group.model_settings) or "-")
+            print("\t".join(row))
     return 0
 
 
@@ -1080,6 +1142,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     autostart.add_argument("action", choices=("enable", "disable", "status"))
     for command in (server, foreground, start, restart, helper, stop, server_status, autostart, web):
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    guidance = commands.add_parser("guide", help="Show the next steps for the current checkout")
+    guidance.add_argument("--json", action="store_true")
+    init = commands.add_parser("init", help="Register this Git repository in the home configuration")
+    init.add_argument("--name")
+    init.add_argument("--base")
+    propose = commands.add_parser("propose", help="Validate and stage a project setup for human review")
+    propose.add_argument("file", type=Path)
     project = commands.add_parser("project", help="Add a repository to the configuration")
     project_commands = project.add_subparsers(dest="project_command", required=True)
     add = project_commands.add_parser("add", help="Configure an existing Git work tree")
@@ -1095,10 +1164,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         command.add_argument("--build")
         command.add_argument("--test", action="append", metavar="NAME=CMD")
         command.add_argument("--no-scaffold", action="store_true")
-        command.add_argument("--doctor", choices=("quick", "full", "none"), default="quick")
+        command.add_argument("--doctor", choices=("quick", "full", "none"))
         command.add_argument("--yes", action="store_true")
         command.add_argument("--json", action="store_true")
         command.add_argument("--config", type=Path, default=argparse.SUPPRESS)
+    agents = commands.add_parser("setup", help="Set up agents for this user")
+    agents.add_argument("--remove", action="store_true", help="Remove unchanged additions made by setup")
+    agents.add_argument("--dry-run", action="store_true", help="List changes without writing")
+    agents.add_argument("--yes", action="store_true", help="Skip the setup question")
+    update = commands.add_parser("upgrade", help="Update a uv tool installation")
+    update.add_argument("--source", help="Wheel file or URL instead of the latest GitHub release")
     setup = commands.add_parser("setup-claude", help="Install the Claude workflow and approval guard")
     setup.add_argument("target", type=Path)
     setup.add_argument("--project", required=True)
@@ -1114,7 +1189,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     run.add_argument("task", type=Path)
     run.add_argument("--profile")
     doctor = commands.add_parser("doctor", help="Probe sandbox build and test capabilities")
-    doctor.add_argument("project")
+    doctor.add_argument("project", nargs="?")
     doctor.add_argument("--profile")
     doctor.add_argument("--no-build", action="store_true")
     doctor.add_argument("--keep-worktree", action="store_true")
@@ -1123,7 +1198,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     status.add_argument("id", nargs="?")
     status.add_argument("--json", action="store_true")
     progress = commands.add_parser("progress", help="Show derived project progress")
-    progress.add_argument("project")
+    progress.add_argument("project", nargs="?")
     progress.add_argument("--json", action="store_true")
     stats_parser = commands.add_parser("stats", help="Show task statistics by profile and tag")
     stats_parser.add_argument("--project", metavar="NAME")
@@ -1133,17 +1208,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     grouping.add_argument("--checks", action="store_true", help="Count runs, failures and flaky passes by check")
     stats_parser.add_argument("--json", action="store_true")
     rejection_parser = commands.add_parser("rejections", help="Show recurring review rejections and suggested rules")
-    rejection_parser.add_argument("project", metavar="PROJECT")
+    rejection_parser.add_argument("project", nargs="?", metavar="PROJECT")
     rejection_parser.add_argument("--since", type=_stats_date, metavar="YYYY-MM-DD")
     rejection_parser.add_argument("--min-tasks", type=int, default=2, metavar="N")
     rejection_parser.add_argument("--json", action="store_true")
     rejection_parser.add_argument("--append-rules", action="store_true")
     handoff = commands.add_parser("handoff", help="Render a project handoff briefing")
-    handoff.add_argument("project")
+    handoff.add_argument("project", nargs="?")
     handoff.add_argument("--recent", type=int, default=5)
     handoff.add_argument("-o", type=Path)
     gantt = commands.add_parser("gantt", help="Export project progress")
-    gantt.add_argument("project")
+    gantt.add_argument("project", nargs="?")
     gantt.add_argument("--format", choices=("mermaid", "csv", "json"), required=True)
     gantt.add_argument("--dialect", choices=("generic", "jira"))
     gantt.add_argument("-o", type=Path)
@@ -1163,7 +1238,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     diff_parser.add_argument("id")
     diff_parser.add_argument("--stat", action="store_true")
     commands.add_parser("abort", help="Abandon a task").add_argument("id")
-    reopen = commands.add_parser("reopen", help="Re-verify a failed task in its existing worktree")
+    reopen = commands.add_parser("reopen", help="Queue a failed task again, reusing its worktree if it already started")
     reopen.add_argument("id")
     reopen.add_argument("--profile", metavar="NAME")
     reopen.add_argument("--reason", default="")
@@ -1186,7 +1261,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     wait.add_argument("--interval", type=float, default=2)
     wait.add_argument("--json", action="store_true")
     issues = commands.add_parser("issues", help="List project issues or close one with a reason")
-    issues.add_argument("project", metavar="PROJECT|close")
+    issues.add_argument("project", nargs="?", metavar="PROJECT|close")
     issues.add_argument("issue_id", nargs="?", metavar="ID")
     issues.add_argument("--milestone")
     issues.add_argument("--all", action="store_true")
@@ -1212,19 +1287,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     auto_commands = auto_parser.add_subparsers(dest="autopilot_command", required=True)
     for action in ("start", "resume"):
         command = auto_commands.add_parser(action)
-        command.add_argument("project")
+        command.add_argument("project", nargs="?")
         command.add_argument("--goal", required=True, metavar="MILESTONE")
         command.add_argument("--foreground", action="store_true")
+        command.add_argument("--yes", action="store_true")
     for action in ("show", "accept"):
         command = auto_commands.add_parser(action)
-        command.add_argument("project")
+        command.add_argument("project", nargs="?")
         command.add_argument("--goal", required=True, metavar="MILESTONE")
         if action == "show":
             command.add_argument("--json", action="store_true")
         else:
             command.add_argument("--partial", action="store_true")
             command.add_argument("--yes", action="store_true")
-    auto_commands.add_parser("stop").add_argument("project")
+    auto_commands.add_parser("stop").add_argument("project", nargs="?")
     auto_status = auto_commands.add_parser("status")
     auto_status.add_argument("project", nargs="?")
     auto_status.add_argument("--json", action="store_true")
@@ -1244,8 +1320,24 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     planner_review.add_argument("id")
     planner_review.add_argument("--apply", action="store_true")
     planner_review.add_argument("--json", action="store_true")
+    request = commands.add_parser("request-approval", help="Ask a person in a new terminal and wait for the result")
+    request.add_argument("--timeout", type=float, default=600, metavar="SECONDS")
+    requests = request.add_subparsers(dest="kind", required=True)
+    for kind in ("task", "dependencies", "setup", "milestone"):
+        command = requests.add_parser(kind)
+        command.add_argument("--timeout", type=float, default=argparse.SUPPRESS, metavar="SECONDS")
+        if kind in {"task", "dependencies"}:
+            command.add_argument("id")
+            if kind == "task":
+                command.add_argument("--merge", action="store_true")
+        else:
+            if kind == "milestone":
+                command.add_argument("action", choices=("start", "resume", "accept"))
+                command.add_argument("goal", metavar="MILESTONE")
+            command.add_argument("project", nargs="?")
     approve = commands.add_parser("approve", help="Human approval: commit and optionally merge")
-    approve.add_argument("id")
+    approve.add_argument("id", nargs="?", metavar="ID_OR_PROJECT")
+    approve.add_argument("--setup", action="store_true", help="Review project commands and run doctor")
     approve.add_argument("--dependencies", action="store_true", help="Accept changed prepare inputs and re-verify")
     approve.add_argument("--merge", action="store_true")
     approve.add_argument("--mark-merged", action="store_true")
@@ -1264,6 +1356,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     clean.add_argument("--delete-branch", action="store_true")
     # No help entry, and omit the internal command from the choices metavar.
     commands.metavar = "{" + ",".join(commands.choices) + "}"
+    commands.add_parser("_answer").add_argument("token")
     internal_auto = commands.add_parser("_autopilot")
     internal_auto.add_argument("project")
     internal_auto.add_argument("milestone")
@@ -1274,6 +1367,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.command == "rejections" and args.min_tasks < 1:
         rejection_parser.error("--min-tasks must be at least 1")
     if args.command == "approve":
+        if args.setup and (args.dependencies or args.merge or args.mark_merged or args.keep_worktree
+                           or args.commit is not None or args.message is not None):
+            parser.error("--setup can only be combined with --yes")
+        if not args.setup and args.id is None:
+            parser.error("approve requires a task ID or --setup")
         if args.dependencies and (args.merge or args.mark_merged or args.keep_worktree
                                   or args.commit is not None or args.message is not None):
             parser.error("--dependencies can only be combined with --yes")
@@ -1281,18 +1379,98 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             parser.error("--mark-merged is mutually exclusive with --merge / --message")
         if args.commit is not None and not args.mark_merged:
             parser.error("--commit requires --mark-merged")
-    if args.command is None:
-        parser.print_help()
     return args
+
+
+def _approve_setup(config: Config, args: argparse.Namespace, window: approval_request.Window | None = None) -> int:
+    name = args.id if args.id is not None else _infer_project(config)
+    while True:
+        review = onboarding.review(config.path, name)
+        print(review.summary)
+        if window:
+            window.check_pending()
+        if args.yes:
+            confirm.check_yes(review.config.approvals.allow_yes)
+        else:
+            confirm.require_person(f"Type {name} to approve setup: ", name)
+        if review.apply(window.begin if window else None):
+            break
+        print("Configuration or proposal changed. Review the updated settings.")
+    print(f"Approved setup for {name}. Running doctor on {review.project.base_branch}.")
+    report = run_doctor(review.config, name, build=True)
+    _doctor_table(report)
+    return 1 if any(check.status == "fail" for check in report.checks) else 0
+
+
+def _request_command(config: Config, args: argparse.Namespace) -> int:
+    store = TaskStore(config.server.data_dir)
+    if args.kind == "setup":
+        project = args.project if args.project is not None else _infer_project(config)
+        onboarding.review(config.path, project)
+        command = ["approve", "--setup", "--", project]
+    elif args.kind == "milestone":
+        project = args.project if args.project is not None else _infer_project(config)
+        if args.action == "accept":
+            branch = integration.milestone_branch(config, project, args.goal)
+            integration.check_acceptance(integration.acceptance(config, store, project, branch))
+        else:
+            autopilot.launch_preview(config, project, args.goal, args.action, preflight=True)
+        command = ["autopilot", args.action, f"--goal={args.goal}", "--", project]
+    else:
+        if args.kind == "dependencies":
+            ops.dependency_preview(config, store, args.id)
+            flags = ["--dependencies"]
+        else:
+            preview = ops.approval_preview(config, store, args.id)
+            if args.merge and preview.not_ready_reason:
+                raise StoreError(preview.not_ready_reason)
+            flags = ["--merge"] if args.merge else []
+        record = store.load(args.id)
+        if args.kind == "dependencies":
+            ops.check_dependency_driver(record)
+        command = ["approve", record.meta["id"], *flags]
+    return approval_request.request(config, command, args.timeout)
+
+
+def _answer_command(path: Path, command: list[str], window: approval_request.Window) -> None:
+    config = load_config(path)
+    if config.server.data_dir.resolve() / "approvals" != window.path.parent:
+        raise ConfigError("server.data_dir changed since the approval request")
+    args = _parse_args(command)
+    store = TaskStore(config.server.data_dir)
+    if args.command == "approve" and args.setup and not args.yes:
+        _approve_setup(config, args, window)
+    elif args.command == "approve" and not args.yes:
+        _approve(config, store, args.id, args, window)
+    elif args.command == "autopilot" and args.autopilot_command in {"start", "resume", "accept"} and not args.yes:
+        _autopilot_command(config, store, args, window)
+    else:
+        raise approval_request.RequestError("Invalid approval command")
 
 
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     args = _parse_args(argv)
-    if args.command is None:
-        return 0
+    if args.command not in ("setup", "upgrade", "guide"):
+        agent_setup.refresh_skills()
+    if args.command == "_answer":
+        return approval_request.answer(args.token, _answer_command)
     try:
+        if args.command == "setup":
+            agent_setup.setup(yes=args.yes, dry_run=args.dry_run, remove=args.remove)
+            return 0
+        if args.command == "upgrade":
+            upgrade.upgrade(args.source)
+            return 0
+        if args.command == "init":
+            try:
+                project = onboarding.init(args.name, args.base)
+            except (OSError, LockError) as exc:
+                raise ConfigError(str(exc)) from exc
+            config = load_config(home.home_config_path())
+            print(guide.for_project(config, project)["text"])
+            return 0
         if args.command == "gantt":
             if args.dialect is not None and args.format != "csv":
                 raise PlanError("--dialect is only supported with --format csv")
@@ -1308,9 +1486,58 @@ def main(argv: list[str] | None = None) -> int:
             except ImportError as exc:
                 if exc.name and exc.name.split(".")[0] != "textual":
                     raise
-                print('orch tui needs the optional dependency: pip install "orch[tui]"', file=sys.stderr)
+                print("orch tui needs textual. Run scripts/install.ps1 or uv sync in a clone.", file=sys.stderr)
                 return 2
-        config = load_config(args.config or os.environ.get("ORCH_CONFIG") or _default_config_path())
+        try:
+            setup_command = (args.command == "propose" or (args.command == "approve" and args.setup)
+                             or (args.command == "request-approval" and args.kind == "setup"))
+            path = args.config or os.environ.get("ORCH_CONFIG") or (
+                home.home_config_path() if setup_command else _default_config_path())
+        except home.NoConfigFound:
+            if args.command == "guide":
+                result = guide.current(None)
+                print(_json(result) if args.json else result["text"])
+                return 0
+            if args.command is None:
+                print("Run orch init in a project to begin, or add a Git repository with orch project add demo --repo .")
+                return 0
+            if args.command != "project" or args.project_command != "add":
+                raise
+            if args.yes:
+                confirm.check_yes(False)
+            confirm.require_console(sys.stderr if args.json else sys.stdout)
+            path = home.create_home_config()
+            if args.doctor is None and not (programs.resolve("codex") or programs.resolve("agy")):
+                args.doctor = "none"
+        config = load_config(path)
+        if args.command == "guide":
+            result = guide.current(config)
+            print(_json(result) if args.json else result["text"])
+            return 0
+        if getattr(args, "yes", False):
+            confirm.check_yes(config.approvals.allow_yes)
+        if args.command == "propose":
+            try:
+                name = onboarding.proposal_project(config)
+                for warning in onboarding.propose(config, name, args.file):
+                    print(warning)
+            except (OSError, LockError, UnicodeError) as exc:
+                raise ConfigError(str(exc)) from exc
+            print(guide.for_project(config, config.project(name))["text"])
+            return 0
+        if args.command == "approve" and args.setup:
+            return _approve_setup(config, args)
+        if args.command == "request-approval":
+            try:
+                return _request_command(config, args)
+            except (OSError, LockError, ValueError) as exc:
+                raise approval_request.RequestError(str(exc)) from exc
+        if args.command is None:
+            return _overview(config)
+        if args.command in {"doctor", "progress", "rejections", "handoff", "gantt", "issues", "autopilot"}:
+            if args.project is None:
+                status = args.command == "autopilot" and args.autopilot_command == "status"
+                args.project = _infer_project(config, allow_outside=status)
         if args.command == "project":
             try:
                 return _project_command(config, args)
@@ -1594,9 +1821,9 @@ def main(argv: list[str] | None = None) -> int:
         reset = exc.reset_at.isoformat() if exc.reset_at else "unknown"
         print(f"{exc} (kind={exc.kind}, reset_at={reset})", file=sys.stderr)
         return 2
-    except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError,
+    except (ConfigError, TaskSpecError, StoreError, WorktreeError, DoctorError, SetupError, upgrade.UpgradeError,
             PlanError, SchedulerError, ops.OpsError, packs.PackError, autopilot.AutopilotError,
-            integration.IntegrationError) as exc:
+            integration.IntegrationError, confirm.ConfirmationError, approval_request.RequestError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

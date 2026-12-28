@@ -388,7 +388,7 @@ def test_missing_textual(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
 
     monkeypatch.setattr(builtins, "__import__", missing)
     assert cli.main(["tui"]) == 2
-    assert capsys.readouterr().err.strip() == 'orch tui needs the optional dependency: pip install "orch[tui]"'
+    assert capsys.readouterr().err.strip() == "orch tui needs textual. Run scripts/install.ps1 or uv sync in a clone."
 
 
 def test_interactive(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1271,7 +1271,7 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
     run = dict(project="demo", milestone="M1", branch=entry.branch, status="stopped", current_task="T1",
                parked={"A": "audit_violation", "B": "dependency_change"},
                stop_reason="budget:worker_token_budget", usage={"worker_tokens": 1_200_000},
-               budgets={"worker_token_budget": 3_000_000}, counters={"tasks_merged": 0})
+               budgets={"worker_token_budget": 3_000_000, "max_tasks": 1}, counters={"tasks_merged": 0})
     path = directory / "state.json"
     path.write_text(json.dumps(run), encoding="utf-8")
     EventLog(directory / "events.jsonl", "M1").append("autopilot", step="stopped", reason=run["stop_reason"])
@@ -1314,7 +1314,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             assert app.view.mode == "autopilot" and isinstance(app.backend, data.ServerBackend)
             detail = str(app.query_one("#run-detail", Static).content)
             assert "autopilot.worker_token_budget" in detail and "1200000 used, 3000000 allowed" in detail
-            assert "[human only] orch autopilot start demo --goal M1" in detail
+            assert "[human only] orch autopilot resume demo --goal M1" in detail
+            assert "orch autopilot start" not in detail
             assert all(s in detail for s in ("Release", entry.branch, "Current task: T1", "worker 1.2M / 3M",
                                              "▓▓▓▓░░░░░░", "budget:worker_token_budget", "planned"))
             bar = app.query_one("#actions", Static)
@@ -1365,6 +1366,8 @@ def test_autopilot_panel_and_acceptance(config: Config, live_server: data.Server
             save_config(4)
             table.focus()
             await pilot.press("r")
+            budgets = " ".join(str(widget.content) for widget in app.screen.query(Static))
+            assert "max_tasks=4 (was 1)" in budgets and "worker_token_budget=3000000" in budgets
             app.screen.query_one(Input).value = "M1"
             await pilot.pause()
             await pilot.click("#confirm")
@@ -1467,5 +1470,76 @@ def test_acceptance_task_notes(config: Config) -> None:
             assert "Reviewed by planner" in text and "Verification passed" in text
             await pilot.press("escape")
             assert isinstance(app.screen, MilestoneDialog)
+
+    asyncio.run(exercise())
+
+
+def test_home_settings_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("ruamel.yaml")
+    from orch import onboarding
+    from orch.doctor import DoctorReport
+    from orch.tui.app import OrchApp
+    from orch.tui.dialogs import ConfigDiffDialog
+    from orch.tui.settings import SettingsView
+
+    monkeypatch.setenv("ORCH_HOME", str(tmp_path))
+    path = tmp_path / "orch.yaml"
+    path.write_text("""version: 1
+codex: {wrapper: codex}
+profiles: {default: {}}
+projects:
+  demo:
+    repo: demo
+    worktree_root: wt
+    base_branch: main
+    planning_dir: projects/demo
+    build: {cmd: original}
+  cpp-app:
+    repo: cpp-app
+    worktree_root: wt
+    base_branch: main
+    planning_dir: projects/cpp-app
+    build: {cmd: unrelated}
+""", encoding="utf-8")
+    config = load_config(path)
+    project = config.project("demo")
+    onboarding.record_approval(config, project)
+    path.write_text(path.read_text(encoding="utf-8").replace("original", "manual"), encoding="utf-8")
+    doctor = Mock(return_value=DoctorReport("demo", "", "", "", None, [], {}, []))
+    monkeypatch.setattr("orch.tui.settings.run_doctor", doctor)
+
+    async def exercise() -> None:
+        app = OrchApp(load_config(path), project="demo")
+        async with app.run_test(size=(120, 44)) as pilot:
+            await pilot.press("comma")
+            await pilot.pause()
+            panel = app.screen.query_one(SettingsView)
+            assert panel.doc
+            panel.doc.set(("projects", "demo", "build", "timeout_min"), 30)
+            panel.review()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfigDiffDialog)
+            assert all(term in app.screen.diff for term in ("original", "manual", "outside the sandbox"))
+            assert "unrelated" not in app.screen.diff
+            await pilot.click("#confirm")
+            await pilot.pause()
+            saved = load_config(path)
+            onboarding.require_approved(saved, saved.project("demo"))
+            assert not (saved.project("cpp-app").planning_dir / "approved.json").exists()
+            assert panel.restart_dir is None
+            monkeypatch.setattr("orch.tui.settings.read_state", lambda directory: Mock())
+            pending = project.planning_dir / "proposal.yaml"
+            pending.write_text("checks: [{name: types, cmd: demo, source: 'guess: README'}]", encoding="utf-8")
+            await pilot.click("#settings-setup")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfigDiffDialog) and "GUESS" in app.screen.diff
+            await pilot.click("#confirm")
+            for _ in range(30):
+                await pilot.pause(0.1)
+                if doctor.called:
+                    break
+            assert doctor.call_args.kwargs["build"] and not pending.exists()
+            assert panel.restart_dir == panel.server_dir
+            assert load_config(path).project("demo").checks == [CheckSpec("types", "demo")]
 
     asyncio.run(exercise())

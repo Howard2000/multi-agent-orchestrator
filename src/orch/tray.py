@@ -8,15 +8,13 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 import threading
 from typing import Any
 import webbrowser
 
-from orch import autopilot, winfocus
+from orch import autopilot, terminal, winfocus
 from orch.attention import light_group
 from orch.config import Config, ConfigError, load_config
 from orch.launch import console_python
@@ -312,14 +310,11 @@ def _latest_tui(data_dir: Path, config_path: Path) -> TuiInstance | None:
     return latest
 
 
-def tui_command(config_path: Path, project: str | None, *,
-                which: Callable[[str], str | None] = shutil.which) -> tuple[list[str], int]:
+def tui_command(config_path: Path, project: str | None) -> tuple[list[str], int]:
     command = [console_python(), "-m", "orch.cli", "--config", str(config_path), "tui"]
     if project is not None:
         command.extend(["--project", project])
-    if which("wt.exe"):
-        return ["wt.exe", "-w", "orch", "new-tab", "--title", "orch", *command], 0
-    return command, getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    return terminal.window_command(command, window="orch")
 
 
 def open_tui(config_path: Path, project: str | None = None, task: str | None = None, *,
@@ -345,14 +340,7 @@ def open_tui(config_path: Path, project: str | None = None, task: str | None = N
         reason = str(exc)
     print(f"orch tray: {reason}; opening a new TUI", file=sys.stderr)
     try:
-        command, flags = tui_command(config_path, project)
-        options: dict[str, Any] = {"creationflags": flags, "close_fds": True}
-        if not flags:
-            options.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if os.name != "nt":
-            options["start_new_session"] = True
-        # CREATE_NEW_CONSOLE supplies fresh console handles for the interactive TUI.
-        subprocess.Popen(command, **options)
+        terminal.open_window(*tui_command(config_path, project))
     except (OSError, ValueError) as exc:
         print(f"orch tray: cannot open TUI: {exc}", file=sys.stderr)
 

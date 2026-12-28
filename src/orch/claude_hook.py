@@ -10,10 +10,12 @@ import json
 import re
 import sys
 
-# Match global options, including a quoted config path, before the subcommand.
+# Match at the subcommand, including after a quoted config path. Never skip
+# a whole line just because another command on it is request-approval.
 PATTERN = re.compile(
     r"""\borch(?:\.cli|\.exe)?\b["']?(?:\s+--?[\w-]+(?:[= ](?:"[^"]*"|'[^']*'|\S+))?)*"""
-    r"""\s+["']?(?:(?P<action>approve|merge)\b|autopilot["']?\s+["']?(?P<autopilot>start|resume|accept)\b)""",
+    r"""\s+["']?(?:(?P<action>approve|merge|project["']?\s+["']?(?:add|new))\b"""
+    r"""|autopilot["']?\s+["']?(?P<autopilot>start|resume|accept)\b)""",
     re.IGNORECASE,
 )
 

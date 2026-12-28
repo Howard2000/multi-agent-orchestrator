@@ -12,10 +12,10 @@ import orch
 
 
 HUMAN_ONLY_DENY = [
-    f"{shell}({prefix} orch {action}{suffix})"
+    f"{shell}({prefix}orch {action}{suffix})"
     for action in ("approve", "merge", "autopilot start", "autopilot resume", "autopilot accept")
     for shell in ("Bash", "PowerShell")
-    for prefix in ("uv run", "uv run *")
+    for prefix in ("uv run ", "uv run * ", "")
     for suffix in (" *", "")
 ]
 
@@ -67,6 +67,41 @@ def _section(parent: dict[str, Any], key: str, kind: type,
     return value
 
 
+def guard_command(*, project: bool = False) -> str:
+    # The global hook runs in arbitrary checkouts. Do not import from the working directory.
+    flags = "" if project else " -I"
+    return f'"{Path(sys.executable).as_posix()}"{flags} -m orch.claude_hook'
+
+
+def add_guard(deny: list[str], pre_tool: list[dict[str, Any]], *,
+              project: bool = False) -> tuple[list[str], dict[str, Any] | None]:
+    """Return only entries we appended. Legacy migration is local to project setup."""
+    added = [entry for entry in HUMAN_ONLY_DENY if entry not in deny]
+    deny.extend(added)
+    command = guard_command(project=project)
+    found = False
+    for entry in pre_tool:
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            continue
+        for hook in entry["hooks"]:
+            existing = hook.get("command") if isinstance(hook, dict) else None
+            if not isinstance(existing, str):
+                continue
+            if project and "deny_orch_approve" in existing:
+                hook["command"] = command
+                found = True
+            elif project and "orch.claude_hook" in existing:
+                found = True
+            elif (entry.get("matcher") == "Bash|PowerShell" and hook.get("type") == "command"
+                  and existing == command):
+                found = True
+    if found:
+        return added, None
+    guard = {"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": command}]}
+    pre_tool.append(guard)
+    return added, guard
+
+
 def setup_claude(target: Path, project: str, config_path: Path, *,
                  tasks_dir: Path | None = None, shared: bool = False,
                  dry_run: bool = False) -> SetupResult:
@@ -96,29 +131,8 @@ def setup_claude(target: Path, project: str, config_path: Path, *,
     pre_tool = _section(hooks, "PreToolUse", list, settings_path, "hooks.PreToolUse")
     added_allow = [entry for entry in (f"Bash({prefix} *)", f"PowerShell({prefix} *)")
                    if entry not in allow]
-    added_deny = [entry for entry in HUMAN_ONLY_DENY if entry not in deny]
     allow.extend(added_allow)
-    deny.extend(added_deny)
-    hook_command = f'"{Path(sys.executable).as_posix()}" -m orch.claude_hook'
-    hook_added = True
-    for entry in pre_tool:
-        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
-            continue
-        for hook in entry["hooks"]:
-            command = hook.get("command") if isinstance(hook, dict) else None
-            if not isinstance(command, str):
-                continue
-            if "deny_orch_approve" in command:
-                # The standalone hook script was removed; migrate to the packaged module.
-                hook["command"] = hook_command
-                hook_added = False
-            elif "orch.claude_hook" in command:
-                hook_added = False
-    if hook_added:
-        pre_tool.append({"matcher": "Bash|PowerShell", "hooks": [{
-            "type": "command",
-            "command": hook_command,
-        }]})
+    added_deny, guard = add_guard(deny, pre_tool, project=True)
     if not dry_run:
         try:
             skill_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,4 +141,4 @@ def setup_claude(target: Path, project: str, config_path: Path, *,
                                      encoding="utf-8", newline="\n")
         except OSError as exc:
             raise SetupError(f"{target}/.claude: {exc}") from exc
-    return SetupResult(skill_path, settings_path, added_allow, added_deny, hook_added)
+    return SetupResult(skill_path, settings_path, added_allow, added_deny, guard is not None)

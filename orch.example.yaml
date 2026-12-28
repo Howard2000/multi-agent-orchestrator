@@ -1,5 +1,8 @@
 version: 1
 
+approvals:
+  allow_yes: false  # Set true only for trusted scripts that need unattended --yes.
+
 server:
   host: 127.0.0.1
   port: 8765
@@ -17,7 +20,7 @@ workers:
     # home: ~/.codex  # Codex home, used only to show session file paths; set it when the wrapper sets CODEX_HOME itself
     # Extra variables for this worker's processes only.
     # env: { CODEX_HOME: "${ORCH_CODEX_HOME:-~/.codex}" }
-    common_args: [--skip-git-repo-check, --json]
+    common_args: [--skip-git-repo-check]  # orch adds --json automatically.
     prompt_via_stdin: true
     encoding: utf-8
     # use_credits: false  # Wait when a Codex usage window fills.
@@ -36,6 +39,7 @@ workers:
   #   quota_patterns: []
 
 profiles:
+  # Omit model or effort to use the worker's default, e.g. default: { worker: codex }
   quick: { model: gpt-6-astra, effort: low }
   default: { model: gpt-6-astra, effort: medium }
   deep: { model: gpt-6-astra, effort: high }

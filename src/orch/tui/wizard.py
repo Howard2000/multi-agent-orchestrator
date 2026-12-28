@@ -15,6 +15,7 @@ from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Input, Label, Select, Static
 
+from orch import onboarding
 from orch.config import ConfigError, load_config
 from orch.config_doc import ConfigDoc
 from orch.doctor import run_doctor
@@ -49,6 +50,7 @@ class ProjectWizard(ModalScreen[str | None]):
         self.guesses: dict[str, BuildGuess] = {}
         self.tests: list[dict[str, Any]] = []
         self.review_doc: ConfigDoc | None = None
+        self.edits = onboarding.ReviewedEdits("")
         self.text = ""
         self.abort = Event()
 
@@ -264,14 +266,15 @@ class ProjectWizard(ModalScreen[str | None]):
         worktrees = Path(self.input_value("worktree-root")).expanduser().resolve()
         assert self.repo is not None
         snippet = project_snippet(name, self.repo, self.selected("base-branch"), guess,
-                                  worktree_root=worktrees, **self.guard_values())
+                                  config_path=self.original.path, worktree_root=worktrees, **self.guard_values())
         self.review_doc = deepcopy(self.original)
         self.text = preview_project(self.review_doc, name, snippet)
-        diff = self.review_doc.diff(self.text)
+        self.edits = onboarding.reviewed_edits(self.review_doc, self.text)
+        diff = self.edits.diff
         if self.original.changed_paths:
             diff = "This save includes your pending Settings edits.\n\n" + diff
         self.query_one("#wizard-diff", Static).update(diff)
-        paths = pending_planning(self.original.path, name)
+        paths = pending_planning(self.original.path, name, snippet.get("planning_dir"))
         self.query_one("#planning-files", Static).update("Planning paths to create\n" + "\n".join(map(str, paths)))
 
     def action_cancel(self) -> None:
@@ -304,6 +307,7 @@ class ProjectWizard(ModalScreen[str | None]):
                     assert self.review_doc is not None and self.repo is not None
                     save_project(self.review_doc, self.text, name, self.repo, self.selected("base-branch"),
                                  initial_branch=self.branch)
+                    self.edits.approve()
                 elif self.step == 5:
                     self.dismiss(name)
                     return

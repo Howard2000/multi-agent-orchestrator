@@ -20,6 +20,7 @@ from orch.states import State
 from orch.store import TaskRecord
 from orch.taskspec import parse_task
 from orch.worktree import Worktree, WorktreeError, commit_tree, create_worktree, git
+from test_approve import allow_yes
 from test_autopilot import plan
 from test_pipeline import PipelineEnv, configure_install, pipeline_env, set_acceptance, unstable_command
 
@@ -1498,7 +1499,11 @@ def test_retry_failed_commit_with_edits(pipeline_env: PipelineEnv, registered: I
         assert integration.merge_task(env.config, env.store, record.id).ok
         assert git(["show", f"{registered.branch}:answer.txt"], wt.repo) == "reformatted"
     else:
-        assert cli.main(["--config", str(env.config.path), "approve", record.id, "--yes"]) == 0
+        argv = ["--config", str(env.config.path), "approve", record.id, "--yes"]
+        assert cli.main(argv) == 2
+        assert env.store.load(record.id).state == State.AWAITING_HUMAN
+        allow_yes(env)
+        assert cli.main(argv) == 0
         assert tip(wt.repo, registered.branch) == registered.base_commit
     final = env.store.load(record.id)
     assert final.state == (State.MERGED if retry == "merge_task" else State.APPROVED)
@@ -1717,3 +1722,24 @@ def test_unreadable_issue_source_does_not_block_acceptance(
     else:
         assert "task.md" in view["warning"]
     assert integration.accept(*args, by="cli")["merge_commit"]
+
+
+def test_home_merge_and_autopilot_require_approval(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree],
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import onboarding
+
+    env = pipeline_env
+    record, wt = ready
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    project = env.config.project("demo")
+    onboarding.record_approval(env.config, project)
+    original = tip(project.repo, record.meta["base_branch"])
+    project.build = BuildSpec("demo")
+    with patch.object(integration, "_checkout") as checkout:
+        with pytest.raises(onboarding.CommandsNotApproved, match="build"):
+            integration.merge_task(env.config, env.store, record.id, reuse=True)
+        checkout.assert_not_called()
+    assert tip(project.repo, record.meta["base_branch"]) == original and wt.path.is_dir()
+    for mode in ("start", "resume", "handoff"):
+        with pytest.raises(onboarding.CommandsNotApproved, match="build"):
+            autopilot.run(env.config, "demo", "M1", mode=mode)

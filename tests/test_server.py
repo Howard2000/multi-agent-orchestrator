@@ -19,7 +19,7 @@ import psutil
 import pytest
 
 from orch import autopilot, cli, doctor, integration, tray
-from orch.config import Config, load_config
+from orch.config import Config, Project, load_config
 from orch.locks import FileLock
 from orch.server_state import ServerState, read_state, write_state
 from orch.states import State
@@ -103,8 +103,9 @@ def test_state_reader_during_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert attempts == 2
 
 
-def test_run_single_instance_and_ticks(config: Config, monkeypatch: pytest.MonkeyPatch,
+def test_run_single_instance_and_ticks(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                        capsys: pytest.CaptureFixture[str]) -> None:
+    config.projects["demo"] = Project("demo", tmp_path / "repo", "main", tmp_path / "wt")
     data_dir = config.server.data_dir
     task = TaskStore(data_dir).create(TaskSpec("T-001", "demo", "Task", [], None, [], [], "", None), "default")
     task.transition(State.QUEUED)
@@ -362,7 +363,7 @@ def test_foreground_http_shutdown(config: Config, monkeypatch: pytest.MonkeyPatc
         thread.join(5)
     assert not thread.is_alive() and read_state(config.server.data_dir) is None
     assert capsys.readouterr().err.strip() == (
-        'orch server: tray needs the optional dependency: pip install "orch[app]"; running headless')
+        "orch server is running headless. Run scripts/install.ps1 to install tray support.")
 
 
 def test_foreground_tray_can_request_server_shutdown(config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -506,6 +507,10 @@ def test_autostart(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert cli.main([*args, "status"]) == 2
     assert "autostart is only supported on Windows" in capsys.readouterr().err
     monkeypatch.setattr(sys, "platform", "win32")
+    scheduler = tmp_path / ("schtasks.exe" if os.name == "nt" else "schtasks")
+    scheduler.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PATHEXT", ".EXE")
     executable = tmp_path / "with spaces" / "python.exe"
     executable.parent.mkdir()
     monkeypatch.setattr(sys, "executable", str(executable))
@@ -520,14 +525,14 @@ def test_autostart(config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPat
     for python in (executable, executable.with_name("pythonw.exe")):
         python.touch()
         assert cli.main([*args, "enable"]) == 0
-        assert commands.pop() == ["schtasks", "/Create", "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
+        assert commands.pop() == [str(scheduler), "/Create", "/SC", "ONLOGON", "/RL", "LIMITED", "/F",
                                   "/TN", "orch-server", "/TR",
                                   f'"{python}" -m orch.cli --config "{config.path}" server start']
     assert cli.main([*args, "disable"]) == 0
-    assert commands.pop() == ["schtasks", "/Delete", "/F", "/TN", "orch-server"]
+    assert commands.pop() == [str(scheduler), "/Delete", "/F", "/TN", "orch-server"]
     returncode = 1
     assert cli.main([*args, "status"]) == 2
-    assert commands.pop() == ["schtasks", "/Query", "/TN", "orch-server"]
+    assert commands.pop() == [str(scheduler), "/Query", "/TN", "orch-server"]
     assert "task scheduler output" in capsys.readouterr().err
 
 

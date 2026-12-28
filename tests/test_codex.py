@@ -835,3 +835,16 @@ if "--wait-for-observation" in sys.argv:
     finally:
         if (tmp_path / "detached.pid").exists():
             kill_tree(int((tmp_path / "detached.pid").read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize("common_args", [[], ["--json"], ["--json", "--json"]])
+@pytest.mark.parametrize("profile", [Profile("default"), Profile("demo", "demo"), Profile("demo", effort="high")])
+def test_optional_args(tmp_path: Path, common_args: list[str], profile: Profile) -> None:
+    config = CodexConfig(Path("codex"), common_args)
+    for session in (None, "demo"):
+        args = build_args(config, profile, sandbox="read-only", final_path=tmp_path / "final", cwd=tmp_path,
+                          resume_session=session)
+        assert args.count("--json") == 1
+        assert ("-m" in args) == bool(profile.model)
+        assert any(arg.startswith("model_reasoning_effort=") for arg in args) == bool(profile.effort)
+        assert "default" not in args and "None" not in args

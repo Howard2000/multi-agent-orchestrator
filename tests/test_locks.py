@@ -68,6 +68,16 @@ def test_doctor_test_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cance
     from orch.config import BuildSpec, Config, Limits, Profile, Project, Routing, ServerConfig, TestSpec
     from orch.proc import ProcResult
 
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    suffix = ".cmd" if os.name == "nt" else ""
+    build = tools / f"fake-build{suffix}"
+    smoke = tools / f"fake-test{suffix}"
+    for program in (build, smoke):
+        program.touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("PATHEXT", ".CMD")
+
     project = Project("demo", tmp_path, "main", tmp_path, exclusive_tests=True,
                       build=BuildSpec("fake-build", error_parser="none"),
                       tests=[TestSpec("smoke", "fake-test", timeout_sec=1)])
@@ -77,13 +87,13 @@ def test_doctor_test_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cance
     path = locks.test_lock_path(config.server.data_dir, project.name)
     built = threading.Event()
     abort = threading.Event()
-    calls: list[str] = []
+    calls: list[Path] = []
     owner = FileLock(path, timeout=1)
 
     def sandbox_exec(args: list[str], **kwargs: Any) -> ProcResult:
-        name = args[0]
-        calls.append(name)
-        if name == "fake-build":
+        program = Path(args[0])
+        calls.append(program)
+        if program == build:
             assert owner.acquired
             built.set()
         else:
@@ -120,7 +130,7 @@ def test_doctor_test_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cance
             report = doctor.run_doctor(config, project.name, abort=abort)
         finally:
             thread.join(timeout=4)
-    assert calls == (["fake-build"] if cancel else ["fake-build", "fake-test"])
+    assert calls == ([build] if cancel else [build, smoke])
     tests = next(check for check in report.checks if check.name == "sandbox_tests")
     assert tests.status == ("fail" if cancel else "ok")
     assert tests.duration_s is not None and tests.duration_s >= 0.1

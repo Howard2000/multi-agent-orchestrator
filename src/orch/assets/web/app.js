@@ -387,7 +387,7 @@ function summary(event) {
   switch (event.type) {
     case "state": return `${stateName(event.from)} → ${stateName(event.to)}${event.reason ? ` · ${event.reason}` : ""}`;
     case "agent_event": return `${event.kind || ""} ${event.cmd || event.text || event.message || ""}`;
-    case "agent_turn": return `${event.profile || ""} ${event.model || ""} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
+    case "agent_turn": return `${event.profile || ""} ${event.model || "default"} / ${event.effort || "default"} · ${duration(event.duration_s)} · 输入 ${tokens(event.tokens_in)} / 输出 ${tokens(event.tokens_out)}`;
     case "check": {
       const count = event.error_count ?? event.issues?.length ?? 0;
       const result = checkFailed(event) ? "失败" : event.flaky ? "passed (flaky)" : "通过";

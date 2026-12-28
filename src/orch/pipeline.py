@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues, prepare, verified
+from orch import onboarding, open_issues, prepare, proc, verified
 from orch.audit_rules import kill_by_name
 from orch.workers import Worker, WorkerTurn, check_worker_quota, get_worker
 from orch.config import CHECK_NAME, CheckSpec, CodexConfig, Config, ConfigError, Profile, Project, escalate, resolve_profile
@@ -66,10 +66,14 @@ class RunOptions:
 
 def _exception(record: TaskRecord, exc: Exception, **state_fields: Any) -> None:
     # "type" is reserved for the event envelope.
-    record.events.append("error", round=record.round,
-                         error_type=type(exc).__name__, message=str(exc))
+    reason = str(exc)
+    details: dict[str, Any] = {}
+    if isinstance(exc, onboarding.CommandsNotApproved):
+        reason = "commands_not_approved"
+        details.update(reason=reason, stale_config=exc.stale_config)
+    record.events.append("error", round=record.round, error_type=type(exc).__name__, message=str(exc), **details)
     if record.state not in TERMINAL:
-        record.transition(State.FAILED, reason=str(exc), **state_fields)
+        record.transition(State.FAILED, reason=reason, **state_fields)
 
 
 def _acceptance_checks(spec: TaskSpec) -> Iterator[str]:
@@ -91,6 +95,7 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
     """Create and queue a task under the caller's scheduler lock."""
     spec = spec_path if isinstance(spec_path, TaskSpec) else parse_task(spec_path)
     project = config.project(spec.project)
+    onboarding.require_approved(config, project)
     configured = [check.name for check in project.check_list()]
     for name in _acceptance_checks(spec):
         if name not in configured:
@@ -110,7 +115,7 @@ def start_task(config: Config, spec_path: Path | TaskSpec, store: TaskStore,
         issues = open_issues.carried(store, spec.project, spec.id, spec.depends_on)
         if issues:
             record.events.append("pack", role="worker", carried=[issue.as_event() for issue in issues])
-        record.update(base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
+        record.update(repo=str(project.repo.resolve()), base_branch=base, branch=branch, tokens_billable=0, budget_base=0,
                       driver_recoveries=0, children=[],
                       token_budget_per_task=config.limits.token_budget_per_task, review_rounds=0)
         if ignore_deps:
@@ -142,30 +147,47 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
         raise StoreError(f"{record.id}: integration in progress, resume the run first")
     if record.state != State.FAILED:
         raise StoreError(f"{record.id}: cannot reopen state {record.state.value}; expected failed")
-    worktree = record.meta.get("worktree")
-    if not worktree or not Path(worktree).is_dir():
-        raise StoreError(f"{record.id}: cannot reopen: worktree is missing")
+    states = record.events.read({"state"})
+    failed = states[-1] if states and states[-1].get("to") == State.FAILED.value else {}
+    previous_reason = failed.get("reason")
     pending = record.meta.get("review_pending", False)
-    restart = not pending and not record.meta.get("session")
+    worktree = record.meta.get("worktree")
+    blocked = previous_reason == "commands_not_approved"
+    first_start = (blocked and failed.get("from") == State.QUEUED.value and record.round == 0
+                   and not worktree and not record.meta.get("resume_mode") and not pending)
+    if not first_start and (not worktree or not Path(worktree).is_dir()):
+        raise StoreError(f"{record.id}: cannot reopen: worktree is missing")
     previous_profile = record.meta.get("profile")
     pid = record.meta.get("pid")
     if pid and psutil.pid_exists(pid):
         raise StoreError(f"{record.id}: driver pid {pid} is still finishing")
-    states = record.events.read({"state"})
-    previous_reason = states[-1].get("reason") if states and states[-1].get("to") == State.FAILED.value else None
-    if previous_reason == "dependency_change" and record.meta.get("accepted_prepare"):
-        restart = False
     auto = by == "auto"
-    if record.meta.get("prepare_interrupted"):
+    if auto and previous_reason == "process_left":
+        raise StoreError(f"{record.id}: check the remaining installer processes before reopening")
+    stop_errors = []
+    for child in record.meta.get("children", []):
+        if child.get("role") != "prepare" or not child.get("pid"):
+            continue
+        created = child.get("created")
+        if created is None and previous_reason == "process_left":
+            # An explicit reopen acknowledges the PID check. Never kill an unidentified process.
+            continue
+        try:
+            proc.stop_tree(child["pid"], created=created)
+        except (proc.ProcError, psutil.Error, OSError) as exc:
+            stop_errors.append(f"installer PID {child['pid']} ({exc})")
+    if stop_errors:
+        raise StoreError(f"{record.id}: cannot reopen: " + "; ".join(stop_errors))
+    if record.meta.get("prepare_interrupted") and previous_reason != "process_left":
         previous_reason = "prepare_interrupted"
-    if previous_reason == "prepare_interrupted" and not auto:
+    if worktree and previous_reason == "prepare_interrupted" and not auto:
         try:
             prepare.interruption_path(Path(worktree)).unlink(missing_ok=True)
         except (OSError, WorktreeError) as exc:
             raise StoreError(f"{record.id}: cannot acknowledge interrupted preparation: {exc}") from exc
     fields = {"reason": reason, "previous_reason": previous_reason}
     approval_updates: dict[str, str | None] = {}
-    if commit := record.meta.get("commit"):
+    if worktree and (commit := record.meta.get("commit")):
         try:
             wt = open_worktree(Path(record.meta["repo"]), Path(worktree),
                                record.meta["branch"], record.meta["base_commit"])
@@ -176,14 +198,26 @@ def reopen_task(record: TaskRecord, reason: str = "", by: str = "cli", *,
                 fields["undone_commit"] = commit
         except (WorktreeError, OSError) as exc:
             raise StoreError(f"{record.id}: cannot reopen: {exc}") from exc
-    mode = "rework" if pending else "restart" if restart else "verify"
+    # A refusal happens before the driver consumes its queued mode. Preserve it
+    # even if a profile switch cleared the session on the previous reopen.
+    mode: str | None
+    if first_start:
+        mode = None
+    elif blocked and record.meta.get("resume_mode"):
+        mode = record.meta["resume_mode"]
+    elif pending or (blocked and failed.get("from") == State.CHANGES_REQUESTED.value):
+        mode = "rework"
+    elif record.meta.get("session") or (previous_reason == "dependency_change" and record.meta.get("accepted_prepare")):
+        mode = "verify"
+    else:
+        mode = "restart"
     record.transition(State.QUEUED, reopened=True, reason=reason, meta_updates=dict(
         resume_mode=mode, budget_base=record.meta.get("tokens_billable", 0),
-        prepare_interrupted=False, **approval_updates,
+        prepare_interrupted=False, children=[], **approval_updates,
         **({} if auto else {"driver_recoveries": 0}),
         **({"profile": profile} if profile is not None else {}),
         **({"session": None} if switch_worker else {}),
-    ), **({"auto": True} if auto else {}), **({"restart": True} if restart else {}))
+    ), **({"auto": True} if auto else {}), **({"restart": True} if mode == "restart" else {}))
     if auto:
         record.events.append("recovery", round=record.round, action="auto_reopen",
                              attempt=record.meta["driver_recoveries"], **fields)
@@ -395,7 +429,7 @@ class _TaskDriver:
         )
         self.record.events.append(
             "agent_turn", round=self.round, session=self.record.meta["session"], usage="turn",
-            profile=self.profile.name, model=self.profile.model, effort=self.profile.effort,
+            profile=self.profile.name, model=self.profile.model_label, effort=self.profile.effort_label,
             tokens_in=turn.tokens_in, tokens_cached_in=turn.tokens_cached_in,
             tokens_out=turn.tokens_out, tokens_reasoning_out=turn.tokens_reasoning_out,
             duration_s=turn.duration_s, exit=turn.exit_code, ok=turn.ok,
@@ -764,6 +798,7 @@ class _TaskDriver:
         try:
             self.spec = self.record.spec()
             self.project = self.config.project(self.spec.project)
+            onboarding.require_approved(self.config, self.project)
             self.checks = self.project.checks_for(_acceptance_checks(self.spec))
             self.exclusive = any(check.exclusive for check in self.checks)
             self.profile = self.config.profile(self.record.meta["profile"])

@@ -43,7 +43,43 @@
 - [Codex CLI](https://github.com/openai/codex)，并已登录。支持自定义 wrapper 脚本（`workers.codex.wrapper` 或环境变量 `ORCH_CODEX_WRAPPER`）。
 - 可选：[Claude Code](https://claude.com/claude-code)，作为规划者。
 
-## 安装
+如果 `PATH` 中已有 Codex，填写 `wrapper: codex` 即可。在 Windows 上，orch 按顺序查找 `PATH` 中的绝对路径，在每个目录中依次尝试 `PATHEXT` 中的扩展名。只有当 `PATH` 中明确列出当前目录的绝对路径时，orch 才会搜索该目录。因此 `npm test` 可以直接启动 `npm.cmd`。运行 `orch doctor demo` 可查看选中的 Worker 路径及其他匹配项。如果各个版本的沙箱权限不同，可以在 `workers.codex.wrapper` 中指定所需的完整路径。
+
+## 在 Windows 上一次安装
+
+以普通用户身份在 PowerShell 5.1 或更高版本中运行以下命令。[安装脚本](scripts/install.ps1)使用 GitHub 最新发布所附的 wheel 文件。没有 wheel 时会停止。PyPI 上的 `orch` 属于另一个项目。
+
+```powershell
+irm https://raw.githubusercontent.com/Howard2000/multi-agent-orchestrator/main/scripts/install.ps1 | iex
+orch --version
+```
+
+脚本会在缺少 uv 时安装它，使用 uv 管理的 Python 3.14，安装 TUI 和托盘所需的依赖，并为当前和新开的终端设置 PATH。脚本会给出缺少的工具的安装地址。请自行安装并登录 Agent。
+
+要指定本地 wheel 文件或下载地址，可给保存下来的脚本传入 `-Source`，或在执行管道命令前设置 `ORCH_INSTALL_SOURCE`。用 `-DryRun` 预览步骤，用 `-NoSetup` 跳过 Agent 设置。
+
+```powershell
+.\scripts\install.ps1 -Source .\dist\orch-0.3.0-py3-none-any.whl -DryRun
+orch setup --dry-run
+orch setup
+```
+
+`orch setup` 会先列出改动并征得同意，再为检测到的 Claude Code 和 Codex 分别在 `~/.claude` 和 `~/.agents` 中安装技能。它会先备份 Claude 设置，再写入拒绝规则和 PreToolUse 钩子。安装新 Agent 后可再次运行。用 `--yes` 跳过设置确认。Antigravity 请使用项目级命令 `orch setup-agy`。
+
+### 升级与卸载
+
+先关闭所有运行中的 orch 程序，包括服务器和 TUI。运行 `orch upgrade` 升级到最新发布版，也可用 `orch upgrade --source <wheel文件或地址>` 指定安装包。在 Windows 上升级在后台运行。请在 `~/.orch/upgrade.log` 中查看结果和修复命令（设置了 `ORCH_HOME` 时日志在该目录中）。也可重新运行安装脚本。下次正常使用 orch 时，会更新由 setup 安装且未经修改的技能。
+
+Claude 的钩子依赖已安装的 Python 环境，卸载时请**先移除 Agent 设置**。
+
+```powershell
+orch setup --remove
+uv tool uninstall orch
+```
+
+移除时会根据 orch 主目录下的 `setup.json` 保留改过的技能和无关设置。任务记录会保留。
+
+### 从源码安装，用于开发和运行 toy 示例
 
 ```powershell
 git clone <本仓库地址> orch
@@ -68,11 +104,51 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 ## 用在你自己的项目上
 
-1. **接入项目**：在 TUI 里交互完成（`uv run orch tui`，按 `,` 进入 Settings，再按 `n` 新增项目），或用命令行：
+### 让 Agent 提议配置
+
+在仓库、子目录或任务工作树中运行 `orch guide` 即可查看下一步。即使还没有配置也能使用。它只读取当前状态，不改文件，也不运行检查。`orch guide --json` 返回状态、指引文本和相关字段。`init` 和 `propose` 最后也会打印这份指引。
+
+1. 在 Git 仓库中运行 `orch init`。它将目录名和检测到的基准分支登记到 `~/.orch/orch.yaml`，也可以用 `--name demo --base main` 指定。规划文件放在 `~/.orch/projects/demo/`，仓库内不会新增文件。
+2. 让 Agent 在仓库外编写 YAML 文件，运行 `orch propose ../demo.yaml`。此时只校验配置，不执行提议中的命令。新提议会替换待批准的提议。
+3. 在终端运行 `orch approve --setup demo`，或在 TUI 中选择 **Settings → Review proposal**，逐条核对命令。这些命令可以**在沙箱外以你的身份运行**。确认一次即可保存配置，并在基准分支的临时工作树中运行 doctor。检查失败不会撤销批准。
+
+批准后再运行 `orch guide`。它需要与当前设置一致的完整 `orch doctor` 报告。检查或构建在沙箱中失败、在宿主机上通过，也算验证通过。Worker 或沙箱本身的故障会单独给出修复提示。若 doctor 跳过了项目的测试，首个任务会运行这些测试。对于使用 `build` 和 `tests` 的项目，仅在沙箱中测试失败不会阻止项目就绪。doctor 不会在宿主机上尝试这些测试，首个任务会在宿主机上运行它们。项目就绪后，指引会说明如何提交任务、审查改动和请求本人确认。
+
+使用 npm 脚本的项目提议示例
+
+```yaml
+prepare:
+  - {cmd: npm ci, inputs: [package.json, package-lock.json], source: "package-lock.json exists"}
+checks:
+  - {name: types, cmd: npm run typecheck, source: "package.json scripts.typecheck"}
+  - {name: balance, cmd: npm run balance, run: requested, source: "guess: slow simulation"}
+forbidden_paths:
+  - {path: "vendor/**", source: "README.md says generated"}
+decisions:
+  - {question: "Run balance every round?", answer: "Only on request."}
+```
+
+每条命令和每个禁止修改的路径都要注明依据，推测以 `guess: 原因` 标明。在 `inputs` 中列出依赖文件，Worker 修改它们后就会等待人工确认。未列出时，orch 无法察觉这些变动。`decisions` 可省略。还可提议 `base_branch`、`sandbox`、`artifact_paths` 和 `max_changed_files`。
+
+即使没有检查，也要先批准才能提交任务。对于主配置中的项目，orch 会将仓库路径、命令、沙箱、隔离方式和审计规则与规划目录中的 `approved.json` 比对。多个项目共用规划目录时，各自的配置审批记录会分开保存在 `.orch-setup/` 下，已有明确归属的文件保留在原处。手动修改后，即使没有提议，也可运行 `orch approve --setup demo` 重新批准。批准后的提议归档为 `proposal-approved.yaml`。确认 TUI 保存差异、`project add` 或 `project new` 也会批准所展示的项目。其他配置文件仍由用户自行管理。
+
+如果任务因 `commands_not_approved` 停止，批准变更后可运行 `orch reopen T-1`。还未创建工作树的任务会正常启动，已中断的任务会按原模式继续。服务器每次接收提交时都会读取最新的主配置。如果批准后正在运行的 Autopilot 仍持有旧配置，恢复该次运行即可加载新配置。
+
+`workers` 和 `planner` 的程序只能由人设置，不在本次审批范围内，也不能写入提议。这项保护用于防止误操作。以同一用户身份运行的程序仍能故意修改配置和批准记录。
+
+### 自己添加项目
+
+1. **接入项目**。确保 `orch` 在 PATH 上，在 Git 项目目录中运行以下命令。
    ```powershell
-   uv run orch --config my-orch.yaml project add cpp-app --repo D:/src/cpp-app
+   orch project add cpp-app --repo .
+   orch progress
+   orch
    ```
-   orch 会识别构建系统（MSBuild、CMake、uv/pytest、npm/pnpm/yarn、cargo、go），预填编译和测试命令，在保留注释的前提下写入配置，再跑一次快速 `doctor`。全部配置项见 [`orch.example.yaml`](orch.example.yaml)。
+   保存前请核对自动识别的构建和测试命令。找不到配置时，orch 会创建 `~/.orch/orch.yaml`，优先选用 Codex，其次是 Antigravity（`agy`），并把规划文件放在 `~/.orch/projects/cpp-app/`。设置 `ORCH_HOME` 可一起更改主配置、默认运行数据和规划文件的位置。若两种 Worker 都未安装，首次接入时会写入 Codex 配置并跳过自动快速检查。
+
+   在仓库、子目录或任一关联的 worktree 中，若只有一个项目匹配，就可以省略项目名。运行 `orch` 查看概况，运行 `orch --help` 查看所有命令。在项目之外，`orch` 列出已登记的项目，`orch autopilot status` 列出所有运行记录。
+
+   基础安装可将首个项目添加到新建的主配置。后续编辑需要安装 `orch[tui]`。要使用单独的配置，可运行 `orch --config my-orch.yaml project add cpp-app --repo .`，也可以在 TUI 中按 `,` 再按 `n`。全部配置项见 [`orch.example.yaml`](orch.example.yaml)。
 2. **写任务说明**：一个带 YAML frontmatter 的 Markdown 文件：
    ```markdown
    ---
@@ -104,7 +180,7 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 运行 `orch issues demo [--milestone M1] [--all] [--json]` 查看问题。加 `--all` 可查看关闭记录。用户或代理可用 `orch issues close "T-0007#1" --reason "已核实修复" --by planner` 立即关闭问题。
 
-如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
+如果项目需要本地依赖，可在 `isolation: worktree` 的项目下添加 `prepare: [{cmd: npm ci, inputs: [package.json, package-lock.json]}]`。请列出所有影响安装的文件，并让 Git 忽略安装产物。准备命令在任务、集成分支和 doctor 的工作树中运行，位于沙箱外，可能执行第三方脚本。每个工作树会复用已有安装，直到命令或输入发生变化。Worker 修改输入后，任务会暂停。请检查差异，运行 `orch approve <id> --dependencies` 接受该版本并重新安装、验证。单独运行 `orch reopen` 不会授权安装。
 
 ### 让 Claude Code 或 Antigravity 来驱动
 
@@ -114,7 +190,26 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-这些命令会安装 `orch-workflow` 技能和 PreToolUse 钩子，并为 Claude Code 配置 CLI 权限和拒绝规则。防护会拦截 `orch approve`、`orch merge` 和 `orch autopilot start|resume|accept`。规划者编写任务说明、提交任务、在后台等待并审查改动，由你批准。
+这些命令会安装 `orch-workflow` 技能和 PreToolUse 钩子，并为 Claude Code 配置 CLI 权限和拒绝规则。防护会拦截直接执行 `orch approve`、`orch merge`、`orch autopilot start|resume|accept` 和 `orch project add|new` 的命令。规划者编写任务说明、提交任务、在后台等待并审查改动，由你批准。
+
+### 人工确认
+
+在终端输入任务或里程碑编号，或使用 TUI 确认。添加和新建项目时，只需回答是否保存，因为配置中的命令可以在沙箱外运行。输入和显示提示的输出都必须连接到真实控制台。如果 Git Bash 的独立窗口（mintty）使用管道，请换用 Windows Terminal 或 TUI。上述命令默认禁用 `--yes`。仅在需要信任脚本自动执行时，才在配置中设置 `approvals: {allow_yes: true}`。
+
+Agent 可以运行以下任一命令请求批准。同一数据目录一次只能有一个请求。
+
+```sh
+orch request-approval setup demo
+orch request-approval task T-1 --merge
+orch request-approval dependencies T-1
+orch request-approval milestone start M1 demo
+orch request-approval milestone resume M1 demo
+orch request-approval milestone accept M1 demo
+```
+
+省略 `--merge` 就只批准、不合入。新终端显示 orch 自己的记录，请本人直接在窗口里确认。聊天里的“同意”不算批准。退出码 0 表示成功，3 表示拒绝或关闭窗口，5 表示超时（`--timeout` 默认为 600 秒），2 表示出错。超时后请求失效，仍可自行运行原命令。没有桌面会话时，orch 会打印供本人执行的命令。
+
+这些检查用于防止误操作。拥有相同权限的程序仍然可以改写文件或模拟控制台输入。
 
 ## Server 和 TUI
 
@@ -180,7 +275,7 @@ Autopilot 按计划逐个处理里程碑中的任务。它用无界面运行的 
 ## 安全模型
 
 - Worker 在专用 worktree 里、以 Codex 的 `workspace-write` 沙箱运行；默认从不使用 `danger-full-access`。
-- 编译和测试命令只来自配置，agent 不能自己添加。
+- 编译和测试命令来自配置。请在保存项目之前核对这些命令。
 - 批准、合并和里程碑验收属于只能由人执行的 **L2** 操作，只在 CLI 和 TUI 中提供，均不通过 HTTP 暴露。Claude Code 和 Antigravity 的防护也会拦截 agent 启动、恢复和验收 Autopilot 的命令。钩子用于防止规划会话误执行这些命令。
 - 详见 [SECURITY.md](SECURITY.md)。
 
@@ -197,7 +292,9 @@ Worker 单次执行默认最多 120 分钟。可将 `limits.task_timeout_min` �
 
 改动文件数超过 `projects.<name>.max_changed_files`（默认 50）时，审计会报告违规。`files_hint` 提示 Worker 从哪些文件入手。审查资料包会列出提示范围外的改动和换行符发生变化的文件。`limits.max_review_rounds` 仅限制自动审查，人工仍可用 `orch review` 继续要求修改。
 
-模型档案的 `effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
+orch 依次查找 `--config`、`ORCH_CONFIG`、当前目录的 `orch.yaml`、源码仓库根目录的 `orch.yaml`（仅以源码方式运行时）和主配置。在主配置已登记的仓库中，orch 会提示并跳过仅因位于当前目录而找到的配置。显式指定的路径始终优先。其他配置的运行数据仍默认保存在 `~/.orch`。
+
+模型档案可省略 `model` 或 `effort`，由 Worker 使用自身默认值。orch 会自动给 Codex 添加 `--json`。`effort` 可填写 Worker 支持且符合 `[a-z][a-z0-9_-]*` 的任意名称。
 
 ## 这个项目是怎么开发的
 

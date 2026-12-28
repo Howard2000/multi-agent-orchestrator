@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues, ops, pipeline, prepare, proc, runner, verified
+from orch import onboarding, open_issues, ops, pipeline, prepare, proc, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -781,6 +781,7 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                verify: bool = True, reuse: bool = False) -> IntegrationResult:
     record = ops._load(store, task_id)
     project = config.project(record.meta["project"])
+    onboarding.require_approved(config, project)
     branch = record.meta.get("base_branch")
     if not branch:
         raise IntegrationError(f"{project.name}/{branch}: {task_id} has no recorded base_branch")
@@ -1130,6 +1131,14 @@ def _cleanup_accepted(config: Config, store: TaskStore, project: Project, entry:
         warnings.append(str(exc))
 
 
+def check_acceptance(view: dict[str, Any], *, partial: bool = False) -> None:
+    reasons = list(view["blocking"])
+    if view["incomplete"] and not partial:
+        reasons.append("Incomplete milestone tasks: " + ", ".join(view["incomplete"]))
+    if reasons:
+        raise IntegrationError("; ".join(reasons))
+
+
 def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: str,
            partial: bool = False) -> dict[str, Any]:
     from orch import autopilot
@@ -1137,11 +1146,7 @@ def accept(config: Config, store: TaskStore, project: str, branch: str, *, by: s
     settings = config.project(project)
     with _branch_lock(config, settings, branch), ops._changing_queue(config):
         view = acceptance(config, store, project, branch)
-        reasons = list(view["blocking"])
-        if view["incomplete"] and not partial:
-            reasons.append("Incomplete milestone tasks: " + ", ".join(view["incomplete"]))
-        if reasons:
-            raise IntegrationError("; ".join(reasons))
+        check_acceptance(view, partial=partial)
         milestone, base = view["milestone"], view["base_branch"]
         with _registry(config, settings, branch) as (path, branches):
             entry = branches[branch]

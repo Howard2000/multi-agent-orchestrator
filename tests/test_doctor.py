@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from orch import doctor
+from orch import doctor, onboarding
 from orch.cli import main
 from orch.config import BuildSpec, CheckSpec, PassIf, PrepareSpec, TestSpec as CommandTest
 from orch.doctor import DoctorError, DoctorReport, capabilities_path, load_capabilities, run_doctor
@@ -49,6 +49,65 @@ def assert_removed(env: PipelineEnv) -> None:
     project = env.config.project("demo")
     assert not list(project.worktree_root.glob("_doctor-*"))
     assert not git(["branch", "--list", "orch/_doctor-*"], project.repo).strip()
+
+
+def test_worker_installations(env: PipelineEnv) -> None:
+    config = env.config.codex
+    first = env.root / ("codex.cmd" if os.name == "nt" else "codex")
+    first.write_bytes(config.wrapper.read_bytes())
+    first.chmod(0o755)
+    second = env.root / "other" / first.name
+    second.parent.mkdir()
+    second.touch(mode=0o755)
+    config.wrapper = Path("codex")
+    config.env.update(PATH=os.pathsep.join([str(first.parent), str(second.parent)]), PATHEXT=".CMD")
+    config.sandbox_preflight = False
+    report = run_doctor(env.config, "demo", build=False)
+    version = report.checks[NAMES.index("worker_version")]
+    assert version.status == "ok" and report.worker_version == "codex-cli 0.167.0"
+    assert version.detail.index(str(first)) < version.detail.index(str(second))
+    assert config.wrapper == Path("codex")
+    assert_removed(env)
+
+
+def test_resolved_sandbox_commands(env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = env.config.codex
+    program = env.root / ("demo.cmd" if os.name == "nt" else "demo")
+    program.touch(mode=0o755)
+    config.env.update(PATH=str(env.root), PATHEXT=".CMD")
+    config.sandbox_preflight_cmd = ["demo", "probe"]
+    project = env.config.project("demo")
+    project.build = None
+    project.checks = [CheckSpec("unit", "demo test")]
+    calls: list[list[str]] = []
+
+    def sandbox_exec(self: CodexWorker, args: list[str], **kwargs: Any) -> ProcResult:
+        if args[1:2] == ["-I"]:
+            return run_write_probe(args, **kwargs)
+        calls.append(args)
+        log = kwargs["log_path"]
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.touch()
+        return ProcResult(0, False, False, 0)
+
+    monkeypatch.setattr(CodexWorker, "sandbox_exec", sandbox_exec)
+    report = run_doctor(env.config, "demo")
+    assert report.capabilities["sandbox_checks"] is True
+    assert calls == [[str(program), "probe"], [str(program), "test"]]
+    assert config.sandbox_preflight_cmd == ["demo", "probe"]
+    assert project.checks[0].cmd == "demo test"
+    assert_removed(env)
+
+
+def test_missing_sandbox_program(env: PipelineEnv) -> None:
+    config = env.config.codex
+    config.env["PATH"] = str(env.root)
+    config.sandbox_preflight_cmd = ["missing-demo"]
+    result = doctor.run_sandbox_preflight(
+        CodexWorker(config), config, cwd=env.config.project("demo").repo, sandbox="workspace-write",
+        env=None, log_path=env.root / "demo.log", abort=threading.Event(),
+    )
+    assert not result.ok and "missing-demo not found on PATH" in result.message
 
 
 @pytest.mark.parametrize("isolation,use_log", [("worktree", False), ("in-place", False), ("worktree", True)])
@@ -221,10 +280,12 @@ def test_success_persisted_and_removed(env: PipelineEnv) -> None:
     assert path.name == f"demo@{report.host}.json"
     assert json.loads(path.read_text(encoding="utf-8")) == asdict(report)
     assert load_capabilities(env.config, "demo") == asdict(report)
+    assert report.with_build and report.covered == onboarding.values(project)
     assert report.worker_version == "codex-cli 0.167.0"
     assert all(check.duration_s is not None for check in report.checks if check.status != "skip")
     assert_removed(env)
-    run_doctor(env.config, "demo", build=False)
+    quick = run_doctor(env.config, "demo", build=False)
+    assert not quick.with_build and quick.covered == report.covered
     assert load_capabilities(env.config, "demo")["capabilities"] == {
         "sandbox_write": True, "sandbox_build": None, "sandbox_tests": None,
     }
@@ -300,6 +361,8 @@ def test_configured_checks_continue_only_in_sandbox(env: PipelineEnv, monkeypatc
     second = sandbox.detail.index("second: fail (exit=0")
     assert sandbox.detail.index("first: ok") < second < sandbox.detail.index("third: ok")
     assert "TS4: broken" in sandbox.detail and "TS5" not in sandbox.detail
+    assert list(report.failed_commands["sandbox_checks"]) == ["second"]
+    assert "TS4: broken" in report.failed_commands["sandbox_checks"]["second"]
     assert host.status == ("ok" if host_ok else "fail")
     assert ("second: ok" if host_ok else "second: fail") in host.detail
     assert ("third: ok" in host.detail) == host_ok
@@ -475,6 +538,8 @@ def test_test_pass_rules(env: PipelineEnv, no_crash: bool, timeout_pass: bool,
                      CommandTest("second", '{python} -c "print(123)"')]
     report = run_doctor(env.config, "demo")
     assert report.capabilities["sandbox_tests"] is expected
+    if forbid:
+        assert "Exception" in report.failed_commands["sandbox_tests"]["smoke"]
     assert "second: ok" in report.checks[NAMES.index("sandbox_tests")].detail
     assert_removed(env)
 
@@ -653,3 +718,24 @@ def test_prepare_probe(env: PipelineEnv, mode: str) -> None:
         for name in names:
             assert checks[name].status == "skip" and checks[name].detail == "prepare failed"
     assert_removed(env)
+
+
+def test_build_requires_current_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import onboarding
+    from orch.config import load_config
+
+    env = pipeline_env
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    onboarding.record_approval(env.config, env.config.project("demo"))
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"]["checks"] = [{"name": "types", "cmd": "demo"}]
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    changed = load_config(env.config.path)
+    worker = Mock(side_effect=AssertionError("worker started"))
+    with monkeypatch.context() as blocked:
+        blocked.setattr(doctor, "get_worker", worker)
+        with pytest.raises(onboarding.CommandsNotApproved, match="checks"):
+            run_doctor(changed, "demo")
+    assert run_doctor(changed, "demo", build=False).checks
+    onboarding.record_approval(changed, changed.project("demo"))
+    onboarding.require_approved(changed, changed.project("demo"))

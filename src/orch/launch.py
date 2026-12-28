@@ -1,6 +1,6 @@
 """Detached background processes for the CLI and server."""
 
-import os
+from collections.abc import Sequence
 from pathlib import Path
 import subprocess
 import sys
@@ -25,13 +25,26 @@ def console_python() -> str:
 
 def background_options() -> dict[str, Any]:
     """Popen options for a process that outlives its launcher without any window."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return {"start_new_session": True}
     # A hidden console, not DETACHED_PROCESS: the venv python.exe is a redirector,
     # and a console-less redirector makes the real interpreter (and every console
     # child: codex, git, MSBuild) open a visible window. Descendants inherit this
     # hidden console instead.
     return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+
+
+def spawn_breakaway(command: Sequence[str], **options: Any) -> subprocess.Popen[bytes]:
+    """Leave the launcher's Windows job if allowed, retaining the other launch options."""
+    if sys.platform == "win32":
+        options["creationflags"] = options.get("creationflags", 0) | subprocess.CREATE_BREAKAWAY_FROM_JOB
+    try:
+        return subprocess.Popen(command, **options)
+    except PermissionError as exc:
+        if sys.platform != "win32" or exc.winerror != 5:
+            raise
+        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
+        return subprocess.Popen(command, **options)
 
 
 def launch_driver(config: Config, record: TaskRecord) -> int:

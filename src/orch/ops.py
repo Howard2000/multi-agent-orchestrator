@@ -11,7 +11,7 @@ import time
 
 import psutil
 
-from orch import open_issues as issues_log, prepare, rejections, scheduler
+from orch import home, onboarding, open_issues as issues_log, prepare, programs, rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
 from orch.pipeline import build_report, fail_dependency_change, reopen_task, start_task
 from orch.plan.handoff import write_task_note
@@ -23,7 +23,7 @@ from orch.worktree import (
     check_merge_target, export_commit_patch, git, glob_match, merge_dir, merge_into_base, open_worktree,
     rebase_task, remove_worktree,
 )
-from orch.workers import get_worker
+from orch.workers import get_worker, merge_env
 
 
 Launch = Callable[[TaskRecord], int]
@@ -235,20 +235,25 @@ def dependency_preview(config: Config, store: TaskStore, task_id: str) -> tuple[
     return decision, "\n".join(stats)
 
 
+def check_dependency_driver(record: TaskRecord) -> None:
+    if (pid := record.meta.get("pid")) and psutil.pid_exists(pid):
+        raise OpsError(f"{record.id}: driver pid {pid} is still finishing", 409)
+
+
 def accept_dependencies(config: Config, store: TaskStore, task_id: str, *, digest: str,
-                        launch: Launch, by: str, run_schedule: Schedule = scheduler.schedule) -> Submitted:
+                        launch: Launch, by: str, run_schedule: Schedule = scheduler.schedule,
+                        requested: bool = False) -> Submitted:
     with _changing_queue(config):
         record = _load(store, task_id)
         wt, decision = _dependency_change(config, record)
         if digest != decision.digest:
             raise OpsError(f"{task_id}: dependency change differs from the preview", 409)
-        if (pid := record.meta.get("pid")) and psutil.pid_exists(pid):
-            raise OpsError(f"{task_id}: driver pid {pid} is still finishing", 409)
+        check_dependency_driver(record)
         project = config.project(record.meta["project"])
         blobs = prepare.normalized_inputs(project.prepare, wt, digest)
         record.update(accepted_prepare=digest, accepted_prepare_blobs=blobs)
         record.events.append("human", round=record.round, action="accept_dependencies", by=by,
-                             inputs=decision.changed_inputs, digest=digest)
+                             inputs=decision.changed_inputs, digest=digest, **({"requested": True} if requested else {}))
         reopen_task(record, "dependencies accepted", by)
     return schedule_submission(config, store, record, launch=launch, run_schedule=run_schedule)
 
@@ -438,7 +443,8 @@ def task_report(record: TaskRecord) -> str:
 
 def sandbox_delete(config: Config, project: Project, *, worker_factory: Callable = get_worker) -> SandboxDelete | None:
     try:
-        worker = worker_factory(config, resolve_profile(config, []))
+        profile = resolve_profile(config, [])
+        worker = worker_factory(config, profile)
         if not worker.supports_sandbox_exec():
             return None
     except Exception:
@@ -447,8 +453,9 @@ def sandbox_delete(config: Config, project: Project, *, worker_factory: Callable
     def delete(target: Path, cwd: Path) -> bool:
         try:
             log = config.server.data_dir / "logs" / f"sandbox-delete-{time.time_ns()}.log"
+            cmd = programs.require("cmd", merge_env(config.workers[profile.worker].env))
             result = worker.sandbox_exec(
-                ["cmd", "/c", "rd", "/s", "/q", str(target)], cwd=cwd,
+                [cmd, "/c", "rd", "/s", "/q", str(target)], cwd=cwd,
                 sandbox=project.sandbox, env=None, timeout_s=120, log_path=log,
             )
             return result.exit_code == 0
@@ -739,6 +746,8 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
         record = _merge_record(store, task_id)
         project = config.project(record.meta["project"])
         base = record.meta.get("base_branch", project.base_branch)
+        if home.is_home_config(config.path) and _active_integration(config, project, base):
+            onboarding.require_approved(config, project)
         method = project.merge_method if method is None else method
         wt = _approval_worktree(project, record)
         try:
@@ -773,11 +782,12 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
 def approve(config: Config, store: TaskStore, task_id: str, *, merge: bool = False,
             mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
             message: str | None = None, by: str, permits: list[str] | None = None,
-            services: ApprovalServices = ApprovalServices()) -> Approved:
+            services: ApprovalServices = ApprovalServices(), requested: bool = False) -> Approved:
     with _changing_queue(config):
         record = _approval_record(store, task_id, mark_merged=mark_merged)
         return _approve_locked(config, record, merge=merge, mark_merged=mark_merged, commit=commit,
-                               keep_worktree=keep_worktree, message=message, by=by, permits=permits, services=services)
+                               keep_worktree=keep_worktree, message=message, by=by, permits=permits, services=services,
+                               requested=requested)
 
 
 def _approval_note(config: Config, record: TaskRecord, diffstat: str, note: Callable = write_task_note) -> None:
@@ -887,12 +897,14 @@ def _commit_reviewed(project: Project, record: TaskRecord, wt: Worktree, commit_
 def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                     mark_merged: bool = False, commit: str | None = None, keep_worktree: bool = False,
                     message: str | None = None, by: str, permits: list[str] | None = None,
-                    services: ApprovalServices = ApprovalServices()) -> Approved:
+                    services: ApprovalServices = ApprovalServices(), requested: bool = False) -> Approved:
     """Apply approval while the caller holds the queue lock."""
     project = config.project(record.meta["project"])
     base = record.meta.get("base_branch", project.base_branch)
-    wt = _approval_worktree(project, record)
     active = not mark_merged and _active_integration(config, project, base)
+    if merge and active:
+        onboarding.require_approved(config, project)
+    wt = _approval_worktree(project, record)
     keys = [finding.key for finding in _approval_findings(project, record, wt, active=active)]
     if keys != (permits or []):
         raise OpsError(f"{record.id}: findings changed since the preview. Review them again before approving.", 409)
@@ -951,7 +963,8 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
                              merge_method=method, branch_deleted=deleted,
                              merge_dir=record.meta.get("merge_dir") if merge else None,
                              patch=str(patch), skipped=skipped,
-                             cleanup_pending=record.meta.get("cleanup_pending", False))
+                             cleanup_pending=record.meta.get("cleanup_pending", False),
+                             **({"requested": True} if requested else {}))
     _approval_note(config, record, diffstat, services.note)
     try:
         (record.dir / "report.md").write_text(task_report(record), encoding="utf-8")

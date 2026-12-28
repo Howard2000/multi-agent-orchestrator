@@ -19,9 +19,11 @@ from textual.suggester import SuggestFromList
 from textual.widgets import Button, DataTable, Input, Label, OptionList, Select, Static, Switch, TextArea
 from textual.widgets.option_list import Option
 
+from orch import onboarding
 from orch.config import (AGY_MODES, DEFAULT_BRANCH_NAME, MERGE_METHODS, AntigravityConfig, CodexConfig, Config, ConfigError,
                          EFFORTS, Limits, Project, SANDBOXES, TestSpec, load_config)
 from orch.doctor import DoctorReport, run_doctor
+from orch.home import default_data_dir, is_home_config
 from orch.server_state import read_state
 from orch.tui.config_doc import ConfigDoc, KeyPath, commit, git_status
 from orch.tui.dialogs import CommitDialog, ConfigDiffDialog, Dialog
@@ -66,7 +68,7 @@ TEST_FIELDS = [Field("name"), Field("cmd", None, "command"), Field("cwd", "."),
                Field("pass_if.no_crash", True, "bool"), Field("pass_if.log_forbid", [], "lines")]
 LIMIT_FIELDS = [Field(key, value, "csv" if isinstance(value, list) else "int")
                 for key, value in vars(Limits()).items()]
-SERVER_FIELDS = [Field("host", "127.0.0.1"), Field("port", 8765, "int"), Field("data_dir", "~/.orch")]
+SERVER_FIELDS = [Field("host", "127.0.0.1"), Field("port", 8765, "int")]
 
 
 class FieldControl(Vertical):
@@ -199,7 +201,7 @@ class EntryDialog(Dialog):
         result = {}
         for control in self.query(FieldControl):
             value, error = control.read()
-            if error or (control.field.key in ("name", "cmd", "model", "effort", "use") and not value):
+            if error or (control.field.key in ("name", "cmd", "use") and not value):
                 self.query_one("#entry-error", Static).update(error or f"{control.field.key} is required")
                 return
             result[control.field.key] = value
@@ -230,7 +232,7 @@ class SettingsForm(VerticalScroll):
             yield from fields(("limits",), LIMIT_FIELDS)
         elif section == "Server":
             yield Static("Server changes apply after a server restart.", classes="form-note")
-            yield from fields(("server",), SERVER_FIELDS)
+            yield from fields(("server",), [*SERVER_FIELDS, Field("data_dir", default_data_dir(doc.path))])
         elif section == "Workers":
             for index, (name, base) in enumerate(panel.worker_paths().items()):
                 yield Label(name, classes="heading worker-heading" if index else "heading", markup=False)
@@ -317,6 +319,7 @@ class SettingsView(Vertical):
         with Horizontal(id="scope-line"):
             yield Static(id="settings-scope", markup=False)
             yield Button("+ Add project", id="settings-add-project")
+            yield Button("Review setup", id="settings-setup", variant="primary")
             yield Button("Switch to Global", id="settings-global")
         with Horizontal(id="conflict-line"):
             yield Label("orch.yaml changed on disk")
@@ -335,6 +338,7 @@ class SettingsView(Vertical):
 
     def on_mount(self) -> None:
         self.query_one("#conflict-line").display = False
+        self.query_one("#settings-setup").display = False
         self.query_one("#commit-after-save", Switch).value = self.app.commit_after_save
         self.set_interval(0.5, self.tick)
 
@@ -350,6 +354,7 @@ class SettingsView(Vertical):
         self.query_one("#settings-scope", Static).update("Project " + project if project else "Global")
         self.query_one("#settings-add-project").display = not project
         self.query_one("#settings-global").display = bool(project)
+        self.update_setup_button()
         if self.doc is None:
             self.reload()
         else:
@@ -405,7 +410,9 @@ class SettingsView(Vertical):
         if self.section == "Profiles":
             table.add_columns("Name", "Model", "Effort", "Worker")
             for name, row in self.doc.get(("profiles",), {}).items():
-                table.add_row(*map(Content, (name, row["model"], row["effort"], row.get("worker", "codex"))), key=name)
+                row = row or {}
+                table.add_row(*map(Content, (name, row.get("model", "default"), row.get("effort", "default"),
+                                             row.get("worker", "codex"))), key=name)
         elif self.section == "Routing":
             table.add_columns("Tags", "Profile")
             for i, row in enumerate(self.doc.get(("routing", "rules"), [])):
@@ -521,6 +528,8 @@ class SettingsView(Vertical):
         match event.button.id:
             case "settings-add-project":
                 self.add_project()
+            case "settings-setup":
+                self.review_setup()
             case "settings-global":
                 self.app.action_jump(0)
             case "settings-save":
@@ -548,8 +557,9 @@ class SettingsView(Vertical):
         if self.section == "Profiles":
             base = ("profiles",)
             key = row
-            specs = [Field("name"), Field("model"), Field("effort", "medium", choices=EFFORTS),
-                     choice("worker", "codex", tuple(self.worker_paths()))]
+            workers = tuple(self.worker_paths())
+            specs = [Field("name"), Field("model"), Field("effort", choices=EFFORTS),
+                     choice("worker", "codex" if "codex" in workers else workers[0], workers)]
         elif self.section == "Tests":
             base = ("projects", self.scope, "tests")
             key = len(doc.get(base) or []) if add else int(row)
@@ -594,8 +604,13 @@ class SettingsView(Vertical):
                     doc.get(base).append({})
             for f in specs:
                 if f.key in edited and (add or edited[f.key] != values[f.key]):
-                    default = f.default if f.key not in ("effort", "use") else None
-                    doc.set(f.path(target), edited[f.key], default)
+                    path = f.path(target)
+                    if f.key in ("model", "effort") and edited[f.key] is None:
+                        if doc.get(path) is not None:
+                            doc.remove(path)
+                        continue
+                    default = f.default if f.key not in ("worker", "use") else None
+                    doc.set(path, edited[f.key], default)
             self.section_paths[base] = self.section
             self.populate_entries(table)
             self.validate_form()
@@ -632,6 +647,7 @@ class SettingsView(Vertical):
         except OSError as exc:
             self.message(str(exc))
             changed = True
+        self.update_setup_button()
         if changed and not self.conflict:
             self.conflict = True
             self.query_one("#conflict-line").display = True
@@ -641,18 +657,75 @@ class SettingsView(Vertical):
             for status in self.query("#doctor-state").results(Static):
                 status.update(f"{SPINNER[int(elapsed * 2) % len(SPINNER)]} Doctor · {self.running_project} · {elapsed:.0f}s")
 
+    def update_setup_button(self) -> None:
+        button = self.query_one("#settings-setup", Button)
+        button.display = bool(self.scope and is_home_config(self.config.path))
+        if self.scope and button.display:
+            try:
+                directory = onboarding.setup_directory(self.config, self.config.project(self.scope))
+                pending = (directory / "proposal.yaml").is_file()
+            except (ConfigError, OSError) as exc:
+                self.message(str(exc))
+                pending = False
+            button.label = "Review proposal" if pending else "Review setup"
+            button.disabled = self.abort_event is not None
+
+    def review_setup(self) -> None:
+        if not self.scope or not self.doc or self.abort_event:
+            return
+        if self.doc.changed_paths:
+            self.message("Save or discard pending settings edits before reviewing setup.")
+            return
+        try:
+            review = onboarding.review(self.config.path, self.scope)
+        except (ConfigError, OSError) as exc:
+            self.message(str(exc))
+            return
+
+        def approve(confirmed: bool | None) -> None:
+            if not confirmed:
+                return
+            try:
+                if not review.apply():
+                    self.review_setup()
+                    return
+                self.section = "Doctor"
+                self.reports.pop(review.project.name, None)
+                self.app._reload_config()
+                self.reload()
+                self.call_after_refresh(self.start_doctor, True)
+                if read_state(self.server_dir):
+                    self.restart_dir = self.server_dir
+                    self.hints()
+            except (ConfigError, OSError) as exc:
+                self.message(str(exc))
+
+        self.app.push_screen(ConfigDiffDialog(review.summary, heading="Review project setup",
+                                              confirm="Approve and run doctor"), approve)
+
     def review(self) -> None:
         self.tick()
         if not self.doc or self.conflict or self.errors or not self.doc.changed_paths:
             return
-        text = self.doc.render()
+        doc = self.doc
+        text = doc.render()
+        try:
+            edits = onboarding.reviewed_edits(doc, text)
+        except (ConfigError, OSError) as exc:
+            self.message(str(exc))
+            return
         message = "orch settings: " + ", ".join(".".join(map(str, p)) for p in self.doc.changed_paths[:6])
 
         def save(confirmed: bool | None) -> None:
             if not confirmed:
                 return
             try:
-                self.doc.save(text, backup_dir=self.config.server.data_dir / "backups")
+                doc.save(text, backup_dir=self.config.server.data_dir / "backups")
+                edits.approve()
+                for project in edits.projects:
+                    self.reports.pop(project.name, None)
+                if edits.projects:
+                    self.app._reload_config()
             except (ConfigError, OSError) as exc:
                 self.message(str(exc))
                 self.tick()
@@ -671,7 +744,7 @@ class SettingsView(Vertical):
             except (OSError, ConfigError) as exc:
                 self.message(f"Saved · {exc}")
             self.hints()
-        self.app.push_screen(ConfigDiffDialog(self.doc.diff(text)), save)
+        self.app.push_screen(ConfigDiffDialog(edits.diff), save)
 
     def hints(self) -> None:
         hints = []

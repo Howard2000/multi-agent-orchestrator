@@ -43,7 +43,43 @@ Version 0.2 — used daily on a real C++/MSBuild code base, but young.
 - [Codex CLI](https://github.com/openai/codex), logged in. A custom wrapper script is supported (`workers.codex.wrapper` or `ORCH_CODEX_WRAPPER`).
 - Optional: [Claude Code](https://claude.com/claude-code) as the planner.
 
-## Install
+With Codex on `PATH`, use `wrapper: codex`. On Windows, orch searches absolute `PATH` entries in order and tries the extensions in `PATHEXT`, so `npm test` can start `npm.cmd`. It searches the current directory only if its absolute path appears in `PATH`. Run `orch doctor demo` to see which worker it selected and any other matches. If installations have different sandbox permissions, set `workers.codex.wrapper` to the full path of the one you use.
+
+## Install once on Windows
+
+Run this in PowerShell 5.1 or later as your normal user. The [installer](scripts/install.ps1) uses the wheel attached to the latest GitHub release. It stops if the release has no wheel. The name `orch` on PyPI belongs to a different project.
+
+```powershell
+irm https://raw.githubusercontent.com/Howard2000/multi-agent-orchestrator/main/scripts/install.ps1 | iex
+orch --version
+```
+
+The script installs uv if missing, uses uv-managed Python 3.14, includes the TUI and tray extras, and adds the tool directory to your PATH. It links to missing prerequisites. Install and sign in to your agents yourself.
+
+For a local wheel or wheel URL, pass `-Source` to the saved script or set `ORCH_INSTALL_SOURCE` before piping it to PowerShell. Use `-DryRun` to preview and `-NoSetup` to defer agent setup.
+
+```powershell
+.\scripts\install.ps1 -Source .\dist\orch-0.3.0-py3-none-any.whl -DryRun
+orch setup --dry-run
+orch setup
+```
+
+`orch setup` lists changes and asks before installing a skill in `~/.claude` and `~/.agents` for detected Claude Code and Codex installations. It backs up Claude settings before adding deny rules and a PreToolUse hook. Run it again after installing an agent. Use `--yes` to skip the setup prompt. For Antigravity use the project command `orch setup-agy`.
+
+### Upgrade or remove
+
+Close running orch programs, including the server and TUI. Run `orch upgrade` for the latest release or `orch upgrade --source <wheel-file-or-URL>`. On Windows the upgrade runs in the background. Check `~/.orch/upgrade.log` (under `ORCH_HOME` if set) for the result and repair command. You can also rerun the installer. The next regular orch command updates unchanged skills installed by setup.
+
+Remove agent integrations **before** uninstalling the tool because Claude's hook needs the installed Python environment.
+
+```powershell
+orch setup --remove
+uv tool uninstall orch
+```
+
+Removal uses `setup.json` in the orch home directory to preserve edited skills and unrelated settings. Task records stay in place.
+
+### Install from source for development and the toy example
 
 ```powershell
 git clone <this repository> orch
@@ -68,11 +104,51 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
 
 ## Using it on your project
 
-1. **Add the project** — interactively in the TUI (`uv run orch tui`, then `,` for Settings and `n` for *Add project*) or from the CLI:
+### Let an agent propose the setup
+
+Run `orch guide` from a checkout, subdirectory or task worktree to see the next step, even before you have a configuration. It reads the current state without changing files or running checks. Use `orch guide --json` for the state, text and supporting fields. Both `init` and `propose` finish by printing the guide.
+
+1. In a Git checkout, run `orch init`. It registers the directory name and detected base branch in `~/.orch/orch.yaml`. Override them with `--name demo --base main`. The planning files go under `~/.orch/projects/demo/`. Nothing is added to the checkout.
+2. Ask the agent to write a YAML file outside the checkout and run `orch propose ../demo.yaml`. This validates the settings without running them. A new proposal replaces the pending one.
+3. Review **every command** with `orch approve --setup demo` or **Settings → Review proposal** in the TUI. These commands can run **outside the sandbox as you**. Confirm once to save the settings and run doctor on the base branch in a temporary worktree. A failed check leaves the approval in place.
+
+Check `orch guide` again after approval. It needs a full `orch doctor` report for the current settings. A successful host check or build counts even if the sandbox command failed. Worker and sandbox failures get separate repair instructions. If doctor skipped the project's tests, the first task runs them. For projects using `build` and `tests`, a test failure confined to the sandbox does not block readiness. Doctor never tries those tests on the host, so the first task runs them there. Once ready, the guide explains submission, review and how to request a human decision.
+
+Example proposal for a project with npm scripts
+
+```yaml
+prepare:
+  - {cmd: npm ci, inputs: [package.json, package-lock.json], source: "package-lock.json exists"}
+checks:
+  - {name: types, cmd: npm run typecheck, source: "package.json scripts.typecheck"}
+  - {name: balance, cmd: npm run balance, run: requested, source: "guess: slow simulation"}
+forbidden_paths:
+  - {path: "vendor/**", source: "README.md says generated"}
+decisions:
+  - {question: "Run balance every round?", answer: "Only on request."}
+```
+
+Give each command and protected path a source. Mark guesses with `guess: reason`. List dependency files under `inputs` so a worker change waits for a person. Without inputs, orch cannot detect these changes. The decisions list is optional. You can also propose `base_branch`, `sandbox`, `artifact_paths` and `max_changed_files`.
+
+Even a project without checks needs approval before submission. For home projects, orch compares the repository path, commands, sandbox, isolation and audit rules with `approved.json` in the planning directory. Projects sharing a planning directory keep separate setup records under `.orch-setup/`, with any existing project-owned files staying in place. After a hand edit, run `orch approve --setup demo` again, even without a proposal. Approving a pending proposal archives it as `proposal-approved.yaml`. Saving a reviewed TUI diff or confirming `project add` or `project new` also approves the projects shown. Other configuration files remain trusted.
+
+If a task stops with `commands_not_approved`, approve the changed settings and run `orch reopen T-1`. A task blocked before its first checkout starts normally. An interrupted task resumes in its previous mode. The server reads the current home configuration for each submission. If a running Autopilot still has older settings after approval, resume the run to load the new ones.
+
+Only a person sets up the `workers` and `planner` programs. They are outside this review and cannot appear in proposals. This safeguard prevents mistakes. A program running as you can deliberately change both the configuration and the approval record.
+
+### Add a project yourself
+
+1. **Add the project** from a Git checkout with `orch` on your PATH.
    ```powershell
-   uv run orch --config my-orch.yaml project add cpp-app --repo D:/src/cpp-app
+   orch project add cpp-app --repo .
+   orch progress
+   orch
    ```
-   orch detects the build system (MSBuild, CMake, uv/pytest, npm/pnpm/yarn, cargo, go), proposes build and test commands, writes the config (keeping its comments) and runs a quick `doctor`. Start from [`orch.example.yaml`](orch.example.yaml) to see every option.
+   Review the proposed build and test commands before saving. With no configuration, orch creates `~/.orch/orch.yaml`, selects Codex if available or Antigravity (`agy`) otherwise, and puts planning files in `~/.orch/projects/cpp-app/`. Set `ORCH_HOME` to move the home configuration and its default data and planning directories. If neither worker is installed, orch prepares a Codex entry and skips the automatic quick doctor check on first setup.
+
+   From a checkout, subdirectory or linked worktree, omit the project name when exactly one project matches. Run `orch` for a short overview or `orch --help` for all commands. Outside a project, `orch` lists configured projects and `orch autopilot status` lists all runs.
+
+   The core install can add the first project to a fresh home file. For subsequent edits, install `orch[tui]`. To edit a separate configuration, use `orch --config my-orch.yaml project add cpp-app --repo .` or the TUI (press `,` then `n`). See [`orch.example.yaml`](orch.example.yaml) for options.
 2. **Write a task spec** — a Markdown file with YAML front matter:
    ```markdown
    ---
@@ -104,7 +180,7 @@ Use `orch review T-0008 --pass --carried answers.json` with a list such as `[{"i
 
 Run `orch issues demo [--milestone M1] [--all] [--json]` to list issues. Add `--all` to include closure details. People and agents can close an issue immediately with `orch issues close "T-0007#1" --reason "Verified the fix" --by planner`.
 
-For local dependencies, add `prepare: [{cmd: npm.cmd ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
+For local dependencies, add `prepare: [{cmd: npm ci, inputs: [package.json, package-lock.json]}]` to a project with `isolation: worktree`. List every file that controls installation and ignore generated files in Git. Commands run outside the sandbox in task, integration and doctor worktrees and can run third-party scripts. Each worktree reuses its installation until a command or input changes. If a worker changes an input, review the diff and run `orch approve <id> --dependencies` to install and verify that version. Plain `orch reopen` grants no permission.
 
 ### Let Claude Code or Antigravity drive
 
@@ -114,7 +190,26 @@ uv run orch --config my-orch.yaml setup-claude D:/src/cpp-app --project cpp-app
 uv run orch --config my-orch.yaml setup-agy D:/src/cpp-app --project cpp-app
 ```
 
-These commands install the `orch-workflow` skill and a PreToolUse hook. Claude Code also gets CLI permissions and deny rules. The guards block `orch approve`, `orch merge`, and `orch autopilot start|resume|accept`. The planner writes specs, submits tasks, waits in the background, and reviews changes for you to approve.
+These commands install the `orch-workflow` skill and a PreToolUse hook. Claude Code also gets CLI permissions and deny rules. The guards block direct calls to `orch approve`, `orch merge`, `orch autopilot start|resume|accept` and `orch project add|new`. The planner writes specs, submits tasks, waits in the background, and reviews changes for you to approve.
+
+### Confirming an action
+
+Type the task or milestone ID in a terminal, or use the TUI. Project add and new ask a yes/no question because the saved commands can run outside the sandbox. Both input and the prompt must be on a real console. If Git Bash in mintty uses pipes, try Windows Terminal or the TUI. For trusted scripts only, set `approvals: {allow_yes: true}` to enable `--yes` for all these commands. It defaults to false.
+
+An agent can ask for one decision at a time per data directory. For example, it can run one of the following commands.
+
+```sh
+orch request-approval setup demo
+orch request-approval task T-1 --merge
+orch request-approval dependencies T-1
+orch request-approval milestone start M1 demo
+orch request-approval milestone resume M1 demo
+orch request-approval milestone accept M1 demo
+```
+
+Omit `--merge` to approve without merging. A new terminal shows orch’s own records. Only an answer there counts. A chat reply grants no approval. The caller receives exit code 0 for success, 3 for refusal or closing the window, 5 for timeout (`--timeout` defaults to 600 seconds), or 2 for an error. After expiry, run the direct command yourself if you still want to proceed. Without a desktop session, orch prints that command.
+
+These checks help prevent mistakes. A program running with your permissions could still edit files or simulate console input.
 
 ## Server and TUI
 
@@ -180,7 +275,7 @@ Automatic merges go only into the registered integration branch (`dev/demo` by d
 ## Safety model
 
 - Workers run in Codex's `workspace-write` sandbox inside a dedicated worktree; `danger-full-access` is never the default.
-- Build and test commands come only from the configuration; agents cannot add their own.
+- Build and test commands come from the configuration. Review them before saving a project.
 - Approve, merge, and milestone acceptance are human-only **L2** operations available only in the CLI and TUI. The HTTP API exposes none of them. The Claude Code and Antigravity guards also block agents from running Autopilot start, resume, and accept commands. The hooks guard against accidental invocations by planner sessions.
 - See [SECURITY.md](SECURITY.md).
 
@@ -197,7 +292,9 @@ By default, each worker turn can run for 120 minutes. Set `limits.task_timeout_m
 
 The audit flags changes above `projects.<name>.max_changed_files` (default 50). Use `files_hint` to point the worker to likely files. The review pack highlights changes outside those paths and files with changed line endings. Only headless reviews are subject to `limits.max_review_rounds`. People can always request another change with `orch review`.
 
-A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
+orch checks `--config`, `ORCH_CONFIG`, the current directory’s `orch.yaml`, the source repository’s `orch.yaml` (source installs only), then the home configuration. In a repository registered at home, orch warns and skips a file found only through the current directory. Explicit paths always win. Other configurations still default to `~/.orch` for data.
+
+Omit `model` or `effort` to use the worker's own default. Codex receives `--json` automatically. A profile's `effort` can be any name matching `[a-z][a-z0-9_-]*` that its worker supports.
 
 ## How this project is built
 

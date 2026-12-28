@@ -2,13 +2,34 @@
 
 ## Unreleased
 
+**Windows installation**
+
+- Install the release wheel with `scripts/install.ps1` and use `orch` from any directory. Run `orch upgrade` to check for a newer release and replace an idle uv tool installation.
+- `orch setup` installs per-user Claude Code and Codex skills and a Claude approval guard. Run `orch setup --remove` before `uv tool uninstall orch`. Removal preserves edited skills, unrelated settings and task records.
+
+**Breaking change for scripts**
+
+- `--yes` now requires explicit opt-in with `approvals: {allow_yes: true}`. This affects `approve`, `merge`, `autopilot start|resume|accept` and `project add|new`. Interactive confirmation requires a console for both input and the prompt. Autopilot start and resume now ask for the milestone ID and show current budgets, including changes on resume.
+- Agents can use `orch request-approval` to open a terminal for the person and wait for the decision.
+
+**Project setup approval**
+
+- `orch guide` shows the next setup or review step for the current checkout, with `--json` for agents. It uses the latest doctor report for matching settings and accepts successful host checks when sandbox checks fail. Both `init` and `propose` print the guide.
+- Register a checkout with `orch init` and let an agent stage commands with `orch propose FILE`. Review them in project Settings or with `orch approve --setup demo`. Agents can open a confirmation window with `orch request-approval setup demo`.
+- Existing home projects need a first approval before tasks or builds run. Hand edits to commands, the repository path, sandbox, isolation or audit rules require another review. Other configuration files keep their previous behavior.
+
 **Configuration changes**
+- `orch project add demo --repo .` creates a home configuration when none exists. Use `ORCH_HOME` to override `~/.orch`. Registered repositories can no longer override that configuration just by adding a local `orch.yaml`.
+- Run `orch` for an overview. Commands such as `orch progress` and `orch autopilot start --goal M1` recognize the repository across Git worktrees. Scheduling skips waiting tasks belonging to other projects or repositories.
+- Profiles can omit `model` and `effort` to use worker defaults. Codex now gets `--json` automatically for session tracking and usage reporting.
+- On Windows, orch now finds bare program names such as `npm` and `codex` using `PATH` and `PATHEXT`. It searches only absolute `PATH` entries, even when one is the current directory. `orch doctor` shows the selected worker path and other matches. A check that runs `python` now uses the interpreter on `PATH`. Windows previously also searched the directory of the Python running orch. Use `{python}` to select that interpreter explicitly.
 - orch no longer uses Codex credits unless you set `use_credits: true` for the worker. This protection depends on Codex reporting its usage windows. Checks during a turn run every two minutes. If quota is unreadable, orch continues and warns in `orch doctor` and at Autopilot start or resume.
 - Tests in `tests` now fail on timeout by default, just like `checks`. For programs that never exit on their own, set `timeout_is_pass: true` explicitly. This applies to existing configurations too.
 - By default, orch deletes standalone task branches after merging into the recorded base, including a custom base. Tasks merged into a registered integration branch by a person or by Autopilot keep their branches until acceptance. At acceptance, orch also removes the integration branch if no unfinished task needs it. Set `delete_branch_after_merge: false` to keep all branches.
   默认情况下，独立任务合入其记录的基准分支（包括自定义分支）后，orch 会删除任务分支。人工或 Autopilot 合入已登记集成分支的任务会保留分支，直到里程碑验收。验收时，如无未完成的任务依赖该集成分支，orch 也会删除它。设置 `delete_branch_after_merge: false` 可保留所有分支。
 
 **Task limits and reviews**
+- Recovery errors no longer block unrelated tasks. If an installer cannot be stopped or identified, the task fails with `process_left` without using a retry. Check the listed PIDs and end any remaining installer processes before reopening. The next attempt still checks for files the installer changed.
 - Review notes now stay visible in handoff and milestone acceptance until a merged recipient answers them with `--carried` or someone runs `orch issues close`. Use `orch issues <project> --all` to see who closed each issue and why. Passing reviews can leave 20 notes of up to 2000 characters each.
 - Review requests survive interruptions and use the configured driver recovery limit. Reopening a task delivers outstanding comments until a worker turn succeeds.
 - If an interrupted dependency installation changed a task checkout, inspect the reported paths before reopening. Reopening accepts the current files. Integration resumes after you remove any reported files left by the installer.
@@ -19,6 +40,7 @@
 - Profile settings suggest known effort levels and accept new worker-specific names.
 
 **Autopilot**
+- Autopilot now recommends raising the configured budget and resuming after a budget stop. Finished milestones omit parked tasks from the explanation, and audit findings come from the current round.
 - A merge now succeeds when its check process exits during cleanup. If any process in the tree is still running after five seconds, Autopilot reports its PID and keeps the integration checkout blocked.
 - Merges respect `orch approve --keep-worktree` and warn when they keep a worktree with changes made after approval.
 - Before installing dependencies, Autopilot checks approved commits against the current `prepare` inputs and sets aside tasks with unapproved changes.
