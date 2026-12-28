@@ -1,6 +1,6 @@
 """Offline setup review and approval boundaries."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +12,7 @@ import yaml
 
 from orch import cli, home, onboarding, pipeline
 from orch.config import CheckSpec, Config, ConfigError, PrepareSpec, load_config
-from orch.doctor import DoctorReport, capabilities_path
+from orch.doctor import Check, DoctorReport, capabilities_path
 from orch.worktree import git
 from test_pipeline import PipelineEnv, pipeline_env
 
@@ -28,7 +28,8 @@ def demo(tmp_path: Path) -> Config:
 
 
 @pytest.mark.parametrize("core", [False, True])
-def test_init_and_submit(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, core: bool) -> None:
+def test_init_and_submit(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch, core: bool,
+                         capsys: pytest.CaptureFixture[str]) -> None:
     env = pipeline_env
     if core:
         monkeypatch.setitem(sys.modules, "ruamel.yaml", None)
@@ -36,6 +37,10 @@ def test_init_and_submit(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPa
     repo = env.config.project("demo").repo.rename(env.root / "demo")
     monkeypatch.chdir(repo)
     assert cli.main(["init"]) == 0
+    registered = capsys.readouterr().out
+    assert cli.main(["guide"]) == 0
+    instructions = capsys.readouterr().out
+    assert "orch propose FILE" in instructions and registered.endswith(instructions)
     path = home.home_config_path()
     original = path.read_bytes()
     assert cli.main(["init"]) == 0
@@ -53,14 +58,31 @@ def test_init_and_submit(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPa
     with monkeypatch.context() as block:
         block.setattr(subprocess, "Popen", Mock(side_effect=AssertionError("started process")))
         assert cli.main(["propose", str(proposal)]) == 0
+    proposed = capsys.readouterr().out
+    assert cli.main(["guide"]) == 0
+    instructions = capsys.readouterr().out
+    assert "orch request-approval setup demo" in instructions and proposed.endswith(instructions)
     answer = Mock(return_value="demo")
     monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
     monkeypatch.setattr("builtins.input", answer)
-    doctor = Mock(return_value=DoctorReport("demo", "", "", "", None, [], {}, []))
+
+    def save_report(config: Config, name: str, *, build: bool) -> DoctorReport:
+        checks = [Check(key, "ok", "") for key in ("repo", "worktree", "host_checks")]
+        report = DoctorReport(name, "", "", "", None, checks, {}, [],
+                              covered=onboarding.values(config.project(name)), with_build=build)
+        path = capabilities_path(config, name)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(asdict(report)), encoding="utf-8")
+        return report
+
+    doctor = Mock(side_effect=save_report)
     monkeypatch.setattr(cli, "run_doctor", doctor)
     assert cli.main(["approve", "--setup"]) == 0
     answer.assert_called_once()
     doctor.assert_called_once_with(load_config(path), "demo", build=True)
+    capsys.readouterr()
+    assert cli.main(["guide", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
     assert pipeline.start_task(load_config(path), env.spec, env.store).id == "T1"
     assert git(["status", "--porcelain"], repo) == ""
     other = env.root / "cpp-app"

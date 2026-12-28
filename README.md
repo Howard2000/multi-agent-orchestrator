@@ -106,9 +106,15 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
 
 ### Let an agent propose the setup
 
+Run `orch guide` from a checkout, subdirectory or task worktree to see the next step, even before you have a configuration. It reads the current state without changing files or running checks. Use `orch guide --json` for the state, text and supporting fields. Both `init` and `propose` finish by printing the guide.
+
 1. In a Git checkout, run `orch init`. It registers the directory name and detected base branch in `~/.orch/orch.yaml`. Override them with `--name demo --base main`. The planning files go under `~/.orch/projects/demo/`. Nothing is added to the checkout.
 2. Ask the agent to write a YAML file outside the checkout and run `orch propose ../demo.yaml`. This validates the settings without running them. A new proposal replaces the pending one.
 3. Review **every command** with `orch approve --setup demo` or **Settings → Review proposal** in the TUI. These commands can run **outside the sandbox as you**. Confirm once to save the settings and run doctor on the base branch in a temporary worktree. A failed check leaves the approval in place.
+
+Check `orch guide` again after approval. It needs a full `orch doctor` report for the current settings. A successful host check or build counts even if the sandbox command failed. Worker and sandbox failures get separate repair instructions. If doctor skipped the project's tests, the first task runs them. For projects using `build` and `tests`, a test failure confined to the sandbox does not block readiness. Doctor never tries those tests on the host, so the first task runs them there. Once ready, the guide explains submission, review and how to request a human decision.
+
+Example proposal for a project with npm scripts
 
 ```yaml
 prepare:

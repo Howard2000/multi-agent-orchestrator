@@ -106,9 +106,15 @@ uv run orch --config examples/toy/orch.yaml diff T-0001
 
 ### 让 Agent 提议配置
 
+在仓库、子目录或任务工作树中运行 `orch guide` 即可查看下一步。即使还没有配置也能使用。它只读取当前状态，不改文件，也不运行检查。`orch guide --json` 返回状态、指引文本和相关字段。`init` 和 `propose` 最后也会打印这份指引。
+
 1. 在 Git 仓库中运行 `orch init`。它将目录名和检测到的基准分支登记到 `~/.orch/orch.yaml`，也可以用 `--name demo --base main` 指定。规划文件放在 `~/.orch/projects/demo/`，仓库内不会新增文件。
 2. 让 Agent 在仓库外编写 YAML 文件，运行 `orch propose ../demo.yaml`。此时只校验配置，不执行提议中的命令。新提议会替换待批准的提议。
 3. 在终端运行 `orch approve --setup demo`，或在 TUI 中选择 **Settings → Review proposal**，逐条核对命令。这些命令可以**在沙箱外以你的身份运行**。确认一次即可保存配置，并在基准分支的临时工作树中运行 doctor。检查失败不会撤销批准。
+
+批准后再运行 `orch guide`。它需要与当前设置一致的完整 `orch doctor` 报告。检查或构建在沙箱中失败、在宿主机上通过，也算验证通过。Worker 或沙箱本身的故障会单独给出修复提示。若 doctor 跳过了项目的测试，首个任务会运行这些测试。对于使用 `build` 和 `tests` 的项目，仅在沙箱中测试失败不会阻止项目就绪。doctor 不会在宿主机上尝试这些测试，首个任务会在宿主机上运行它们。项目就绪后，指引会说明如何提交任务、审查改动和请求本人确认。
+
+使用 npm 脚本的项目提议示例
 
 ```yaml
 prepare:
