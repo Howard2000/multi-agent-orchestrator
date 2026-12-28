@@ -22,6 +22,8 @@ def test_wizard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new: bool) -> N
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    if new:
+        monkeypatch.setenv("ORCH_HOME", str(tmp_path))
     path = tmp_path / "orch.yaml"
     path.write_text("version: 1\nserver: {data_dir: state}\ncodex: {wrapper: codex}\n"
                     "profiles: {default: {model: example, effort: low}}\n", encoding="utf-8")
@@ -112,4 +114,9 @@ def test_wizard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new: bool) -> N
             assert project.max_changed_files == 5 and project.tests[-1].name == "smoke"
             assert project.base_branch == ("trunk" if new else "main")
             assert project.plan_path.is_file()
+            if new:
+                from orch.onboarding import require_approved
+
+                require_approved(load_config(path), project)
+                assert (project.planning_dir / "approved.json").is_file()
     asyncio.run(pilot_test())

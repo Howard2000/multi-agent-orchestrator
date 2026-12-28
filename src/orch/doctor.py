@@ -16,7 +16,7 @@ import time
 from urllib.parse import quote
 from uuid import uuid4
 
-from orch import prepare, programs, runner
+from orch import onboarding, prepare, programs, runner
 from orch.config import CheckSpec, CodexConfig, Config, Project, WorkerConfig, resolve_profile
 from orch.proc import ProcError, ProcResult
 from orch.locks import FileLock, test_lock_path
@@ -342,6 +342,8 @@ def run_doctor(config: Config, project_name: str, *, profile: str | None = None,
                build: bool = True, keep_worktree: bool = False,
                abort: threading.Event | None = None) -> DoctorReport:
     project = config.project(project_name)
+    if build:
+        onboarding.require_approved(config, project)
     selected = resolve_profile(config, [], profile)
     worker = get_worker(config, selected)
     worker_config = config.workers.get(selected.worker)

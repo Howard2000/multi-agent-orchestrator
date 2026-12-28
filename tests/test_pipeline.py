@@ -1770,3 +1770,66 @@ def test_interrupted_install_requires_explicit_reopen(pipeline_env: PipelineEnv,
     pipeline.drive_task(env.config, record)
     assert record.state == State.AWAITING_REVIEW and (root / "demo.txt").read_bytes() == b"unfinished"
     assert "Fix demo" in env.history()[1]["stdin"]
+
+
+@pytest.mark.parametrize("resume", [None, "restart", "verify", "rework"])
+@pytest.mark.parametrize("change", ["prepare", "sandbox"])
+def test_approval_at_driver_start(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                                  resume: str | None, change: str) -> None:
+    from orch import onboarding
+
+    env = pipeline_env
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    onboarding.record_approval(env.config, env.config.project("demo"))
+    record = pipeline.start_task(env.config, env.spec, env.store)
+    project = env.config.project("demo")
+    if resume:
+        wt = pipeline.create_worktree(project.repo, project.worktree_root, record.id, project.base_branch)
+        record.update(worktree=str(wt.path), branch=wt.branch, base_commit=wt.base_commit, round=1, resume_mode=resume)
+        if resume == "rework":
+            comments = record.dir / "comments.md"
+            comments.write_text("Fix demo", encoding="utf-8")
+            record.update(review_comments_path=str(comments), review_pending=True)
+        if resume == "verify":
+            # Verification can be queued without a session after a worker switch.
+            (wt.path / "answer.txt").write_text("fixed\n", encoding="utf-8")
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"][change] = ([{"cmd": '{python} -c "print(1)"'}] if change == "prepare"
+                                         else "danger-full-access")
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    changed = load_config(env.config.path)
+    for config in (env.config, changed):
+        with pytest.raises(ConfigError, match=f"commands_not_approved.*{change}"):
+            pipeline.start_task(config, env.spec, env.store)
+    with pytest.raises(ConfigError, match=f"commands_not_approved.*{change}"):
+        pipeline.drive_task(changed, record)
+    assert record.events.read({"error"})[-1]["reason"] == "commands_not_approved"
+    assert not (env.root / "history.jsonl").exists()
+    assert project.worktree_root.exists() == bool(resume)
+    assert record.state == State.FAILED
+    assert onboarding.review(changed.path, "demo").apply()
+    record = pipeline.reopen_task(env.store.load(record.id))
+    assert record.state == State.QUEUED and record.meta["resume_mode"] == resume
+    pipeline.drive_task(changed, record)
+    assert record.state == State.AWAITING_REVIEW and not record.meta.get("resume_mode")
+    assert record.round == (2 if resume else 1)
+    assert Path(record.meta["worktree"]).is_dir()
+    if resume:
+        assert Path(record.meta["worktree"]) == wt.path
+    if resume == "verify":
+        assert not record.events.read({"agent_turn"})
+    else:
+        assert len(record.events.read({"agent_turn"})) == 1
+        if resume == "rework":
+            assert "Fix demo" in env.history()[0]["stdin"]
+    if change == "prepare":
+        assert record.events.read({"prepare"})[-1]["ok"]
+
+
+def test_non_home_command_edit(pipeline_env: PipelineEnv) -> None:
+    env = pipeline_env
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"]["checks"] = [{"name": "types", "cmd": env.command}]
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    env.config = load_config(env.config.path)
+    assert env.run().state == State.AWAITING_REVIEW

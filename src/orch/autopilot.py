@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import yaml
 
-from orch import doctor, integration, ops, planner, programs
+from orch import doctor, integration, onboarding, ops, planner, programs
 from orch.autopilot_help import explain
 from orch.config import ClaudeCodeConfig, CodexConfig, Config, ConfigError, Profile, parse_config, resolve_profile
 from orch.events import EventLog
@@ -447,8 +447,9 @@ def budget_summary(config: Config, previous: dict | None = None) -> str:
 
 def _plan_launch(config: Config, project: str, milestone: str, mode: str,
                  abort: threading.Event | None) -> tuple[Path, RunState, str, list[PlanItem], dict | None]:
-    _, items = _milestone_plan(config, project, milestone)
     settings = config.project(project)
+    onboarding.require_approved(config, settings)
+    _, items = _milestone_plan(config, project, milestone)
     branch = integration.branch_for(settings, milestone)
     directory = _project_dir(config, project) / branch.removeprefix(settings.integration_prefix)
     path = directory / "state.json"
@@ -1250,6 +1251,9 @@ class _Loop:
             self.event("error", reason=reason, message=str(exc), kind=exc.kind,
                        reset_at=exc.reset_at.isoformat() if exc.reset_at else None,
                        retries=state.unavailable_attempts, quota_wait_s=state.quota_wait_s)
+        except onboarding.CommandsNotApproved as exc:
+            reason = "commands_not_approved"
+            self.event("error", reason=reason, message=str(exc), stale_config=exc.stale_config)
         except integration.IntegrationError as exc:
             reason = "integration_error:" + (state.current_task or state.milestone)
             self.event("error", reason=reason, message=str(exc))
@@ -1285,6 +1289,7 @@ def run(config: Config, project: str, milestone: str, *, stop_event: threading.E
     """Start or continue the milestone under the project lock, including all waits."""
     with _ownership(config, project, handoff=mode == "handoff"):
         if mode == "handoff":
+            onboarding.require_approved(config, config.project(project))
             # On Windows a venv redirector may be the pid returned by Popen.
             owners = {os.getpid(), os.getppid()}
             for path in _project_dir(config, project).glob("*/state.json"):

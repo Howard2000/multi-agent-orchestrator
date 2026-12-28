@@ -1722,3 +1722,24 @@ def test_unreadable_issue_source_does_not_block_acceptance(
     else:
         assert "task.md" in view["warning"]
     assert integration.accept(*args, by="cli")["merge_commit"]
+
+
+def test_home_merge_and_autopilot_require_approval(pipeline_env: PipelineEnv, ready: tuple[TaskRecord, Worktree],
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import onboarding
+
+    env = pipeline_env
+    record, wt = ready
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    project = env.config.project("demo")
+    onboarding.record_approval(env.config, project)
+    original = tip(project.repo, record.meta["base_branch"])
+    project.build = BuildSpec("demo")
+    with patch.object(integration, "_checkout") as checkout:
+        with pytest.raises(onboarding.CommandsNotApproved, match="build"):
+            integration.merge_task(env.config, env.store, record.id, reuse=True)
+        checkout.assert_not_called()
+    assert tip(project.repo, record.meta["base_branch"]) == original and wt.path.is_dir()
+    for mode in ("start", "resume", "handoff"):
+        with pytest.raises(onboarding.CommandsNotApproved, match="build"):
+            autopilot.run(env.config, "demo", "M1", mode=mode)

@@ -139,6 +139,11 @@ def _diagnose(data: dict[str, Any], store: TaskStore, history: EventLog, events:
     if kind == "parked":
         return Explanation(f"Only parked tasks ({argument}) and their dependents remain. "
                            "Resolve the parked tasks before resuming.", log, [resume])
+    if kind == "commands_not_approved":
+        if error.get("stale_config"):
+            return Explanation(detail, log, [resume])
+        return Explanation(detail or "Project settings need approval.", log,
+                           [Command(f"orch approve --setup {shlex.quote(project)}", human_only=True), resume])
     if kind == "max_failures":
         return Explanation(f"Autopilot reached autopilot.max_failures ({argument}). "
                            "Check for a common cause before resuming.", log, [resume])
@@ -306,6 +311,11 @@ def _explain_task(store: TaskStore, project: str, events: list[dict], log: str, 
     failure = failure or _latest(events, step="task_failed", task_id=subject).get("reason", "unknown")
     problem = _latest(task_events, type="error", reason=failure)
     cause = problem.get("log") or problem.get("log_path") or task_log
+    if failure == "commands_not_approved":
+        if problem.get("stale_config"):
+            return TaskExplanation(problem["message"], cause, [reopen])
+        return TaskExplanation(problem.get("message") or "Project settings need approval.", cause,
+                               [Command(f"orch approve --setup {shlex.quote(project)}", human_only=True), reopen])
     if failure == "dependency_change":
         paths = ", ".join(problem.get("changed_inputs", [])) or "dependency inputs"
         return TaskExplanation(f"Task {subject} changed {paths}. Approve the dependency changes only after review.",

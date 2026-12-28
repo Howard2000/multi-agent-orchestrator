@@ -174,7 +174,7 @@ def test_no_window_for_impossible_actions(ready: tuple, window: Mock, capsys: py
         assert invoke(env, "request-approval", *args) == 2
     assert "cannot approve state approved" in capsys.readouterr().err
     assert invoke(env, "request-approval", "setup", "demo") == 2
-    assert "not available yet" in capsys.readouterr().err
+    assert "requires the home configuration" in capsys.readouterr().err
     window.assert_not_called()
 
 
@@ -218,3 +218,20 @@ def test_no_desktop(ready: tuple, window: Mock, monkeypatch: pytest.MonkeyPatch,
     assert invoke(env, "request-approval", "task", "T1", "--merge") == 2
     assert "approve T1 --merge" in capsys.readouterr().err
     window.assert_not_called()
+
+
+def test_setup_request(tmp_path: Path, window: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import home, onboarding
+    from orch.config import load_config
+
+    path = home.create_home_config()
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("projects:\n  demo: {repo: demo, worktree_root: wt, base_branch: main, planning_dir: projects/demo}\n")
+    monkeypatch.setattr("builtins.input", lambda prompt: "demo")
+    doctor = Mock(return_value=cli.DoctorReport("demo", "", "", "", None, [], {}, []))
+    monkeypatch.setattr(cli, "run_doctor", doctor)
+    assert cli.main(["--config", str(path), "request-approval", "setup", "demo"]) == 0
+    window.assert_called_once()
+    config = load_config(path)
+    onboarding.require_approved(config, config.project("demo"))
+    doctor.assert_called_once_with(config, "demo", build=True)

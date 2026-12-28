@@ -11,7 +11,7 @@ import time
 
 import psutil
 
-from orch import open_issues as issues_log, prepare, programs, rejections, scheduler
+from orch import home, onboarding, open_issues as issues_log, prepare, programs, rejections, scheduler
 from orch.config import MERGE_METHODS, Config, Project, resolve_profile
 from orch.pipeline import build_report, fail_dependency_change, reopen_task, start_task
 from orch.plan.handoff import write_task_note
@@ -746,6 +746,8 @@ def merge(config: Config, store: TaskStore, task_id: str, *, method: str | None 
         record = _merge_record(store, task_id)
         project = config.project(record.meta["project"])
         base = record.meta.get("base_branch", project.base_branch)
+        if home.is_home_config(config.path) and _active_integration(config, project, base):
+            onboarding.require_approved(config, project)
         method = project.merge_method if method is None else method
         wt = _approval_worktree(project, record)
         try:
@@ -899,8 +901,10 @@ def _approve_locked(config: Config, record: TaskRecord, *, merge: bool = False,
     """Apply approval while the caller holds the queue lock."""
     project = config.project(record.meta["project"])
     base = record.meta.get("base_branch", project.base_branch)
-    wt = _approval_worktree(project, record)
     active = not mark_merged and _active_integration(config, project, base)
+    if merge and active:
+        onboarding.require_approved(config, project)
+    wt = _approval_worktree(project, record)
     keys = [finding.key for finding in _approval_findings(project, record, wt, active=active)]
     if keys != (permits or []):
         raise OpsError(f"{record.id}: findings changed since the preview. Review them again before approving.", 409)

@@ -104,6 +104,34 @@ The task should stop in `awaiting_review`: Codex added a function, the toy "comp
 
 ## Using it on your project
 
+### Let an agent propose the setup
+
+1. In a Git checkout, run `orch init`. It registers the directory name and detected base branch in `~/.orch/orch.yaml`. Override them with `--name demo --base main`. The planning files go under `~/.orch/projects/demo/`. Nothing is added to the checkout.
+2. Ask the agent to write a YAML file outside the checkout and run `orch propose ../demo.yaml`. This validates the settings without running them. A new proposal replaces the pending one.
+3. Review **every command** with `orch approve --setup demo` or **Settings → Review proposal** in the TUI. These commands can run **outside the sandbox as you**. Confirm once to save the settings and run doctor on the base branch in a temporary worktree. A failed check leaves the approval in place.
+
+```yaml
+prepare:
+  - {cmd: npm ci, inputs: [package.json, package-lock.json], source: "package-lock.json exists"}
+checks:
+  - {name: types, cmd: npm run typecheck, source: "package.json scripts.typecheck"}
+  - {name: balance, cmd: npm run balance, run: requested, source: "guess: slow simulation"}
+forbidden_paths:
+  - {path: "vendor/**", source: "README.md says generated"}
+decisions:
+  - {question: "Run balance every round?", answer: "Only on request."}
+```
+
+Give each command and protected path a source. Mark guesses with `guess: reason`. List dependency files under `inputs` so a worker change waits for a person. Without inputs, orch cannot detect these changes. The decisions list is optional. You can also propose `base_branch`, `sandbox`, `artifact_paths` and `max_changed_files`.
+
+Even a project without checks needs approval before submission. For home projects, orch compares the repository path, commands, sandbox, isolation and audit rules with `approved.json` in the planning directory. Projects sharing a planning directory keep separate setup records under `.orch-setup/`, with any existing project-owned files staying in place. After a hand edit, run `orch approve --setup demo` again, even without a proposal. Approving a pending proposal archives it as `proposal-approved.yaml`. Saving a reviewed TUI diff or confirming `project add` or `project new` also approves the projects shown. Other configuration files remain trusted.
+
+If a task stops with `commands_not_approved`, approve the changed settings and run `orch reopen T-1`. A task blocked before its first checkout starts normally. An interrupted task resumes in its previous mode. The server reads the current home configuration for each submission. If a running Autopilot still has older settings after approval, resume the run to load the new ones.
+
+Only a person sets up the `workers` and `planner` programs. They are outside this review and cannot appear in proposals. This safeguard prevents mistakes. A program running as you can deliberately change both the configuration and the approval record.
+
+### Add a project yourself
+
 1. **Add the project** from a Git checkout with `orch` on your PATH.
    ```powershell
    orch project add cpp-app --repo .
@@ -165,6 +193,7 @@ Type the task or milestone ID in a terminal, or use the TUI. Project add and new
 An agent can ask for one decision at a time per data directory. For example, it can run one of the following commands.
 
 ```sh
+orch request-approval setup demo
 orch request-approval task T-1 --merge
 orch request-approval dependencies T-1
 orch request-approval milestone start M1 demo

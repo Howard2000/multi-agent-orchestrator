@@ -1098,6 +1098,7 @@ def test_first_project_add(pipeline_env: PipelineEnv, isolated: Path, monkeypatc
     assert entry["standing_rules"] == "projects/demo/rules/demo.md"
     project = cli.load_config(path).project("demo")
     assert project.standing_rules is not None and project.standing_rules.is_file()
+    assert (project.planning_dir / "approved.json").is_file()
     preview = capsys.readouterr().out
     for location in (project.tasks_dir, project.notes_dir, project.plan_path, project.standing_rules):
         assert str(location) in preview and location.exists()
@@ -1135,3 +1136,37 @@ def test_worker_defaults_in_history(pipeline_env: PipelineEnv, isolated: Path, m
     assert review["model"] == "default" and review["same_model"] is False
     for request in env.history():
         assert request["argv"].count("--json") == 1 and "-m" not in request["argv"]
+
+
+def test_setup_confirmation(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch,
+                            capsys: pytest.CaptureFixture[str]) -> None:
+    from orch.doctor import Check
+
+    env = pipeline_env
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    monkeypatch.chdir(env.config.project("demo").repo)
+    file = env.root / "demo.yaml"
+    file.write_text("""prepare:
+  - {cmd: demo-missing-program, source: 'guess: README'}
+checks:
+  - {name: types, cmd: demo, source: scripts}
+decisions:
+  - {question: 'Run every round?', answer: 'Only on request.'}
+""", encoding="utf-8")
+    assert invoke(env, "propose", str(file)) == 0
+    assert "no inputs" in capsys.readouterr().out
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: False)
+    assert invoke(env, "approve", "--setup", "--yes") == 2
+    assert invoke(env, "approve", "--setup") == 2
+    assert not (env.root / "approved.json").exists()
+    assert "console" in capsys.readouterr().err
+    monkeypatch.setattr(cli.confirm, "_is_console", lambda stream: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "demo")
+    failed = cli.DoctorReport("demo", "", "", "", None, [Check("types", "fail", "demo failed")], {}, [])
+    with patch.object(cli, "run_doctor", return_value=failed):
+        assert invoke(env, "approve", "--setup", "demo") == 1
+    output = capsys.readouterr().out
+    for text in ("GUESS", "README", "scripts", "Run every round?", "Only on request.", "outside the sandbox",
+                 "Warning", "no inputs", "program not found", "demo failed"):
+        assert text in output
+    assert (env.root / "approved.json").is_file() and not (env.root / "proposal.yaml").exists()

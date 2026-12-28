@@ -712,3 +712,24 @@ def test_prepare_probe(env: PipelineEnv, mode: str) -> None:
         for name in names:
             assert checks[name].status == "skip" and checks[name].detail == "prepare failed"
     assert_removed(env)
+
+
+def test_build_requires_current_approval(pipeline_env: PipelineEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from orch import onboarding
+    from orch.config import load_config
+
+    env = pipeline_env
+    monkeypatch.setenv("ORCH_HOME", str(env.root))
+    onboarding.record_approval(env.config, env.config.project("demo"))
+    data = yaml.safe_load(env.config.path.read_text(encoding="utf-8"))
+    data["projects"]["demo"]["checks"] = [{"name": "types", "cmd": "demo"}]
+    env.config.path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    changed = load_config(env.config.path)
+    worker = Mock(side_effect=AssertionError("worker started"))
+    with monkeypatch.context() as blocked:
+        blocked.setattr(doctor, "get_worker", worker)
+        with pytest.raises(onboarding.CommandsNotApproved, match="checks"):
+            run_doctor(changed, "demo")
+    assert run_doctor(changed, "demo", build=False).checks
+    onboarding.record_approval(changed, changed.project("demo"))
+    onboarding.require_approved(changed, changed.project("demo"))

@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 import psutil
 
-from orch import open_issues, ops, pipeline, prepare, proc, runner, verified
+from orch import onboarding, open_issues, ops, pipeline, prepare, proc, runner, verified
 from orch.config import CheckSpec, Config, Project
 from orch.events import EventLog, now_iso
 from orch.locks import FileLock, LockError, read_text_with_retry, test_lock_path
@@ -781,6 +781,7 @@ def merge_task(config: Config, store: TaskStore, task_id: str, *, by: str = "aut
                verify: bool = True, reuse: bool = False) -> IntegrationResult:
     record = ops._load(store, task_id)
     project = config.project(record.meta["project"])
+    onboarding.require_approved(config, project)
     branch = record.meta.get("base_branch")
     if not branch:
         raise IntegrationError(f"{project.name}/{branch}: {task_id} has no recorded base_branch")
